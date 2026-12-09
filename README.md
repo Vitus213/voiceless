@@ -302,7 +302,7 @@ Update the Fcitx5 bridge along with the application to enable sessions bound to 
 
 ### Fcitx5 bridge
 
-`fcitx5-bridge/` is a small Fcitx5 module. It exposes `dev.voiceless.Fcitx5Bridge1` at `/voiceless` on Fcitx5's own bus name (`org.fcitx.Fcitx5`): `CommitString(s) -> (b, s)` commits into the focused input context (replacing the bridge's preedit), `SetPreedit(s) -> (b, s)` shows underlined preedit there (inline in clients that render preedit, in the Fcitx5 panel otherwise), `ClearPreedit() -> (b, s)` removes it, and `Status() -> (b, s)` reports the focused context without side effects. With `inject.preedit = true` the live transcript follows your speech inside the field and the final text replaces it; one ordered D-Bus channel carries both, so a stale preview never lands after the commit. Build it against the Fcitx5 you run, through the overlay, and add it to the Fcitx5 addons:
+`fcitx5-bridge/` is a small Fcitx5 module. It exposes `dev.voiceless.Fcitx5Bridge1` at `/voiceless` on Fcitx5's own bus name (`org.fcitx.Fcitx5`): `CommitString(s) -> (b, s)` commits into the focused input context (replacing the bridge's preedit), `SetPreedit(s) -> (b, s)` shows underlined preedit there (inline in clients that render preedit, in the Fcitx5 panel otherwise), `ClearPreedit() -> (b, s)` removes it, `Status() -> (b, s)` reports the focused context without side effects, and `GetTypingStats() -> (b, s)` returns the manual typing counts below. With `inject.preedit = true` the live transcript follows your speech inside the field and the final text replaces it; one ordered D-Bus channel carries both, so a stale preview never lands after the commit. Build it against the Fcitx5 you run, through the overlay, and add it to the Fcitx5 addons:
 
 ```nix
 nixpkgs.overlays = [ voiceless.overlays.default ];
@@ -310,6 +310,8 @@ i18n.inputMethod.fcitx5.addons = [ pkgs.voiceless-fcitx5-bridge ];
 ```
 
 Then restart Fcitx5, set `prefer = "fcitx5"`, and run `voiceless doctor`; the `fcitx5 bridge` check calls `Status`.
+
+The bridge also counts what you type by hand, as per-day totals that other tools can set against the voice statistics. Input-method commits (Rime and friends) add to `ime_chars`; printable keys the input method passes straight through add to `direct_chars`. Never counted: the bridge's own commits (Voiceless injections), password fields, and keys with Ctrl, Alt, Super or Hyper. Only per-day totals are kept, never the text itself, in `$XDG_DATA_HOME/voiceless/typing_stats.json` (mode `0600`, the last 90 days), and `GetTypingStats` returns them as JSON. Keys typed where Fcitx5 is not the input method are invisible to it.
 
 ## Modes and injection
 

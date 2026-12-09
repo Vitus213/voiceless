@@ -191,7 +191,10 @@ Silero VAD（512 采样窗口）在停顿处切分音频流。保留 10 个窗�
   永远不会落在替换它的上屏之后。`preedit = true` 时 `PreeditSink` 包住事件
   sink，把每个局部结果以下划线预编辑显示在焦点输入框里；`CommitString` 用
   最终文本替换它。桥接（`fcitx5-bridge/`）是一个很小的 Fcitx5 插件，向最近
-  获得焦点的输入上下文提交文本并报告目标程序。
+  获得焦点的输入上下文提交文本并报告目标程序。它还统计手动打字：输入法上屏
+  计入 `ime_chars`，输入法未消费的可打印按键计入 `direct_chars`；桥接自身的
+  提交、密码框和快捷键组合一律不计。只保留按天的计数，通过 `GetTypingStats`
+  返回，并以 `0600` 权限写入 `typing_stats.json`。
 - **`copy`**：`wl-copy` 写入文本，留给用户自己粘贴。
 
 `ConfiguredInjector` 在录音开始和文字就绪时各读取一次焦点窗口。Niri 提供窗口 ID，

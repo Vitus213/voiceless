@@ -15,14 +15,20 @@
 # re-executes this script inside it (guarded by DBUS_RUN_SESSION_INNER).
 # WAYLAND_DISPLAY and DISPLAY are unset so the throwaway Fcitx5 cannot
 # attach to the live compositor and every client talks to it over D-Bus
-# only. HOME and XDG_CONFIG_HOME point at a temp dir, so no user Fcitx5
-# profile is read or written; FCITX_ADDON_DIRS and XDG_DATA_DIRS make
-# Fcitx5 find the bridge module and descriptor from the Nix store build.
+# only. XDG_DATA_DIRS points nowhere, so the private bus finds no service
+# files and can never activate the desktop's Fcitx5: if the throwaway one
+# does not come up, the tests fail with a bus error instead of running
+# against the user's input method and typing statistics. HOME,
+# XDG_CONFIG_HOME and XDG_DATA_HOME point at a temp dir, so no user Fcitx5
+# profile is read or written; FCITX_ADDON_DIRS and the explicit
+# XDG_DATA_DIRS on the Fcitx5 command line make it find the bridge module
+# and descriptor from the Nix store build.
 set -euo pipefail
 
 if [ -z "${DBUS_RUN_SESSION_INNER:-}" ]; then
   export DBUS_RUN_SESSION_INNER=1
-  exec env -u WAYLAND_DISPLAY -u DISPLAY dbus-run-session -- "$0" "$@"
+  exec env -u WAYLAND_DISPLAY -u DISPLAY XDG_DATA_DIRS=/nonexistent \
+    dbus-run-session -- "$0" "$@"
 fi
 
 # Temp HOME is removed and the throwaway Fcitx5 killed on any exit path.
@@ -35,11 +41,24 @@ cleanup() {
   rm -rf "$home"
 }
 trap cleanup EXIT
+
+# Seed the stats file the bridge loads when it starts; the tests check that
+# this day survives every flush.
+mkdir -p "$home/.local/share/voiceless"
+printf '%s\n' '{"version":1,"days":{"2000-01-01":{"ime_chars":7,"direct_chars":3,"commits":2}}}' \
+  > "$home/.local/share/voiceless/typing_stats.json"
+
+# The keyboard engine loads Compose tables only for a real locale, and
+# libxkbcommon finds them through $XLOCALEDIR. With both, a dead key plus a
+# letter composes and is committed the way an input method commits text.
+libx11="$(nix-store -qR "$VOICELESS_FCITX5" | grep -m1 -- '-libx11-[0-9]')"
+: "${libx11:?libx11 not found in the fcitx5 closure}"
 # --disable=all --enable=... loads only what the test needs: keyboard
 # (a real input method so contexts activate), dbus (bus connection the
 # bridge registers on), dbusfrontend (lets the test create contexts) and
 # the bridge itself.
-HOME=$home XDG_CONFIG_HOME=$home/.config \
+HOME=$home XDG_CONFIG_HOME=$home/.config XDG_DATA_HOME=$home/.local/share \
+  LANG=en_US.UTF-8 XLOCALEDIR="$libx11/share/X11/locale" \
   FCITX_ADDON_DIRS="$VOICELESS_FCITX5_BRIDGE/lib/fcitx5:$VOICELESS_FCITX5/lib/fcitx5" \
   XDG_DATA_DIRS="$VOICELESS_FCITX5_BRIDGE/share:$VOICELESS_FCITX5/share" \
   "$VOICELESS_FCITX5/bin/fcitx5" --disable=all \
@@ -57,4 +76,4 @@ done
 
 cd "$(dirname "$0")/../rust"
 # Tests share one Fcitx5 and its focus: run them one at a time.
-VOICELESS_FCITX5_BRIDGE_TEST=1 cargo test --test fcitx5_bridge_live -- --nocapture --test-threads=1
+XDG_DATA_HOME=$home/.local/share VOICELESS_FCITX5_BRIDGE_TEST=1 cargo test --test fcitx5_bridge_live -- --nocapture --test-threads=1

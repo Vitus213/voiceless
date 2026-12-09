@@ -284,3 +284,315 @@ async fn guarded_preedit_and_commit_cannot_move_between_contexts() {
     let (text,): (String,) = message.body().deserialize().unwrap();
     assert_eq!(text, "explicit delivery");
 }
+
+/// Fcitx5 `CapabilityFlag::Password` (1 << 3).
+const PASSWORD_CAPABILITY: u64 = 1 << 3;
+/// Fcitx5 `KeyState::Shift` and `KeyState::Ctrl`.
+const SHIFT: u32 = 1;
+const CTRL: u32 = 1 << 2;
+/// X11 keysym of the acute dead key (`XK_dead_acute`).
+const DEAD_ACUTE: u32 = 0xfe51;
+/// X11 keysyms of Return and BackSpace.
+const RETURN: u32 = 0xff0d;
+const BACKSPACE: u32 = 0xff08;
+/// The day `scripts/fcitx5-bridge-test.sh` seeds into the throwaway
+/// Fcitx5's `typing_stats.json` before it starts, with its `ime_chars`,
+/// `direct_chars` and `commits`.
+const SEEDED_DAY: &str = "2000-01-01";
+const SEEDED_COUNTS: (i64, i64, i64) = (7, 3, 2);
+
+/// The typing statistics tests send keystrokes, and the bridge persists
+/// what it counts: refuse to run them against anything but the throwaway
+/// Fcitx5 of `scripts/fcitx5-bridge-test.sh`, which moves the data
+/// directory to a temp dir.
+fn require_sandboxed_data_dir() {
+    assert!(
+        std::env::var_os("XDG_DATA_HOME").is_some(),
+        "refusing to write typing statistics outside the test sandbox; \
+         run with scripts/fcitx5-bridge-test.sh"
+    );
+}
+
+/// Play the application: create an input context through Fcitx5's D-Bus
+/// frontend and give it focus.
+async fn create_focused_context(
+    connection: &zbus::Connection,
+    program: &str,
+) -> zbus::zvariant::OwnedObjectPath {
+    let reply = connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            FRONTEND_PATH,
+            Some(FRONTEND_INTERFACE),
+            "CreateInputContext",
+            &(vec![("program", program)],),
+        )
+        .await
+        .expect("create input context");
+    let (context, _uuid): (zbus::zvariant::OwnedObjectPath, Vec<u8>) =
+        reply.body().deserialize().expect("input context reply");
+    connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            context.as_str(),
+            Some(CONTEXT_INTERFACE),
+            "FocusIn",
+            &(),
+        )
+        .await
+        .expect("focus input context");
+    context
+}
+
+/// One `ProcessKeyEvent(keyval, keycode, state, is_release, time)` on
+/// `context`; returns whether Fcitx5 consumed the key.
+async fn send_key(
+    connection: &zbus::Connection,
+    context: &zbus::zvariant::OwnedObjectPath,
+    keyval: u32,
+    state: u32,
+    is_release: bool,
+) -> bool {
+    connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            context.as_str(),
+            Some(CONTEXT_INTERFACE),
+            "ProcessKeyEvent",
+            &(keyval, 0_u32, state, is_release, 0_u32),
+        )
+        .await
+        .expect("ProcessKeyEvent")
+        .body()
+        .deserialize::<bool>()
+        .expect("ProcessKeyEvent reply")
+}
+
+/// Press and release `keyval` without modifiers.
+async fn tap_key(
+    connection: &zbus::Connection,
+    context: &zbus::zvariant::OwnedObjectPath,
+    keyval: u32,
+) {
+    send_key(connection, context, keyval, 0, false).await;
+    send_key(connection, context, keyval, 0, true).await;
+}
+
+async fn set_capability(
+    connection: &zbus::Connection,
+    context: &zbus::zvariant::OwnedObjectPath,
+    flags: u64,
+) {
+    connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            context.as_str(),
+            Some(CONTEXT_INTERFACE),
+            "SetCapability",
+            &(flags,),
+        )
+        .await
+        .expect("set capability");
+}
+
+/// The bridge's live typing stats as `GetTypingStats` returns them. The
+/// bridge loads the seeded day from disk when it starts and rewrites the
+/// file on every flush, so each call also checks that the day survived.
+async fn typing_stats(connection: &zbus::Connection) -> serde_json::Value {
+    let reply = connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            voiceless::fcitx5::PATH,
+            Some(voiceless::fcitx5::INTERFACE),
+            "GetTypingStats",
+            &(),
+        )
+        .await
+        .expect("GetTypingStats D-Bus call");
+    let (ok, payload): (bool, String) = reply.body().deserialize().expect("stats reply");
+    assert!(ok, "GetTypingStats returned ok=false: {payload}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&payload).expect("valid typing_stats JSON");
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(
+        counts_of(&parsed["days"][SEEDED_DAY]),
+        Some(SEEDED_COUNTS),
+        "the day seeded on disk must survive load and flush"
+    );
+    parsed
+}
+
+/// `(ime_chars, direct_chars, commits)` of one day bucket.
+fn counts_of(day: &serde_json::Value) -> Option<(i64, i64, i64)> {
+    if day.is_null() {
+        return None;
+    }
+    Some((
+        day["ime_chars"].as_i64().unwrap_or(0),
+        day["direct_chars"].as_i64().unwrap_or(0),
+        day["commits"].as_i64().unwrap_or(0),
+    ))
+}
+
+/// `(ime_chars, direct_chars, commits)` summed over every day, so the
+/// checks do not depend on the local date.
+async fn typing_totals(connection: &zbus::Connection) -> (i64, i64, i64) {
+    let stats = typing_stats(connection).await;
+    let mut totals = (0, 0, 0);
+    if let Some(days) = stats["days"].as_object() {
+        for (day, entry) in days {
+            let (ime, direct, commits) =
+                counts_of(entry).unwrap_or_else(|| panic!("day {day} has no counts"));
+            totals.0 += ime;
+            totals.1 += direct;
+            totals.2 += commits;
+        }
+    }
+    totals
+}
+
+/// A commit produced by an input method counts as manual typing: the
+/// keyboard engine composes `dead_acute` + `e` and commits "e-acute"
+/// through the same `CommitString` path Rime uses, so `ime_chars` grows by
+/// one character and `commits` by one. In a password context the same keys
+/// are not counted.
+#[tokio::test]
+async fn input_method_commit_counts_as_manual_typing() {
+    if std::env::var_os("VOICELESS_FCITX5_BRIDGE_TEST").is_none() {
+        eprintln!("skipped: set VOICELESS_FCITX5_BRIDGE_TEST=1");
+        return;
+    }
+    require_sandboxed_data_dir();
+    let connection = zbus::Connection::session().await.expect("session bus");
+    let context = create_focused_context(&connection, "voiceless-ime-test").await;
+    let (ime0, direct0, commits0) = typing_totals(&connection).await;
+
+    tap_key(&connection, &context, DEAD_ACUTE).await;
+    tap_key(&connection, &context, u32::from(b'e')).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0 + 1, direct0, commits0 + 1),
+        "the composed commit must count as one input-method commit"
+    );
+
+    set_capability(&connection, &context, PASSWORD_CAPABILITY).await;
+    tap_key(&connection, &context, DEAD_ACUTE).await;
+    tap_key(&connection, &context, u32::from(b'a')).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0 + 1, direct0, commits0 + 1),
+        "password field commits must be ignored"
+    );
+}
+
+/// Direct printable keystrokes increment `direct_chars`, while Voiceless
+/// self-commits, Ctrl shortcuts, non-printable keys, and password contexts
+/// are excluded. `GetTypingStats` returns valid JSON and persists it with
+/// 0600 permissions to `$XDG_DATA_HOME/voiceless/typing_stats.json`.
+#[tokio::test]
+async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords() {
+    if std::env::var_os("VOICELESS_FCITX5_BRIDGE_TEST").is_none() {
+        eprintln!("skipped: set VOICELESS_FCITX5_BRIDGE_TEST=1");
+        return;
+    }
+    require_sandboxed_data_dir();
+    let connection = zbus::Connection::session().await.expect("session bus");
+    let context = create_focused_context(&connection, "voiceless-stats-test").await;
+    let (ime0, direct0, commits0) = typing_totals(&connection).await;
+
+    // 1) Voiceless self-commit must NOT increment manual stats.
+    let client = voiceless::fcitx5::Fcitx5Client::spawn();
+    let commit_reply = client.commit("语音测试不计入手动").await.expect("commit");
+    assert!(commit_reply.0, "commit failed: {commit_reply:?}");
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0, commits0),
+        "Voiceless self-commit must not increment manual typing stats"
+    );
+
+    // 1b) Nor does the context-bound commit Voiceless uses for dictation.
+    let (focused, context_id): (bool, String) = connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            voiceless::fcitx5::PATH,
+            Some(voiceless::fcitx5::INTERFACE),
+            "FocusedContext",
+            &(),
+        )
+        .await
+        .expect("FocusedContext D-Bus call")
+        .body()
+        .deserialize()
+        .expect("focused context reply");
+    assert!(focused, "no focused input context: {context_id}");
+    let bound: (bool, String) = connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            voiceless::fcitx5::PATH,
+            Some(voiceless::fcitx5::INTERFACE),
+            "CommitToContext",
+            &(&context_id, "语音听写不计入手动"),
+        )
+        .await
+        .expect("CommitToContext D-Bus call")
+        .body()
+        .deserialize()
+        .expect("bound commit reply");
+    assert!(bound.0, "bound commit failed: {bound:?}");
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0, commits0),
+        "a dictation commit bound to the input context must not count either"
+    );
+
+    // 2) Printable keys 'a' (its release is ignored), Shift+'B' and space.
+    send_key(&connection, &context, u32::from(b'a'), 0, false).await;
+    send_key(&connection, &context, u32::from(b'a'), 0, true).await;
+    send_key(&connection, &context, u32::from(b'B'), SHIFT, false).await;
+    send_key(&connection, &context, u32::from(b' '), 0, false).await;
+
+    // 3) Ctrl+c, Return and BackSpace are not typing.
+    send_key(&connection, &context, u32::from(b'c'), CTRL, false).await;
+    tap_key(&connection, &context, RETURN).await;
+    tap_key(&connection, &context, BACKSPACE).await;
+
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0 + 3, commits0),
+        "expected +3 direct_chars for 'a', 'B' and space only"
+    );
+
+    // 4) Password context must NOT increment direct_chars.
+    set_capability(&connection, &context, PASSWORD_CAPABILITY).await;
+    tap_key(&connection, &context, u32::from(b'x')).await;
+    tap_key(&connection, &context, u32::from(b'y')).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0 + 3, commits0),
+        "password field keystrokes must be ignored"
+    );
+
+    // 5) The counts are on disk, next to the seeded day, with mode 0600.
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").expect("HOME")).join(".local/share")
+        });
+    let stats_path = data_home.join("voiceless/typing_stats.json");
+    let raw = std::fs::read_to_string(&stats_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", stats_path.display()));
+    let on_disk: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON on disk");
+    assert_eq!(counts_of(&on_disk["days"][SEEDED_DAY]), Some(SEEDED_COUNTS));
+    let persisted = typing_totals(&connection).await;
+    assert_eq!(persisted, (ime0, direct0 + 3, commits0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&stats_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "typing_stats.json must have 0600 permissions");
+    }
+}

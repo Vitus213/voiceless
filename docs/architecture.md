@@ -231,7 +231,11 @@ VRAM is free for the new one.
   partial as underlined preedit in the focused field; `CommitString`
   replaces it with the final text. The bridge (`fcitx5-bridge/`) is a
   small Fcitx5 addon that commits into the most recent focused input
-  context and reports the target program.
+  context and reports the target program. It also counts manual typing:
+  input-method commits as `ime_chars`, printable keys the input method
+  did not consume as `direct_chars`, and never its own commits, password
+  fields or shortcut chords. Per-day totals only are kept, served by
+  `GetTypingStats` and written to `typing_stats.json` with mode `0600`.
 - **`copy`**: `wl-copy` the text and leave it for the user to paste.
 
 `ConfiguredInjector` reads the focused window when recording starts and again
