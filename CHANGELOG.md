@@ -4,6 +4,18 @@ Releases are tagged `v<major>.<minor>.<patch>`. Entries up to 0.1.0 are grouped 
 the day the work landed on `main`; commit hashes refer to
 <https://github.com/Vitus213/voiceless>.
 
+## Unreleased
+
+### Added
+
+- The Fcitx5 bridge counts manual typing as per-day totals that other tools
+  can set against the voice statistics. Input-method commits add to
+  `ime_chars` and direct printable keystrokes to `direct_chars`; Voiceless's
+  own commits and password fields are not counted. Read the totals over
+  `dev.voiceless.Fcitx5Bridge1.GetTypingStats`. They are stored in
+  `$XDG_DATA_HOME/voiceless/typing_stats.json` with mode `0600` for 90 days.
+  Only counts are kept, never the typed text. (5b05c96)
+
 ## 0.2.1 - 2026-11-28
 
 Linux shortcuts can now use Ctrl+Win without an extra key. In the console,
