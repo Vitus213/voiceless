@@ -187,6 +187,7 @@ Sections: `asr`, `cloud`, `doubao`, `local`, `text`, `hotkey`, `audio`,
 | GET | `/api/records/facets` | — | `modes`, `apps`, and `models` grouped by value and record count. |
 | GET | `/api/records/export` | Same filters as `/api/records` | `{"csv","exported"}` for the entire filter selection. |
 | GET | `/api/totals` | — | `{"records","characters","duration_seconds"}` (unchanged) |
+| GET | `/api/stats` | `days`, `tz` | Daily recognition counts, lifetime totals and streaks, recognition breakdowns, and manual typing counts. Also available with `voiceless history serve`. |
 | GET | `/api/audio/{id}?token=` | `Range` supported | `audio/wav` (unchanged) |
 | DELETE | `/api/records/{id}` | — | `{"ok": true}` (also removes the recording) |
 | POST | `/api/records/{id}/retranscribe` | `{"model":"sense-voice-int8"}` or an empty body for the active local model | `text`, `cleaned`, `seconds`, `engine`, `record` and a pending `revision`. Requires a daemon, the saved recording and the selected local model. |
@@ -196,6 +197,42 @@ Sections: `asr`, `cloud`, `doubao`, `local`, `text`, `hotkey`, `audio`,
 | POST | `/api/corrections` | `{"original": "…", "corrected": "…"}` | `{"ok": true, "suggestions": [{"from": "张三峰", "to": "张三丰"}]}`. The selected corrections are merged into the chosen global, mode or project vocabulary. |
 
 `HistoryRecord`: `{"id","created_at","duration_seconds","raw_text","processing_mode","processed_text","final_text","status","character_count","asr_provider","asr_model","audio_path","has_audio","app_id"}`. `app_id` can be absent on earlier records. Date bounds use whole-second RFC 3339. `from` is inclusive and `to` is exclusive. Audio filters use the stored recording reference.
+
+`/api/stats` defaults to `days=182&tz=0` and echoes the effective values as
+`days` and `tz_offset_minutes`. `days` is clamped to 1–366 and includes today.
+`tz` is a fixed offset in minutes east of UTC, clamped to −840–840. For example,
+`tz=480` groups records by the calendar date in UTC+08:00. The offset applies
+to every timestamp in the response window. Local dates near a daylight-saving
+transition can therefore differ from the dates you saw when those records were made.
+
+- `totals` contains all-time `records`, `characters` and `duration_seconds`.
+  `daily` contains the same three counts plus `date` (`YYYY-MM-DD`) for each
+  populated day in the window, in ascending date order.
+  `window_totals` sums these counts over the requested window, and `today`
+  gives its ending date in the requested offset.
+- `weeks.current` and `weeks.previous` each contain `records`, `characters`
+  and `duration_seconds`. The current window is the seven dates ending today
+  in the requested offset. The previous window is the preceding seven dates.
+  Both windows use the full available history independently of `days`.
+- `active_days`, `streak_current` and `streak_longest` cover all history. A
+  date with a recognition counts as active. The current streak ends today or
+  yesterday and is zero if the most recent active date is earlier.
+- `providers` and `modes` map nonempty backend and mode IDs to record counts
+  within the requested window.
+- `manual_typing` maps dates from `$XDG_DATA_HOME/voiceless/typing_stats.json`
+  to `ime_chars`, `direct_chars`, `commits` and their character total
+  `manual_chars` (`ime_chars + direct_chars`). Fcitx5 records each bucket on the
+  bridge host's local calendar. The snapshot keeps up to 90 days and contains
+  aggregate counts with date labels. It has no event timestamps or time-zone
+  metadata from which to rebuild a bucket in another zone. The server returns
+  each date as recorded, even when the requested offset would put some typing
+  on a different date. A missing or unreadable snapshot yields `{}`.
+- `manual_typing_calendar.today` is today's date in the console host's local
+  time zone. `manual_typing_calendar.voice_characters_today` counts recognition
+  characters on that same host-local date, independently of `tz`. Overview
+  uses these fields for today's comparison when there is a manual bucket for
+  that date. The match assumes the console and bridge use the same host time
+  zone. The voice heatmap and trend use the requested fixed offset.
 
 The daemon reuses a compatible warm model or loads the selected model for the recording. A Sherpa-ONNX model uses CPU even when live GGUF dictation uses Vulkan. The pending revision records the model and device. Adoption is a separate request.
 

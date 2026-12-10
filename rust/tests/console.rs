@@ -397,6 +397,120 @@ async fn revision_updates_merge_fields_and_reject_overwriting_manual_edits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_endpoint_reports_daily_totals_streaks_breakdowns_and_manual_typing() {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
+
+    let fixture = start().await;
+    let root = fixture._root.path();
+    let record = HistoryStore::open(root.join("history.sqlite3"))
+        .unwrap()
+        .get(&fixture.record_id)
+        .unwrap()
+        .unwrap();
+    let date = OffsetDateTime::parse(&record.created_at, &Rfc3339)
+        .unwrap()
+        .to_offset(UtcOffset::from_hms(8, 0, 0).unwrap())
+        .date()
+        .to_string();
+    let host_date: String = rusqlite::Connection::open_in_memory()
+        .unwrap()
+        .query_row(
+            "SELECT date(?1, 'localtime')",
+            [&record.created_at],
+            |row| row.get(0),
+        )
+        .unwrap();
+    std::fs::write(
+        root.join("typing_stats.json"),
+        json!({
+            "days": { (host_date.clone()): { "ime_chars": 800, "direct_chars": 200, "commits": 142 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let stats = get(&fixture, "/api/stats?days=30&tz=480");
+    assert_eq!(
+        stats,
+        json!({
+            "days": 30, "tz_offset_minutes": 480,
+            "totals": { "records": 1, "characters": 6, "duration_seconds": 0.016 },
+            "today": date,
+            "window_totals": { "records": 1, "characters": 6, "duration_seconds": 0.016 },
+            "weeks": {
+                "current": { "records": 1, "characters": 6, "duration_seconds": 0.016 },
+                "previous": { "records": 0, "characters": 0, "duration_seconds": 0.0 }
+            },
+            "daily": [{ "date": date, "records": 1, "characters": 6, "duration_seconds": 0.016 }],
+            "streak_current": 1, "streak_longest": 1, "active_days": 1,
+            "providers": { "local-offline": 1 }, "modes": { "quick": 1 },
+            "manual_typing_calendar": { "today": host_date, "voice_characters_today": 6 },
+            "manual_typing": { (host_date): { "ime_chars": 800, "direct_chars": 200, "commits": 142, "manual_chars": 1000 } }
+        })
+    );
+
+    // An opposing request offset can move recognition to a different date,
+    // but the bridge's date keys and the host-local comparison must stay put.
+    let west = get(&fixture, "/api/stats?days=1&tz=-840");
+    let east = get(&fixture, "/api/stats?days=1&tz=840");
+    assert_ne!(west["daily"][0]["date"], east["daily"][0]["date"]);
+    for shifted in [west, east] {
+        assert_eq!(
+            shifted["manual_typing_calendar"],
+            stats["manual_typing_calendar"]
+        );
+        assert_eq!(shifted["manual_typing"], stats["manual_typing"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_endpoint_requires_loopback_and_token_and_handles_empty_history() {
+    let fixture = start().await;
+    let url = format!("{}/api/stats", fixture.base);
+    assert_eq!(status(ureq::get(&url).call()), 403);
+    assert_eq!(
+        status(
+            ureq::get(&url)
+                .set("Host", "example.com")
+                .set("X-Voiceless-Token", TOKEN)
+                .call()
+        ),
+        421
+    );
+
+    send(
+        &fixture,
+        "DELETE",
+        &format!("/api/records/{}", fixture.record_id),
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&fixture, "/api/stats"),
+        json!({
+            "days": 182, "tz_offset_minutes": 0,
+            "totals": { "records": 0, "characters": 0, "duration_seconds": 0.0 },
+            "today": time::OffsetDateTime::now_utc().date().to_string(),
+            "window_totals": { "records": 0, "characters": 0, "duration_seconds": 0.0 },
+            "weeks": {
+                "current": { "records": 0, "characters": 0, "duration_seconds": 0.0 },
+                "previous": { "records": 0, "characters": 0, "duration_seconds": 0.0 }
+            },
+            "manual_typing_calendar": {
+                "today": rusqlite::Connection::open_in_memory().unwrap()
+                    .query_row("SELECT date('now', 'localtime')", [], |row| row.get::<_, String>(0)).unwrap(),
+                "voice_characters_today": 0
+            },
+            "daily": [], "streak_current": 0, "streak_longest": 0, "active_days": 0,
+            "providers": {}, "modes": {}, "manual_typing": {}
+        })
+    );
+    let capped = get(&fixture, "/api/stats?days=500&tz=-999");
+    assert_eq!(capped["days"], 366);
+    assert_eq!(capped["tz_offset_minutes"], -840);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_export_and_clear_omit_credentials_and_keep_other_keys() {
     use std::os::unix::fs::PermissionsExt;
 

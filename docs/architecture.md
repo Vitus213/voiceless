@@ -322,6 +322,15 @@ the response says whether the engine must be reloaded. The page is a
 dependency-free single-page app embedded with `include_str!`. Routes are
 listed in [`console-api.md`](console-api.md).
 
+Overview reads `/api/stats` and the six latest `/api/records`. The history
+store groups recognition counts by date using the browser's fixed UTC offset
+and computes both seven-day windows and streaks. Fcitx5 stores manual counts
+by host-local date. The day comparison uses a separate host-local recognition
+count and keeps the heatmap on the browser's calendar. Both sources are
+available in standalone mode. The shared event stream refreshes Overview when
+a dictation completes or a fresh snapshot arrives. Live remains the
+default for an already configured console.
+
 Two native front ends sit beside the web console. `voiceless-desktop`
 (`desktop/`, Tauri 2) is the packaged desktop host: one window over the
 console the daemon serves, plus a tray. `voiceless-ui` (GPUI) is a separate

@@ -342,8 +342,9 @@ history and settings until you exit. `voiceless web --no-open` prints the URL.
 
 ![An expanded demo record: waveform, progress bar, final text, and the re-transcribe / fix / delete actions](docs/images/history-console-playing.png)
 
-Seven pages behind an icon rail, one embedded app (no CDN, works offline). A session strip with the push-to-talk key, the mode picker, the live waveform and the last session's numbers stays above every page; the theme follows the OS unless pinned from the rail:
+The embedded console works offline. A session strip with the push-to-talk key, the mode picker, the live waveform and the last session's numbers stays above every page. The theme follows the OS unless pinned from the rail.
 
+- **总览 / Overview**. Daily dictation and manual typing, the previous-week comparison, streaks, voice charts, recognition backends, and recent dictations you can copy.
 - **实时 / Live**: the transcript as it forms, start/stop/cancel, the loaded engine and GPU memory, live daemon logs.
 - **识别引擎 / Engine**: primary and fallback backend, the batch backend, the local model and device, fast preview, Doubao/cloud credentials (write-only), model installs with progress.
 - **词库 / Vocabulary**. Global, mode, and project hotwords, replacements and regex rules. Review duplicates and conflicts before importing JSON, export the selected scope, and choose a scope when adding a history correction.

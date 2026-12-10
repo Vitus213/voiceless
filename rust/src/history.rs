@@ -45,6 +45,7 @@
 
 pub mod retention;
 pub mod revisions;
+pub(crate) mod typing_stats;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -53,8 +54,8 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
+use time::format_description::well_known::{Iso8601, Rfc3339};
+use time::{Date, OffsetDateTime, UtcOffset};
 
 use crate::coordinator::HistoryEntry;
 
@@ -157,13 +158,62 @@ pub struct HistoryPage {
     pub next_cursor: Option<String>,
 }
 
-/// Aggregates over every row: `COUNT(*)`, summed `character_count` and
-/// summed `duration_seconds` (NULLs count as 0).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Row count, sum of stored character counts and sum of durations for a
+/// set of history records. Unknown counts and durations contribute zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct HistoryTotals {
     pub records: i64,
     pub characters: i64,
     pub duration_seconds: f64,
+}
+
+impl HistoryTotals {
+    fn add_day(&mut self, day: &DailyStat) {
+        self.records += day.records;
+        self.characters += day.characters;
+        self.duration_seconds += day.duration_seconds;
+    }
+}
+
+/// Recognition totals for one local calendar date in `YYYY-MM-DD` form.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DailyStat {
+    pub date: String,
+    pub records: i64,
+    pub characters: i64,
+    pub duration_seconds: f64,
+}
+
+/// The two adjacent seven-day windows on the requested calendar.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct HistoryWeeks {
+    pub current: HistoryTotals,
+    pub previous: HistoryTotals,
+}
+
+/// Today on the console host's calendar, which the Fcitx5 bridge uses.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ManualTypingCalendar {
+    pub today: String,
+    pub voice_characters_today: i64,
+}
+
+/// Trailing daily and category counts alongside lifetime totals and streaks.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoryStats {
+    pub totals: HistoryTotals,
+    pub today: String,
+    pub window_totals: HistoryTotals,
+    pub weeks: HistoryWeeks,
+    pub manual_typing_calendar: ManualTypingCalendar,
+    pub days: i64,
+    pub tz_offset_minutes: i32,
+    pub daily: Vec<DailyStat>,
+    pub streak_current: i64,
+    pub streak_longest: i64,
+    pub active_days: i64,
+    pub providers: BTreeMap<String, i64>,
+    pub modes: BTreeMap<String, i64>,
 }
 
 /// Which rows a search selects, as the query string or the command line
@@ -577,22 +627,193 @@ impl HistoryStore {
     /// Row count, summed characters and summed duration over the whole
     /// table (one aggregate query).
     pub fn totals(&self) -> Result<HistoryTotals, HistoryError> {
-        let connection = self.connect()?;
-        connection
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(character_count), 0),
+        Self::totals_on(&self.connect()?).map_err(stats_db_error)
+    }
+
+    fn totals_on(connection: &Connection) -> rusqlite::Result<HistoryTotals> {
+        connection.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(character_count), 0),
                         COALESCE(SUM(duration_seconds), 0.0)
                  FROM recognition_history",
-                [],
+            [],
+            |row| {
+                Ok(HistoryTotals {
+                    records: row.get(0)?,
+                    characters: row.get(1)?,
+                    duration_seconds: row.get(2)?,
+                })
+            },
+        )
+    }
+
+    /// Aggregate the last `days` calendar days (1–366), including today, using
+    /// a fixed offset in minutes east of UTC (−840 to 840). Streaks count all
+    /// distinct active dates and remain current through the following day.
+    pub fn daily_stats(
+        &self,
+        days: i64,
+        tz_offset_minutes: i32,
+    ) -> Result<HistoryStats, HistoryError> {
+        self.daily_stats_at(days, tz_offset_minutes, OffsetDateTime::now_utc())
+    }
+
+    fn daily_stats_at(
+        &self,
+        days: i64,
+        tz_offset_minutes: i32,
+        now: OffsetDateTime,
+    ) -> Result<HistoryStats, HistoryError> {
+        let days = days.clamp(1, 366);
+        let tz_offset_minutes = tz_offset_minutes.clamp(-840, 840);
+        let offset = UtcOffset::from_whole_seconds(tz_offset_minutes * 60)
+            .expect("clamped to a valid UTC offset");
+        let today = now.to_offset(offset).date();
+        let start = (today - time::Duration::days(days - 1)).to_string();
+        let week_start = (today - time::Duration::days(6)).to_string();
+        let previous_week_start = (today - time::Duration::days(13)).to_string();
+        let end = today.to_string();
+        let modifier = format!("{tz_offset_minutes:+} minutes");
+        // Let SQLite use the timestamp index, with a cushion for local midnight.
+        let cutoff = (now - time::Duration::days(days.max(14) + 1))
+            .format(&Rfc3339)
+            .map_err(|error| HistoryError::Timestamp(error.to_string()))?;
+        let window = params![modifier, cutoff, start, end];
+
+        // The daemon can write while the console reads. All counts should see
+        // the same SQLite snapshot so a dictation cannot land in only one total.
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction().map_err(stats_db_error)?;
+        let totals = Self::totals_on(&transaction).map_err(stats_db_error)?;
+        // This query follows the host's per-timestamp local offset, including
+        // DST, so its numerator uses the same day as the Fcitx5 snapshot.
+        let now_str = now
+            .format(&Rfc3339)
+            .map_err(|error| HistoryError::Timestamp(error.to_string()))?;
+        let manual_typing_calendar = transaction
+            .query_row(
+                "SELECT date(?1, 'localtime'), COALESCE((
+                     SELECT SUM(character_count) FROM recognition_history
+                     WHERE created_at >= strftime('%Y-%m-%dT00:00:00Z', ?1, '-2 days')
+                       AND date(created_at, 'localtime') = date(?1, 'localtime')
+                 ), 0)",
+                [now_str],
                 |row| {
-                    Ok(HistoryTotals {
-                        records: row.get(0)?,
-                        characters: row.get(1)?,
-                        duration_seconds: row.get(2)?,
+                    Ok(ManualTypingCalendar {
+                        today: row.get(0)?,
+                        voice_characters_today: row.get(1)?,
                     })
                 },
             )
-            .map_err(|error| HistoryError::Database(error.to_string()))
+            .map_err(stats_db_error)?;
+
+        let mut weeks = HistoryWeeks::default();
+        let mut window_totals = HistoryTotals::default();
+        let mut daily = Vec::new();
+        {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT substr(datetime(created_at, ?1), 1, 10) AS day, COUNT(*),
+                            COALESCE(SUM(character_count), 0), COALESCE(SUM(duration_seconds), 0.0)
+                     FROM recognition_history WHERE created_at >= ?2
+                     GROUP BY day HAVING day BETWEEN ?3 AND ?4 ORDER BY day",
+                )
+                .map_err(stats_db_error)?;
+            let rows = statement
+                .query_map(
+                    params![
+                        modifier,
+                        cutoff,
+                        start.as_str().min(previous_week_start.as_str()),
+                        end
+                    ],
+                    |row| {
+                        Ok(DailyStat {
+                            date: row.get(0)?,
+                            records: row.get(1)?,
+                            characters: row.get(2)?,
+                            duration_seconds: row.get(3)?,
+                        })
+                    },
+                )
+                .map_err(stats_db_error)?;
+            for row in rows {
+                let day = row.map_err(stats_db_error)?;
+                let week = if day.date >= week_start {
+                    Some(&mut weeks.current)
+                } else if day.date >= previous_week_start {
+                    Some(&mut weeks.previous)
+                } else {
+                    None
+                };
+                if let Some(week) = week {
+                    week.add_day(&day);
+                }
+                if day.date >= start {
+                    window_totals.add_day(&day);
+                    daily.push(day);
+                }
+            }
+        }
+
+        let breakdown = |column| -> rusqlite::Result<BTreeMap<String, i64>> {
+            let mut statement = transaction.prepare(&format!(
+                "SELECT {column}, COUNT(*) FROM recognition_history
+                 WHERE created_at >= ?2 AND substr(datetime(created_at, ?1), 1, 10) BETWEEN ?3 AND ?4
+                   AND {column} <> '' GROUP BY {column}"
+            ))?;
+            let rows = statement.query_map(window, |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        };
+        let providers = breakdown("asr_provider").map_err(stats_db_error)?;
+        let modes = breakdown("processing_mode").map_err(stats_db_error)?;
+
+        let mut statement = transaction
+            .prepare(
+                "SELECT DISTINCT substr(datetime(created_at, ?1), 1, 10) AS day
+             FROM recognition_history WHERE day IS NOT NULL ORDER BY day",
+            )
+            .map_err(stats_db_error)?;
+        let mut dates = statement.query([modifier]).map_err(stats_db_error)?;
+        let (mut active_days, mut run, mut streak_longest) = (0, 0, 0);
+        let mut last: Option<Date> = None;
+        while let Some(row) = dates.next().map_err(stats_db_error)? {
+            let Ok(raw) = row.get_ref(0).map_err(stats_db_error)?.as_str() else {
+                continue;
+            };
+            let Ok(date) = Date::parse(raw, &Iso8601::DATE) else {
+                continue;
+            };
+            run = if last.and_then(Date::next_day) == Some(date) {
+                run + 1
+            } else {
+                1
+            };
+            streak_longest = streak_longest.max(run);
+            active_days += 1;
+            last = Some(date);
+        }
+        let streak_current =
+            if last.is_some() && (last == Some(today) || last == today.previous_day()) {
+                run
+            } else {
+                0
+            };
+
+        Ok(HistoryStats {
+            totals,
+            today: end,
+            window_totals,
+            weeks,
+            manual_typing_calendar,
+            days,
+            tz_offset_minutes,
+            daily,
+            streak_current,
+            streak_longest,
+            active_days,
+            providers,
+            modes,
+        })
     }
 
     /// Row counts per `asr_provider` and per `asr_model` over the trailing
@@ -784,7 +1005,9 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRecord> {
         processed_text: row.get(5)?,
         final_text: row.get(6)?,
         status: row.get(7)?,
-        character_count: row.get(8)?,
+        // Some legacy rows lack a stored count. The aggregate queries also
+        // treat an unknown count as contributing zero characters.
+        character_count: row.get::<_, Option<i64>>(8)?.unwrap_or_default(),
         asr_provider: row.get(9)?,
         asr_model: row.get(10)?,
         audio_path: row.get(11)?,
@@ -1118,6 +1341,10 @@ fn audio_paths_for(
         .map_err(|error| HistoryError::Database(error.to_string()))
 }
 
+fn stats_db_error(error: rusqlite::Error) -> HistoryError {
+    HistoryError::Database(error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,6 +1354,216 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary root");
         let store = HistoryStore::open(root.path().join("history.sqlite3")).expect("open store");
         (root, store)
+    }
+
+    #[test]
+    fn daily_stats_empty_history() {
+        let (_root, store) = database();
+        let stats = store.daily_stats(0, -900).unwrap();
+        assert_eq!((stats.days, stats.tz_offset_minutes), (1, -840));
+        assert_eq!(
+            stats.totals,
+            HistoryTotals {
+                records: 0,
+                characters: 0,
+                duration_seconds: 0.0
+            }
+        );
+        assert!(stats.daily.is_empty());
+        assert!(stats.providers.is_empty());
+        assert!(stats.modes.is_empty());
+        assert_eq!(
+            (
+                stats.streak_current,
+                stats.streak_longest,
+                stats.active_days
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    fn add_stats_record(
+        store: &HistoryStore,
+        created_at: &str,
+        characters: i64,
+        duration: Option<f64>,
+        provider: Option<&str>,
+        mode: Option<&str>,
+    ) {
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO recognition_history
+             (id, created_at, raw_text, final_text, status, character_count, duration_seconds,
+              asr_provider, processing_mode)
+             VALUES (lower(hex(randomblob(16))), ?1, '', '', 'completed', ?2, ?3, ?4, ?5)",
+                params![created_at, characters, duration, provider, mode],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn daily_stats_aggregate_shifted_days_and_scope_breakdowns() {
+        let (_root, store) = database();
+        add_stats_record(
+            &store,
+            "2026-02-27T15:59:59Z",
+            12,
+            Some(2.0),
+            Some("old"),
+            Some("old"),
+        );
+        add_stats_record(
+            &store,
+            "2026-02-27T16:00:00Z",
+            5,
+            Some(1.25),
+            Some("local"),
+            Some("quick"),
+        );
+        add_stats_record(&store, "2026-02-28T15:59:59Z", 7, None, None, Some(""));
+        add_stats_record(
+            &store,
+            "2026-02-28T16:00:00Z",
+            8,
+            Some(2.5),
+            Some("cloud"),
+            Some("quick"),
+        );
+        let now = OffsetDateTime::parse("2026-03-01T04:00:00Z", &Rfc3339).unwrap();
+        let stats = store.daily_stats_at(2, 480, now).unwrap();
+        assert_eq!((stats.days, stats.tz_offset_minutes), (2, 480));
+        assert_eq!(
+            stats.totals,
+            HistoryTotals {
+                records: 4,
+                characters: 32,
+                duration_seconds: 5.75
+            }
+        );
+        let days: Vec<_> = stats
+            .daily
+            .iter()
+            .map(|day| {
+                (
+                    day.date.as_str(),
+                    day.records,
+                    day.characters,
+                    day.duration_seconds,
+                )
+            })
+            .collect();
+        assert_eq!(
+            days,
+            [("2026-02-28", 2, 12, 1.25), ("2026-03-01", 1, 8, 2.5)]
+        );
+        assert_eq!(
+            stats.providers,
+            BTreeMap::from([("cloud".into(), 1), ("local".into(), 1)])
+        );
+        assert_eq!(stats.modes, BTreeMap::from([("quick".into(), 2)]));
+        assert_eq!(
+            (
+                stats.streak_current,
+                stats.streak_longest,
+                stats.active_days
+            ),
+            (3, 3, 3)
+        );
+    }
+
+    #[test]
+    fn daily_stats_weeks_use_the_local_offset_independently_of_daily_range() {
+        let (_root, store) = database();
+        let now = OffsetDateTime::parse("2026-03-01T05:00:00Z", &Rfc3339).unwrap();
+        for (timestamp, characters) in [
+            ("2026-02-15T15:59:59Z", 100),
+            ("2026-02-15T16:00:00Z", 2),
+            ("2026-02-22T15:59:59Z", 3),
+            ("2026-02-22T16:00:00Z", 7),
+            ("2026-02-28T16:00:00Z", 11),
+        ] {
+            add_stats_record(
+                &store,
+                timestamp,
+                characters,
+                Some(2.0),
+                Some("local"),
+                None,
+            );
+        }
+        let stats = store.daily_stats_at(1, 480, now).unwrap();
+        assert_eq!(stats.daily.len(), 1);
+        assert_eq!(stats.today, "2026-03-01");
+        assert_eq!(
+            stats.window_totals,
+            HistoryTotals {
+                records: 1,
+                characters: 11,
+                duration_seconds: 2.0
+            }
+        );
+        assert_eq!(stats.providers, BTreeMap::from([("local".into(), 1)]));
+        assert_eq!(
+            stats.weeks.current,
+            HistoryTotals {
+                records: 2,
+                characters: 18,
+                duration_seconds: 4.0
+            }
+        );
+        assert_eq!(
+            stats.weeks.previous,
+            HistoryTotals {
+                records: 2,
+                characters: 5,
+                duration_seconds: 4.0
+            }
+        );
+    }
+
+    #[test]
+    fn daily_stats_streak_survives_yesterday_and_resets_after_a_gap() {
+        let (_root, store) = database();
+        let now = OffsetDateTime::parse("2026-03-01T12:00:00Z", &Rfc3339).unwrap();
+        for day in ["2026-02-23", "2026-02-24", "2026-02-25"] {
+            add_stats_record(&store, &format!("{day}T00:00:00Z"), 0, None, None, None);
+        }
+        let stats = store.daily_stats_at(1, 0, now).unwrap();
+        assert!(stats.daily.is_empty());
+        assert_eq!(
+            (
+                stats.streak_current,
+                stats.streak_longest,
+                stats.active_days
+            ),
+            (0, 3, 3)
+        );
+
+        add_stats_record(&store, "2026-02-28T00:00:00Z", 0, None, None, None);
+        let stats = store.daily_stats_at(1, 0, now).unwrap();
+        assert!(stats.daily.is_empty());
+        assert_eq!(
+            (
+                stats.streak_current,
+                stats.streak_longest,
+                stats.active_days
+            ),
+            (1, 3, 4)
+        );
+
+        add_stats_record(&store, "2026-03-01T00:00:00Z", 0, None, None, None);
+        let stats = store.daily_stats_at(1, 0, now).unwrap();
+        assert_eq!(stats.daily.len(), 1);
+        assert_eq!(
+            (
+                stats.streak_current,
+                stats.streak_longest,
+                stats.active_days
+            ),
+            (2, 3, 5)
+        );
     }
 
     /// `EXPLAIN QUERY PLAN` of a page selected by `conditions`: one line

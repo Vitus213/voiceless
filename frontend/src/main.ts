@@ -5,6 +5,7 @@ import { JobsPage } from './jobs';
 import { MeetingsPage } from './meetings';
 import { MeetingReviewPage } from './meeting-review';
 import { AnnotationPage } from './annotation';
+import { OverviewPage } from './overview';
 import { applyStoredMotion, focusSetting, openDisplayMenu, type Setting } from './search';
 import {
   DiagnosticsPage,
@@ -49,8 +50,10 @@ declare global {
   }
 }
 
+const liveRoute: Route = { id: 'live', title: t('实时'), icon: 'audio-lines', create: LivePage };
 const routes: Route[] = [
-  { id: 'live', title: t('实时'), icon: 'audio-lines', create: LivePage },
+  { id: 'overview', title: t('总览'), icon: 'layers', create: OverviewPage },
+  liveRoute,
   { id: 'setup', title: t('首次试说'), icon: 'mic', create: SetupPage },
   { id: 'engine', title: t('识别引擎'), icon: 'cpu', create: EnginePage },
   { id: 'words', title: t('词库'), icon: 'book-open', create: TextPage },
@@ -135,7 +138,7 @@ async function navigate() {
   if (navigating) return;
   const hash = location.hash;
   const requested = hash.slice(1) || storage.get('page', 'live');
-  const target = routes.find((route) => route.id === requested) ?? routes[0];
+  const target = routes.find((route) => route.id === requested) ?? liveRoute;
   if (current?.id === target.id) return;
   navigating = true;
   try {

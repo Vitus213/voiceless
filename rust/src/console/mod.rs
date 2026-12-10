@@ -373,6 +373,7 @@ fn router(state: Arc<ConsoleState>, show_console: bool) -> Router {
         .route("/jobs/{id}/{action}", post(jobs::action))
         .route("/jobs/{id}/export/{format}", get(jobs::export))
         .route("/totals", get(library::totals))
+        .route("/stats", get(library::stats))
         .route("/audio/{id}", get(library::audio))
         .route("/corrections", post(library::corrections))
         .route("/benchmark", post(library::benchmark))

@@ -14,7 +14,7 @@
 //! the selected local model. The benchmark requires a warm offline engine.
 //! Audio is read from the path stored in the record.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::{ApiError, ApiResult, ConsoleState};
-use crate::history::{HistoryError, HistoryFilter, HistoryRecord, HistoryStore};
+use crate::history::typing_stats::{load_typing_stats, TypingDayStats};
+use crate::history::{HistoryError, HistoryFilter, HistoryRecord, HistoryStats, HistoryStore};
 use crate::models::{
     catalog, default_cache_dir, default_data_dir, import_filename, model_info, HttpDownloader,
     ImportedModel, ModelError, ModelManager, ModelSpec,
@@ -606,6 +607,38 @@ pub async fn totals(State(state): State<Arc<ConsoleState>>) -> ApiResult {
         serde_json::to_value(state.store.totals().map_err(ApiError::internal)?)
             .map_err(ApiError::internal)?,
     ))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct StatsQuery {
+    days: Option<i64>,
+    tz: Option<i32>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct StatsResponse {
+    #[serde(flatten)]
+    voice: HistoryStats,
+    manual_typing: BTreeMap<String, TypingDayStats>,
+}
+
+/// `GET /api/stats`: daily recognition aggregates and the bridge's local
+/// typing counters. Both data sources work without the running daemon.
+pub(super) async fn stats(
+    State(state): State<Arc<ConsoleState>>,
+    Query(query): Query<StatsQuery>,
+) -> Result<Json<StatsResponse>, ApiError> {
+    on_store(state, move |store| {
+        let voice = store.daily_stats(query.days.unwrap_or(182), query.tz.unwrap_or(0))?;
+        // Daemon and standalone both open the history next to the bridge file.
+        let manual_typing = load_typing_stats(&store.path().with_file_name("typing_stats.json"));
+        Ok(StatsResponse {
+            voice,
+            manual_typing,
+        })
+    })
+    .await
+    .map(Json)
 }
 
 /// Strict UUID shape: 36 chars, hex with dashes at 8/13/18/23. Rejecting

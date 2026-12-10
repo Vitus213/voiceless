@@ -276,12 +276,13 @@ const BACKENDS = [
 
 /** Short label for a backend id (also used for history rows' asr_provider). */
 function backendLabel(id) {
-  return {
-    "local-offline": t("本地离线"),
-    "doubao-realtime": t("豆包"),
-    "cloud-realtime": t("百炼"),
-    "local-streaming": t("本地流式"),
-  }[id] || id || t("未知");
+  switch (id) {
+    case "local-offline": return t("本地离线");
+    case "doubao-realtime": return t("豆包");
+    case "cloud-realtime": return t("百炼");
+    case "local-streaming": return t("本地流式");
+    default: return id || t("未知");
+  }
 }
 
 /** Icon for a backend id. */
@@ -4591,6 +4592,7 @@ export {
   api,
   announce,
   app,
+  backendLabel,
   btn,
   confirmDialog,
   deck,
