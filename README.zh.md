@@ -429,6 +429,7 @@ just lint    # cargo fmt --check + clippy -D warnings
 just check   # lint + test + nix flake check -L
 just run …   # nix run . -- …
 just bridge-test  # 在私有 D-Bus 会话里跑 Fcitx5 桥接端到端测试
+just ui-test  # voiceless-ui/ 的 GPUI 端到端测试（独立的 crate 与开发 shell）
 ```
 
 真实质量门禁为 `benchmark asr`（CER ≤ 0.02）；真实延迟门禁为 `benchmark latency`（stop→inject p99 ≤ 1.0 s）。两者见 `docs/low-latency-rust-plan.md` 与 OpenSpec change。缺真实凭据或 Wayland 注入环境时报告 skip，不报告通过。
@@ -438,6 +439,7 @@ just bridge-test  # 在私有 D-Bus 会话里跑 Fcitx5 桥接端到端测试
 - [`CONTRIBUTING.zh.md`](CONTRIBUTING.zh.md)：开发 shell、`just` 配方、已知构建坑、没有麦克风怎么跑会话、如何添加后端 / 模型 / 配置键 / 控制台端点。
 - [`docs/architecture.zh.md`](docs/architecture.zh.md)：进程模型、会话不变量、后端、注入、daemon、控制台、持久化、打包。
 - [`docs/console-api.md`](docs/console-api.md)：控制台全部 HTTP 端点及其安全规则。
+- [`docs/desktop-client.md`](docs/desktop-client.md)（英文）：原生 GPUI 桌面客户端（`voiceless-ui/`）的命令行、数据来源与 vendored 的 Blade 补丁。
 - [`CHANGELOG.md`](CHANGELOG.md) 与 [`SECURITY.md`](SECURITY.md)。
 - 代码：每个 Rust 模块以 `//!` 注释开头；`cargo doc --no-deps --document-private-items` 可渲染整个 crate。
 - 历史：`openspec/changes/migrate-voiceless-native-streaming/`（Rust 切换规格）与 `docs/low-latency-rust-plan.md`（促成它的方案）。

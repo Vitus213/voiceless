@@ -9,6 +9,7 @@ reports/
 !scripts/asr_benchmark/reports/
 rust/target/
 desktop/target/
+voiceless-ui/target/
 desktop/gen/schemas/
 *.wav
 frontend/dist/

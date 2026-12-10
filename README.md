@@ -453,6 +453,7 @@ just lint    # cargo fmt --check + clippy -D warnings
 just check   # lint + test + nix flake check -L
 just run …   # nix run . -- …
 just bridge-test  # Fcitx5 bridge end-to-end test in a private D-Bus session
+just ui-test  # GPUI end-to-end tests of voiceless-ui/ (its own crate and dev shell)
 ```
 
 The real quality gate is `benchmark asr` (CER ≤ 0.02). The real latency gate is `benchmark latency` (stop-to-inject p99 ≤ 1.0 s). Both are documented in `docs/low-latency-rust-plan.md` and the OpenSpec change. Without real credentials or a Wayland injection environment they report skip and never report a pass.
@@ -462,6 +463,7 @@ Documentation:
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): dev shells, `just` recipes, known build quirks, how to run a session without a microphone, how to add a backend, model, config key or console endpoint.
 - [`docs/architecture.md`](docs/architecture.md): process model, session invariants, backends, injection, daemon, console, persistence, packaging.
 - [`docs/console-api.md`](docs/console-api.md): every console HTTP endpoint and its security rules.
+- [`docs/desktop-client.md`](docs/desktop-client.md): the native GPUI desktop client (`voiceless-ui/`): command line, data sources, and the vendored Blade patch.
 - [`CHANGELOG.md`](CHANGELOG.md) and [`SECURITY.md`](SECURITY.md).
 - Code: every Rust module starts with a `//!` comment; `cargo doc --no-deps --document-private-items` renders the crate.
 - History: `openspec/changes/migrate-voiceless-native-streaming/` (the Rust cutover spec) and `docs/low-latency-rust-plan.md` (the plan that led to it).

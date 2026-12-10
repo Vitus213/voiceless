@@ -11,6 +11,7 @@
 nix develop            # x86-64 上提供 CUDA 和 Vulkan SDK，供全特性 lint 使用
 nix develop .#cpu      # 纯 CPU shell：CI 用的就是它，不下载 CUDA
 nix develop .#vulkan   # x86-64 上的 Vulkan SDK，无需 CUDA 工具链
+nix develop .#ui       # 仅 voiceless-ui/：原生 GPUI 桌面客户端
 ```
 
 各个 shell 都导出 `SHERPA_ONNX_LIB_DIR` 和 `LD_LIBRARY_PATH` 以使用 nixpkgs 的 Sherpa-ONNX。
@@ -40,6 +41,8 @@ npm --prefix frontend run test:e2e -- --grep navigation
 | `just check` | `just lint`、`just test`，再 `nix flake check -L`（沙箱内构建并测试 CPU 包，含 doctest） |
 | `just run …` | `nix run . -- …` |
 | `just bridge-test` | 在私有 D-Bus 会话里跑 Fcitx5 桥接端到端测试（`scripts/fcitx5-bridge-test.sh`） |
+| `just ui` | 在 `nix develop .#ui` 内运行 `voiceless-ui/`；`just ui-tray` 从托盘启动 |
+| `just ui-test` | 在 `nix develop .#ui` 内运行 `voiceless-ui/` 的 `cargo test` |
 
 ### 值得知道的坑
 
@@ -85,6 +88,7 @@ rust/src/
   *_cmd.rs           model / mode / history 的薄 CLI 适配层
 rust/tests/          集成测试；`common/mod.rs` 放各种 fake（采集、传输、注入器、历史）
 frontend/            Vite 控制台源码与 Chromium 端到端测试
+voiceless-ui/       原生 GPUI 桌面客户端：独立的 crate 与开发 shell
 fcitx5-bridge/       C++ Fcitx5 插件，暴露 dev.voiceless.Fcitx5Bridge1
 contrib/eww-overlay/ 由 `voiceless ctl watch` 驱动的 eww 浮层
 nix/                 Home Manager 模块、Fcitx5 桥接包
@@ -105,8 +109,9 @@ scripts/asr_benchmark/  `benchmark asr` 用的语料、TTS 生成与归一化
    的 fake 补集成测试；协议代码用抓到的帧补单元测试。需要真实服务的测试必须
    干净地 skip。
 3. **文档同一提交。** 用户可见的改动要同时更新 `README.md` 与 `README.zh.md`，
-   控制台端点更新 `docs/console-api.md`，新模块或不变量更新
-   `docs/architecture.md` 与 `docs/architecture.zh.md`，并补 `CHANGELOG.md`。
+   控制台端点更新 `docs/console-api.md`，桌面客户端更新 `docs/desktop-client.md`，
+   新模块或不变量更新 `docs/architecture.md` 与 `docs/architecture.zh.md`，
+   并补 `CHANGELOG.md`。
 4. **注释解释为什么。** 模块文档（`//!`）写明它在管道里的位置和保证；公开项
    写 `///`；超时、协议细节、规避手段写行内注释。doc 注释里不要放 Rust 代码块
    （`nix flake check` 会把它们当 doctest 编译）。

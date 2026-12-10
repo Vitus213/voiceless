@@ -15,6 +15,13 @@ the day the work landed on `main`; commit hashes refer to
   `dev.voiceless.Fcitx5Bridge1.GetTypingStats`. They are stored in
   `$XDG_DATA_HOME/voiceless/typing_stats.json` with mode `0600` for 90 days.
   Only counts are kept, never the typed text. (5b05c96)
+- Added the native desktop client `voiceless-ui/`, built with GPUI. It draws
+  its own interface with Vulkan, reads the SQLite history, `config.toml` and
+  the manual typing totals directly, and controls the daemon over D-Bus, so
+  the daemon stays free of GUI dependencies. `just ui` runs it and
+  `just ui-test` runs its tests, both in the new `.#ui` development shell.
+  `--summary-json` and `--donut` print the same statistics for shell
+  integrations such as a top-bar widget.
 
 ## 0.2.1 - 2026-11-28
 

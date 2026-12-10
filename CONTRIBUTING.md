@@ -14,6 +14,7 @@ crate itself lives in `rust/`.
 nix develop            # CUDA and Vulkan SDKs on x86-64, including all-features lint
 nix develop .#cpu      # CPU-only shell: what CI uses; no CUDA download
 nix develop .#vulkan   # Vulkan SDK without the CUDA toolchain on x86-64
+nix develop .#ui       # voiceless-ui/ only: the native GPUI desktop client
 ```
 
 Each shell exports `SHERPA_ONNX_LIB_DIR` and `LD_LIBRARY_PATH` to use the
@@ -45,6 +46,8 @@ outside the Nix shell uses `frontend/dist/` by default.
 | `just check` | `just lint`, `just test`, then `nix flake check -L` (builds and tests the CPU package in the sandbox, including doctests) |
 | `just run …` | `nix run . -- …` |
 | `just bridge-test` | end-to-end Fcitx5 bridge test in a private D-Bus session (`scripts/fcitx5-bridge-test.sh`) |
+| `just ui` | runs `voiceless-ui/` in `nix develop .#ui`; `just ui-tray` starts it in the tray |
+| `just ui-test` | `cargo test` of `voiceless-ui/` in `nix develop .#ui` |
 
 ### Quirks worth knowing
 
@@ -94,6 +97,7 @@ rust/src/
   *_cmd.rs           thin CLI adapters for model / mode / history
 rust/tests/          integration tests; `common/mod.rs` holds the fakes (capture, transport, injector, history)
 frontend/            Vite console sources and Chromium end-to-end tests
+voiceless-ui/       native GPUI desktop client: its own crate and dev shell
 fcitx5-bridge/       C++ Fcitx5 addon exposing dev.voiceless.Fcitx5Bridge1
 contrib/eww-overlay/ eww overlay driven by `voiceless ctl watch`
 nix/                 Home Manager module, Fcitx5 bridge package
@@ -119,8 +123,8 @@ no injection on cancel).
    frames. Tests that need real services must skip cleanly.
 3. **Docs in the same commit.** User-visible changes update `README.md`
    and `README.zh.md` (both), `docs/console-api.md` for console endpoints,
-   `docs/architecture.md` for new modules or invariants, and the
-   `CHANGELOG.md` entry.
+   `docs/desktop-client.md` for the desktop client, `docs/architecture.md`
+   for new modules or invariants, and the `CHANGELOG.md` entry.
 4. **Comments explain why.** Module docs (`//!`) describe the module's
    place in the pipeline and its guarantees; `///` on public items; inline
    comments for timeouts, protocol details and workarounds. No fenced Rust

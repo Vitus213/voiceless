@@ -322,6 +322,13 @@ the response says whether the engine must be reloaded. The page is a
 dependency-free single-page app embedded with `include_str!`. Routes are
 listed in [`console-api.md`](console-api.md).
 
+Two native front ends sit beside the web console. `voiceless-desktop`
+(`desktop/`, Tauri 2) is the packaged desktop host: one window over the
+console the daemon serves, plus a tray. `voiceless-ui` (GPUI) is a separate
+crate that draws its own interface, reads the same SQLite history and
+`config.toml`, and controls the same D-Bus interface without going through
+the web console. See [`desktop-client.md`](desktop-client.md).
+
 ## 10. Persistence and XDG layout
 
 ```text

@@ -15,8 +15,9 @@
 # packages.{default,voiceless}, packages.voiceless-cpu and
 # packages.voiceless-fcitx5-bridge are available on both architectures.
 # x86_64-linux also has voiceless-cpu-avx2 and voiceless-vulkan for GGUF.
-# checks.default builds and tests the CPU package. devShells.default and
-# devShells.cpu exist on both architectures, devShells.vulkan on x86_64-linux.
+# checks.default builds and tests the CPU package. devShells.default,
+# devShells.cpu and devShells.ui exist on both architectures, devShells.vulkan
+# on x86_64-linux.
 # System-independent: overlays.default (voiceless, voiceless-fcitx5-bridge)
 # and homeManagerModules.default (nix/home-manager.nix).
 #
@@ -450,6 +451,43 @@
               LD_LIBRARY_PATH = "${stackCpu.sherpaRuntimeLib}/lib:${pkgs.lib.makeLibraryPath desktopLibs}:/run/opengl-driver/lib";
             };
           };
+          # voiceless-ui (GPUI): a plain shell with the client's libraries and
+          # the cargo, rustc, clippy and rustfmt of this nixpkgs.
+          ui = pkgs.mkShell {
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.cmake
+            ];
+            buildInputs = [
+              pkgs.fontconfig
+              pkgs.freetype
+              pkgs.libxkbcommon
+              pkgs.vulkan-loader
+              pkgs.wayland
+              pkgs.wayland-protocols
+              pkgs.libxcb
+              pkgs.openssl
+            ];
+            packages = [
+              pkgs.cargo
+              pkgs.rustc
+              pkgs.clippy
+              pkgs.rustfmt
+              pkgs.just
+              pkgs.dbus
+              pkgs.wl-clipboard
+            ];
+            LD_LIBRARY_PATH =
+              pkgs.lib.makeLibraryPath [
+                pkgs.vulkan-loader
+                pkgs.wayland
+                pkgs.libxkbcommon
+                pkgs.fontconfig
+                pkgs.freetype
+                pkgs.libxcb
+              ]
+              + ":/run/opengl-driver/lib";
+          };
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           vulkan = mkShell {
@@ -457,7 +495,6 @@
             vulkan = true;
           };
         };
-
         # `nix fmt`: formats only the two Nix files (fcitx5-bridge.nix is
         # not listed; Rust is formatted by `just lint`).
         formatter = pkgs.writeShellApplication {

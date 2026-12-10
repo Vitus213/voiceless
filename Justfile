@@ -42,3 +42,16 @@ check:
 # Run the flake's default (CUDA) build with the given CLI arguments, e.g. `just run doctor`.
 run *ARGS:
     nix run . -- {{ARGS}}
+
+# The native desktop client (voiceless-ui/) is its own crate with its own shell.
+ui-build:
+    nix develop .#ui -c cargo build --manifest-path voiceless-ui/Cargo.toml
+
+ui:
+    nix develop .#ui -c cargo run --manifest-path voiceless-ui/Cargo.toml
+
+ui-tray:
+    nix develop .#ui -c cargo run --manifest-path voiceless-ui/Cargo.toml -- --tray
+
+ui-test:
+    nix develop .#ui -c cargo test --manifest-path voiceless-ui/Cargo.toml

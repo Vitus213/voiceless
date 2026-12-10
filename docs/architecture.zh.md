@@ -250,6 +250,11 @@ axum 路由。守卫按顺序：`Host` 头必须是所服务端口上的回环�
 加载器校验，响应里说明是否需要重载引擎。页面是用 `include_str!` 内嵌的
 零依赖单页应用。路由见 [`console-api.md`](console-api.md)。
 
+Web 控制台之外还有两个原生前端。`voiceless-desktop`（`desktop/`，Tauri 2）是随包发布的
+桌面宿主：一个显示守护进程所提供控制台的窗口，外加托盘。`voiceless-ui`（GPUI）是独立的
+crate：自己绘制界面，直接读取同一份 SQLite 历史和 `config.toml`，并控制同一个 D-Bus
+接口，不经过 Web 控制台。见 [`desktop-client.md`](desktop-client.md)。
+
 ## 10. 持久化与 XDG 布局
 
 ```text
