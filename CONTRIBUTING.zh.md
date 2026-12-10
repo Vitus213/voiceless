@@ -94,6 +94,7 @@ contrib/eww-overlay/ 由 `voiceless ctl watch` 驱动的 eww 浮层
 nix/                 Home Manager 模块、Fcitx5 桥接包
 docs/                架构、控制台 API、历史方案
 openspec/            规格与变更提案
+.agents/skills/     规划改动用的 OpenSpec 与 Wayfinder 技能
 scripts/asr_benchmark/  `benchmark asr` 用的语料、TTS 生成与归一化
 ```
 
@@ -102,21 +103,28 @@ scripts/asr_benchmark/  `benchmark asr` 用的语料、TTS 生成与归一化
 
 ## 提交改动
 
-1. **保住契约。** CLI 名称与选项、TOML 键、JSON 事件字段、模型 ID 与 D-Bus
+1. **新工作先用 OpenSpec 规划。** 新增功能或较大重构，先在 `openspec/changes/`
+   下建立 OpenSpec 变更（提案、设计、规格增量与任务），并用 `.agents/skills/`
+   里的 Wayfinder 技能拆解，然后才写实现代码。
+2. **保住契约。** CLI 名称与选项、TOML 键、JSON 事件字段、模型 ID 与 D-Bus
    名称都是稳定标识。删除或重命名需要在 `CHANGELOG.md` 和 README 表格里说明。
    未知 TOML 键与已移除的旧值是故意拒绝的，不要加静默改写。
-2. **行为先写测试。** 每个行为改动都在 `rust/tests/` 下用 `tests/common/mod.rs`
-   的 fake 补集成测试；协议代码用抓到的帧补单元测试。需要真实服务的测试必须
+3. **测试先行。** 先写出能复现问题或定义新行为的失败测试，再实现到通过，
+   不跳过断言、不放宽断言。每个行为改动都在 `rust/tests/` 下用
+   `tests/common/mod.rs` 的 fake 补集成测试；协议代码用抓到的帧补单元测试；
+   `voiceless-ui/` 在自己的源码里补 `#[gpui::test]`（`just ui-test`），
+   涉及界面的改动还要在真实桌面会话里目视确认。需要真实服务的测试必须
    干净地 skip。
-3. **文档同一提交。** 用户可见的改动要同时更新 `README.md` 与 `README.zh.md`，
+4. **文档同一提交。** 用户可见的改动要同时更新 `README.md` 与 `README.zh.md`，
    控制台端点更新 `docs/console-api.md`，桌面客户端更新 `docs/desktop-client.md`，
    新模块或不变量更新 `docs/architecture.md` 与 `docs/architecture.zh.md`，
    并补 `CHANGELOG.md`。
-4. **注释解释为什么。** 模块文档（`//!`）写明它在管道里的位置和保证；公开项
+5. **注释解释为什么。** 模块文档（`//!`）写明它在管道里的位置和保证；公开项
    写 `///`；超时、协议细节、规避手段写行内注释。doc 注释里不要放 Rust 代码块
    （`nix flake check` 会把它们当 doctest 编译）。
-5. **提 PR 前跑 `just check`。** CI 跑的是同样的 `cargo fmt --check`、
-   `cargo test --all-targets`（CPU shell）与 `nix flake check`。
+6. **提 PR 前跑 `just check`**，改到 `voiceless-ui/` 时再跑 `just ui-test`。
+   CI 跑的是同样的 `cargo fmt --check`、`cargo test --all-targets`（CPU shell）
+   与 `nix flake check`。
 
 ### 提交信息
 

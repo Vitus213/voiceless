@@ -103,6 +103,7 @@ contrib/eww-overlay/ eww overlay driven by `voiceless ctl watch`
 nix/                 Home Manager module, Fcitx5 bridge package
 docs/                architecture, console API, historical plans
 openspec/            specs and change proposals
+.agents/skills/     OpenSpec and Wayfinder skills used to plan a change
 scripts/asr_benchmark/  corpus, TTS generation and normalization for `benchmark asr`
 ```
 
@@ -112,26 +113,33 @@ no injection on cancel).
 
 ## Making a change
 
-1. **Keep the contracts.** CLI names and flags, TOML keys, JSON event
+1. **Plan new work with OpenSpec.** A new capability or a non-trivial
+   redesign starts with an OpenSpec change under `openspec/changes/`
+   (proposal, design, spec deltas and tasks), broken down with the Wayfinder
+   skill in `.agents/skills/`, before any implementation code.
+2. **Keep the contracts.** CLI names and flags, TOML keys, JSON event
    fields, model ids and D-Bus names are stable identifiers. Removing or
    renaming one needs a note in `CHANGELOG.md` and the README tables.
    Unknown TOML keys and removed legacy values are rejected on purpose; do
    not add silent rewrites.
-2. **Tests first for behaviour.** Every behaviour change gets an
-   integration test under `rust/tests/` using the fakes in
+3. **Tests first.** Write the failing test before the fix or the feature,
+   then make it pass without skipped or relaxed assertions. Every behaviour
+   change gets an integration test under `rust/tests/` using the fakes in
    `tests/common/mod.rs`; protocol code gets a unit test with captured
-   frames. Tests that need real services must skip cleanly.
-3. **Docs in the same commit.** User-visible changes update `README.md`
+   frames; `voiceless-ui/` gets a `#[gpui::test]` in its own sources
+   (`just ui-test`), and a change to what it draws is also checked in a
+   live desktop session. Tests that need real services must skip cleanly.
+4. **Docs in the same commit.** User-visible changes update `README.md`
    and `README.zh.md` (both), `docs/console-api.md` for console endpoints,
    `docs/desktop-client.md` for the desktop client, `docs/architecture.md`
    for new modules or invariants, and the `CHANGELOG.md` entry.
-4. **Comments explain why.** Module docs (`//!`) describe the module's
+5. **Comments explain why.** Module docs (`//!`) describe the module's
    place in the pipeline and its guarantees; `///` on public items; inline
    comments for timeouts, protocol details and workarounds. No fenced Rust
    code in doc comments (they become doctests in `nix flake check`).
-5. **Run `just check`** before opening a pull request. CI runs the same
-   `cargo fmt --check`, `cargo test --all-targets` (CPU shell) and
-   `nix flake check`.
+6. **Run `just check`** before opening a pull request, and `just ui-test`
+   for `voiceless-ui/`. CI runs the same `cargo fmt --check`,
+   `cargo test --all-targets` (CPU shell) and `nix flake check`.
 
 ### Commit messages
 
