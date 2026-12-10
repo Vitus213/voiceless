@@ -6,10 +6,11 @@
 //!   count, active streak, and active backend.
 //! - **Left-click (`activate`)**: toggles or opens the GPUI detailed dashboard
 //!   window (close window = hide back to tray; zero idle GPU cost).
-//! - **Right-click (`menu`)**: quick actions (打开总览 / 开始或停止听写 / 历史记录 / 退出).
+//! - **Right-click (`menu`)**: open the window, control dictation, or quit.
 
 use std::sync::mpsc;
 
+use ksni::menu::{StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
 
 use crate::data::{StatsSnapshot, backend_label, fmt_duration, fmt_num};
@@ -21,12 +22,17 @@ pub enum TrayAction {
     OpenLive,
     OpenHistory,
     ToggleDictation,
+    SetPaused(bool),
+    Repaste,
     Quit,
+    CancelAndQuit,
 }
 
 #[derive(Debug, Clone)]
 pub struct TrayState {
     pub daemon_state: String,
+    /// Pause state reported by the connected daemon.
+    pub paused: Option<bool>,
     pub backend: String,
     pub today_chars: i64,
     pub today_records: i64,
@@ -36,9 +42,15 @@ pub struct TrayState {
 }
 
 impl TrayState {
-    pub fn from_snapshot(daemon_state: String, backend: String, stats: &StatsSnapshot) -> Self {
+    pub fn from_snapshot(
+        daemon_state: String,
+        backend: String,
+        paused: Option<bool>,
+        stats: &StatsSnapshot,
+    ) -> Self {
         Self {
             daemon_state,
+            paused,
             backend,
             today_chars: stats.today_chars,
             today_records: stats.today_records,
@@ -55,6 +67,22 @@ struct VoicelessTray {
     icon_idle: Icon,
     icon_recording: Icon,
     icon_down: Icon,
+}
+
+impl VoicelessTray {
+    fn action_item(label: &str, enabled: bool, action: TrayAction) -> MenuItem<Self> {
+        StandardItem {
+            label: label.to_owned(),
+            enabled,
+            activate: Box::new(move |tray: &mut Self| {
+                if enabled {
+                    let _ = tray.action_tx.send(action.clone());
+                }
+            }),
+            ..Default::default()
+        }
+        .into()
+    }
 }
 
 impl Tray for VoicelessTray {
@@ -89,6 +117,7 @@ impl Tray for VoicelessTray {
 
     fn tool_tip(&self) -> ToolTip {
         let status_label = match self.state.daemon_state.as_str() {
+            "idle" if self.state.paused == Some(true) => "听写已暂停",
             "idle" => "就绪",
             "recording" => "正在聆听…",
             "stopping" => "识别中…",
@@ -117,8 +146,38 @@ impl Tray for VoicelessTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        use ksni::menu::StandardItem;
-        let is_rec = self.state.daemon_state == "recording";
+        let daemon_state = self.state.daemon_state.as_str();
+        let active = matches!(daemon_state, "recording" | "stopping");
+        let idle = daemon_state == "idle";
+        let paused = self.state.paused.unwrap_or(false);
+        let pause_label = if paused {
+            "继续听写"
+        } else {
+            "暂停听写"
+        };
+        let dictation_label = match daemon_state {
+            "recording" => "停止并上屏",
+            "stopping" => "正在识别…",
+            _ => "开始实时听写",
+        };
+        let quit = if active {
+            SubMenu {
+                label: "退出托盘（听写进行中）".to_owned(),
+                submenu: vec![
+                    StandardItem {
+                        label: "等待听写完成".to_owned(),
+                        // Dismissing the menu lets the daemon finish the session.
+                        ..Default::default()
+                    }
+                    .into(),
+                    Self::action_item("取消听写并退出", true, TrayAction::CancelAndQuit),
+                ],
+                ..Default::default()
+            }
+            .into()
+        } else {
+            Self::action_item("退出托盘", true, TrayAction::Quit)
+        };
         let summary = format!(
             "今日 {} 字 · {} 次 · 连续 {} 天",
             fmt_num(self.state.today_chars),
@@ -133,51 +192,22 @@ impl Tray for VoicelessTray {
             }
             .into(),
             MenuItem::Separator,
-            StandardItem {
-                label: "打开详情面板".to_owned(),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.action_tx.send(TrayAction::OpenOverview);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: if is_rec {
-                    "停止并上屏".to_owned()
-                } else {
-                    "开始实时听写".to_owned()
-                },
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.action_tx.send(TrayAction::ToggleDictation);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: "实时字幕".to_owned(),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.action_tx.send(TrayAction::OpenLive);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: "历史记录".to_owned(),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.action_tx.send(TrayAction::OpenHistory);
-                }),
-                ..Default::default()
-            }
-            .into(),
+            Self::action_item("打开详情面板", true, TrayAction::OpenOverview),
+            Self::action_item(
+                dictation_label,
+                matches!(daemon_state, "idle" | "recording") && self.state.paused == Some(false),
+                TrayAction::ToggleDictation,
+            ),
+            Self::action_item(
+                pause_label,
+                (idle || active) && self.state.paused.is_some(),
+                TrayAction::SetPaused(!paused),
+            ),
+            Self::action_item("重贴上次听写", idle, TrayAction::Repaste),
+            Self::action_item("实时字幕", true, TrayAction::OpenLive),
+            Self::action_item("历史记录", true, TrayAction::OpenHistory),
             MenuItem::Separator,
-            StandardItem {
-                label: "退出托盘".to_owned(),
-                activate: Box::new(|this: &mut Self| {
-                    let _ = this.action_tx.send(TrayAction::Quit);
-                }),
-                ..Default::default()
-            }
-            .into(),
+            quit,
         ]
     }
 }
@@ -306,5 +336,117 @@ fn render_wave_icon(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> Icon {
         width: SIZE,
         height: SIZE,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tray(
+        daemon_state: &str,
+        paused: Option<bool>,
+    ) -> (VoicelessTray, mpsc::Receiver<TrayAction>) {
+        let (action_tx, action_rx) = mpsc::channel();
+        let icon = render_wave_icon((0, 0, 0), (0, 0, 0));
+        let tray = VoicelessTray {
+            state: TrayState::from_snapshot(
+                daemon_state.to_owned(),
+                "local".to_owned(),
+                paused,
+                &StatsSnapshot::default(),
+            ),
+            action_tx,
+            icon_idle: icon.clone(),
+            icon_recording: icon.clone(),
+            icon_down: icon,
+        };
+        (tray, action_rx)
+    }
+
+    fn item<'a>(
+        menu: &'a [MenuItem<VoicelessTray>],
+        label: &str,
+    ) -> &'a StandardItem<VoicelessTray> {
+        menu.iter()
+            .find_map(|entry| match entry {
+                MenuItem::Standard(item) if item.label == label => Some(item),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing menu item {label}"))
+    }
+
+    #[test]
+    fn active_quit_offers_wait_or_explicit_cancel() {
+        for state in ["recording", "stopping"] {
+            let (mut tray, actions) = tray(state, Some(false));
+            let menu = tray.menu();
+            let Some(MenuItem::SubMenu(quit)) = menu.last() else {
+                panic!("active {state} session should offer quit choices");
+            };
+            assert_eq!(quit.label, "退出托盘（听写进行中）");
+            assert!(quit.enabled);
+
+            let wait = item(&quit.submenu, "等待听写完成");
+            assert!(wait.enabled);
+            (wait.activate)(&mut tray);
+            assert!(matches!(actions.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+            let cancel = item(&quit.submenu, "取消听写并退出");
+            assert!(cancel.enabled);
+            (cancel.activate)(&mut tray);
+            assert!(matches!(actions.try_recv(), Ok(TrayAction::CancelAndQuit)));
+            assert!(matches!(actions.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert_eq!(tray.state.daemon_state, state);
+            assert!(!item(&menu, "重贴上次听写").enabled);
+
+            tray.state.daemon_state = "idle".to_owned();
+            let menu = tray.menu();
+            let quit = item(&menu, "退出托盘");
+            assert!(quit.enabled);
+            (quit.activate)(&mut tray);
+            assert!(matches!(actions.try_recv(), Ok(TrayAction::Quit)));
+        }
+    }
+
+    #[test]
+    fn tray_controls_use_reported_pause_state() {
+        let (mut tray, actions) = tray("idle", None);
+        assert!(!item(&tray.menu(), "暂停听写").enabled);
+
+        tray.state.daemon_state = "recording".to_owned();
+        tray.state.paused = Some(false);
+        let menu = tray.menu();
+        let pause = item(&menu, "暂停听写");
+        assert!(pause.enabled);
+        (pause.activate)(&mut tray);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(TrayAction::SetPaused(true))
+        ));
+        assert_eq!(tray.state.paused, Some(false));
+
+        tray.state.paused = Some(true);
+        let menu = tray.menu();
+        let resume = item(&menu, "继续听写");
+        assert!(resume.enabled);
+        (resume.activate)(&mut tray);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(TrayAction::SetPaused(false))
+        ));
+        assert_eq!(tray.state.paused, Some(true));
+
+        tray.state.daemon_state = "idle".to_owned();
+        let menu = tray.menu();
+        let repaste = item(&menu, "重贴上次听写");
+        assert!(repaste.enabled);
+        (repaste.activate)(&mut tray);
+        assert!(matches!(actions.try_recv(), Ok(TrayAction::Repaste)));
+
+        let open = item(&menu, "打开详情面板");
+        assert!(open.enabled);
+        (open.activate)(&mut tray);
+        assert!(matches!(actions.try_recv(), Ok(TrayAction::OpenOverview)));
     }
 }

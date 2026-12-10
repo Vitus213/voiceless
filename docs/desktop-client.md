@@ -2,9 +2,10 @@
 
 `voiceless-ui/` is a native desktop client for the `voiceless` daemon, built
 with [GPUI](https://www.gpui.dev) (Zed's GPU renderer). It renders with
-Vulkan through Blade, reads the daemon's files directly, and talks to the
-daemon over D-Bus. It has no browser, no WebView, and no dependency on the
-web console.
+Vulkan through Blade. D-Bus provides runtime discovery and basic controls,
+and the authenticated loopback console API provides the richer runtime
+state, settings, and workflows. The client draws its own interface without
+embedding a browser.
 
 It is a separate crate on purpose. `rust/` stays a headless binary with no
 GUI dependencies, so its Nix, Bun, and glibc 2.35 packages are unchanged.
@@ -30,60 +31,73 @@ provides the Wayland, Vulkan, and fontconfig libraries. The shell sets no
 
 | Argument | Effect |
 | --- | --- |
-| `--tab overview\|live\|history\|settings` | Tab to open on (default `overview`) |
+| `--tab <page>` | Open a page (default `overview`). The legacy `settings` argument opens Recognition engine. |
 | `--light` | Start in the light theme instead of the dark one |
 | `--tray` | Start in the tray without opening the window |
 | `--summary-json` | Print the compact statistics summary as JSON and exit |
 | `--donut <PATH> [--size N]` | Write the HiDPI donut chart as a transparent PNG and exit |
+| `--ctl <action>` | Run `toggle [--mode ID]`, `start [--mode ID]`, `stop`, `cancel`, `pause`, `resume`, `repaste`, or `status` and print one JSON result |
 
 `--summary-json` and `--donut` need no window. Shell integrations call them:
 a top-bar widget reads the JSON, and its popup shows the PNG. `--size` is the
 logical size in pixels, clamped to 64–512; the PNG is rendered at twice that
 size and written to `<PATH>.tmp` first, then renamed.
 
+Page IDs are `overview`, `live`, `history`, `setup`, `engine`, `vocabulary`,
+`modes`, `hotkeys`, `jobs`, `meetings`, `review`, `annotation`, and `diagnostics`.
+`--summary-json` reports `source` as `runtime` or `history`. `--ctl` exits with
+code `0` for success, `1` for a runtime failure, or `2` for invalid arguments.
+
 ## What the window shows
 
-- **Overview.** Today's dictated and manually typed characters, streak,
-  activity heatmap, 14-day chart, engine breakdown, and the most recent
-  dictations.
-- **Live.** Transcript, level meter, and the start, stop, and cancel controls.
-  The stage fills the window height.
-- **History.** Filterable list of saved dictations with copy and delete.
-- **Settings.** Engine, injection method, and the history, audio, and text
-  switches. Changes are written to `config.toml`.
+- **Overview and Live** show dictation statistics, activity, recent records,
+  transcript, level, active engine, output steps, and expandable logs. The
+  persistent dictation bar starts, stops, cancels, pauses, resumes, and repastes.
+- **First phrase and Recognition engine** cover microphone setup, practice,
+  backend selection, and model management.
+- **Vocabulary, Modes and prompts, and Shortcuts and typing** edit dictionaries,
+  processing rules, shortcuts, and delivery settings. Save sends changed fields
+  with the current revision. Apply activates the saved revision. A conflict
+  keeps the draft and shows the daemon's current values. Credential replacement
+  fields open blank.
+- **History, File transcription, Meeting capture, and Meeting review** cover
+  searchable dictations and versions, file jobs, and meeting recordings and
+  transcripts. Audio playback uses local temporary files.
+- **Screen annotation and Diagnostics** capture through the desktop portal,
+  annotate screenshots, and inspect the runtime, logs, and benchmark results.
 
-Keys: `1`–`4` switch tabs, `r` refreshes, `t` switches theme.
+Use `Ctrl+K` to search pages and settings. `Tab` and `Shift+Tab` move focus.
+When the window itself has focus, `1`–`4` switch tabs, `r` refreshes, and `t`
+switches theme. Display settings remember English or Simplified Chinese and
+reduced motion in `$XDG_CONFIG_HOME/voiceless-ui/display.json`.
 
-With `--tray` the window starts closed. Clicking the tray icon toggles it, and
-its menu opens a tab, starts or stops dictation, or quits.
+With `--tray` the window starts closed. The tray can open pages or control
+dictation. When dictation is active, quitting offers the choice to wait or
+cancel before closing.
 
 ## Data sources
 
 | Source | Use |
 | --- | --- |
-| `$XDG_DATA_HOME/voiceless/history.sqlite3` (WAL) | Statistics and history, read directly |
-| `$XDG_DATA_HOME/voiceless/typing_stats.json` | Manual typing statistics when Fcitx5 does not answer |
-| `~/.config/voiceless/config.toml` | Settings, read and patched |
-| D-Bus `dev.voiceless.Daemon` | Session state and control |
-| D-Bus `org.fcitx.Fcitx5`, `/voiceless` | `GetTypingStats` on `dev.voiceless.Fcitx5Bridge1` |
+| D-Bus `dev.voiceless.Daemon` | Discover `ConsoleUrl` and support basic dictation controls when the console is disabled |
+| Loopback console HTTP and SSE | Revisioned settings, runtime state, statistics, history, and task operations |
+| `$XDG_DATA_HOME/voiceless/history.sqlite3` | Read-only statistics fallback |
+| D-Bus `org.fcitx.Fcitx5`, `/voiceless` | Manual typing fallback through `GetTypingStats` on `dev.voiceless.Fcitx5Bridge1` |
+| `$XDG_DATA_HOME/voiceless/typing_stats.json` | Manual typing fallback when the bridge is unavailable |
+| `$XDG_CONFIG_HOME/voiceless/config.toml` | Console address and read-only fallback metadata |
 
-`config.toml` is patched with `toml_edit`, so comments survive, and is kept at
-mode `0600`.
-
-Before the window opens, `query_initial_daemon_state` calls the daemon's
-`Status` method with a 350 ms bound and reports `down` when nothing answers,
-so a missing daemon does not delay the window. The daemon bridge is then one
-worker thread with a two-thread Tokio runtime. It subscribes to the daemon's
-`Event` signal and sends `Toggle`, `Stop`, and `Cancel`. Each event is parsed
-into a `DaemonEvent` and handed to the UI through a channel that the UI polls
-every 60 ms. A failed call becomes a note on the Live tab.
+The desktop reconnects to the event stream after a daemon restart, refreshes
+the loopback token, and discovers a new console address if the port changes.
 
 ## Modules
 
 | File | Responsibility |
 | --- | --- |
-| `main.rs` | Window, tabs, key handling, tray loop, command line |
-| `data.rs` | SQLite reader, `config.toml` patcher, D-Bus bridge, summary JSON |
+| `main.rs`, `app/` | Entry point, window, navigation, session state, and tray actions |
+| `api/` | Loopback HTTP, events, statistics, and D-Bus controls |
+| `pages/`, `ui/` | Desktop pages, controls, text input, and translations |
+| `platform/` | File pickers, screenshot portal, clipboard, and audio |
+| `data.rs` | Read-only local statistics, summary JSON, and D-Bus event fallback |
 | `chart.rs` | Donut chart for GPUI and for the PNG export |
 | `theme.rs` | Dark and light palettes |
 | `assets.rs` | Embedded SVG icons |
@@ -122,8 +136,5 @@ Layout rules the tests pin:
 
 ## Limits
 
-- Only Linux is exercised. The tray needs a StatusNotifierItem host.
-- The client reads `history.sqlite3` and `config.toml` in the daemon's
-  on-disk format. A change to either needs a matching change here.
-- Settings changed elsewhere appear on the next refresh (`r`), not
-  immediately.
+- Linux is the verified desktop target. The tray requires a StatusNotifierItem
+  host. Screen capture and file pickers require a desktop portal.

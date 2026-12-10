@@ -459,6 +459,7 @@
               pkgs.cmake
             ];
             buildInputs = [
+              pkgs.alsa-lib
               pkgs.fontconfig
               pkgs.freetype
               pkgs.libxkbcommon
@@ -476,9 +477,11 @@
               pkgs.just
               pkgs.dbus
               pkgs.wl-clipboard
+              pkgs.xclip
             ];
             LD_LIBRARY_PATH =
               pkgs.lib.makeLibraryPath [
+                pkgs.alsa-lib
                 pkgs.vulkan-loader
                 pkgs.wayland
                 pkgs.libxkbcommon

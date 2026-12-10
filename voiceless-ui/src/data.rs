@@ -101,6 +101,7 @@ pub enum DaemonEvent {
         state: String,
         mode: String,
     },
+    Paused(bool),
     Level(f32),
     Transcript {
         confirmed: String,
@@ -485,27 +486,6 @@ pub fn load_stats(days: i64, recent_limit: i64) -> StatsSnapshot {
     snap
 }
 
-pub fn delete_record(id: &str) -> bool {
-    let Some(conn) = open_db() else {
-        return false;
-    };
-    let audio: Option<String> = conn
-        .query_row(
-            "SELECT audio_path FROM recognition_history WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten();
-    let ok = conn
-        .execute("DELETE FROM recognition_history WHERE id = ?1", params![id])
-        .is_ok_and(|n| n > 0);
-    if ok && let Some(path) = audio {
-        let _ = std::fs::remove_file(path);
-    }
-    ok
-}
-
 pub fn load_config() -> ConfigSnapshot {
     let path = config_path();
     let mut cfg = ConfigSnapshot {
@@ -573,52 +553,6 @@ pub fn load_config() -> ConfigSnapshot {
     cfg
 }
 
-/// Patch one boolean key inside `[section]` of `config.toml`, preserving comments.
-pub fn patch_bool_config(section: &str, key: &str, value: bool) -> Result<(), String> {
-    let path = config_path();
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut doc = existing
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| e.to_string())?;
-    if !doc.contains_key(section) {
-        doc[section] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    doc[section][key] = toml_edit::value(value);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, doc.to_string()).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
-/// Patch one string key inside `[section]` of `config.toml`, preserving comments.
-pub fn patch_str_config(section: &str, key: &str, value: &str) -> Result<(), String> {
-    let path = config_path();
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut doc = existing
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| e.to_string())?;
-    if !doc.contains_key(section) {
-        doc[section] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    doc[section][key] = toml_edit::value(value);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, doc.to_string()).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 struct RawTranscript {
     #[serde(default)]
@@ -647,6 +581,9 @@ enum RawEvent {
         #[serde(default)]
         mode: String,
     },
+    Paused {
+        paused: bool,
+    },
     Level {
         rms: f32,
     },
@@ -669,35 +606,33 @@ enum RawEvent {
     Other,
 }
 
-pub enum DaemonCmd {
-    Toggle(String),
-    Stop,
-    Cancel,
-}
-
 /// Fast synchronous one-shot D-Bus `Status` probe at startup so the UI opens
 /// immediately with `"idle"` / `"recording"` / `"down"` instead of flickering
 /// `"连接中"`.
 pub fn query_initial_daemon_state() -> String {
+    query_controller_string("Status").unwrap_or_else(|| "down".to_owned())
+}
+
+pub fn query_controller_string(method: &str) -> Option<String> {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return "down".to_owned();
+        return None;
     };
     rt.block_on(async {
         let fut = async {
             let conn = zbus::Connection::session().await.ok()?;
             let reply = conn
-                .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "Status", &())
+                .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), method, &())
                 .await
                 .ok()?;
             reply.body().deserialize::<String>().ok()
         };
-        match tokio::time::timeout(std::time::Duration::from_millis(350), fut).await {
-            Ok(Some(state)) => state,
-            _ => "down".to_owned(),
-        }
+        tokio::time::timeout(std::time::Duration::from_millis(350), fut)
+            .await
+            .ok()
+            .flatten()
     })
 }
 
@@ -802,15 +737,28 @@ pub fn build_summary_json(
     })
 }
 
-/// Spawn a lightweight Tokio worker thread to watch D-Bus `Event` signals
-/// and dispatch `Toggle`/`Stop`/`Cancel` calls to `dev.voiceless.Daemon`.
+async fn publish_bus_status(proxy: &zbus::Proxy<'_>, tx: &std::sync::mpsc::Sender<DaemonEvent>) {
+    let status = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        let state: String = proxy.call("Status", &()).await?;
+        let paused: bool = proxy.call("Paused", &()).await?;
+        Ok::<_, zbus::Error>((state, paused))
+    })
+    .await;
+    if let Ok(Ok((state, paused))) = status {
+        let _ = tx.send(DaemonEvent::Connected(state));
+        let _ = tx.send(DaemonEvent::Paused(paused));
+    } else {
+        let _ = tx.send(DaemonEvent::Disconnected);
+    }
+}
+
+/// Watch daemon events until the returned handle is dropped.
 pub fn spawn_daemon_bridge(
     tx: std::sync::mpsc::Sender<DaemonEvent>,
-) -> std::sync::mpsc::Sender<DaemonCmd> {
-    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<DaemonCmd>();
+) -> tokio::sync::oneshot::Sender<()> {
+    let (watcher, mut closed) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio rt");
@@ -820,80 +768,37 @@ pub fn spawn_daemon_bridge(
                 return;
             };
 
-            // Initial status query
-            if let Ok(reply) = conn
-                .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "Status", &())
-                .await
-            {
-                if let Ok(st) = reply.body().deserialize::<String>() {
-                    let _ = tx.send(DaemonEvent::Connected(st));
-                }
-            } else {
+            let Ok(proxy) = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE).await else {
                 let _ = tx.send(DaemonEvent::Disconnected);
-            }
+                return;
+            };
+            let Ok(mut stream) = proxy.receive_signal("Event").await else {
+                return;
+            };
+            let Ok(mut owners) = proxy.receive_owner_changed().await else {
+                return;
+            };
+            publish_bus_status(&proxy, &tx).await;
 
-            // Command dispatch task
-            let cmd_conn = conn.clone();
-            let cmd_tx_ev = tx.clone();
-            tokio::task::spawn_blocking(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
-                    let c = cmd_conn.clone();
-                    let ev = cmd_tx_ev.clone();
-                    tokio::runtime::Handle::current().spawn(async move {
-                        let res = match cmd {
-                            DaemonCmd::Toggle(mode) => {
-                                c.call_method(
-                                    Some(BUS_NAME),
-                                    OBJECT_PATH,
-                                    Some(INTERFACE),
-                                    "Toggle",
-                                    &(mode,),
-                                )
-                                .await
-                            }
-                            DaemonCmd::Stop => {
-                                c.call_method(
-                                    Some(BUS_NAME),
-                                    OBJECT_PATH,
-                                    Some(INTERFACE),
-                                    "Stop",
-                                    &(),
-                                )
-                                .await
-                            }
-                            DaemonCmd::Cancel => {
-                                c.call_method(
-                                    Some(BUS_NAME),
-                                    OBJECT_PATH,
-                                    Some(INTERFACE),
-                                    "Cancel",
-                                    &(),
-                                )
-                                .await
-                            }
-                        };
-                        if let Err(err) = res {
-                            let _ = ev.send(DaemonEvent::Message(format!("控制失败: {err}")));
+            loop {
+                let msg = tokio::select! {
+                    _ = &mut closed => break,
+                    owner = owners.next() => {
+                        if owner.is_none() {
+                            let _ = tx.send(DaemonEvent::Disconnected);
+                            break;
                         }
-                    });
-                }
-            });
-
-            // Subscribe to D-Bus Event signal stream
-            let Ok(rule) = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface(INTERFACE)
-                .and_then(|b| b.member("Event"))
-                .and_then(|b| b.path(OBJECT_PATH))
-                .map(|b| b.build())
-            else {
-                return;
-            };
-            let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &conn, None).await
-            else {
-                return;
-            };
-            while let Some(Ok(msg)) = stream.next().await {
+                        publish_bus_status(&proxy, &tx).await;
+                        continue;
+                    }
+                    message = stream.next() => {
+                        let Some(message) = message else {
+                            let _ = tx.send(DaemonEvent::Disconnected);
+                            break;
+                        };
+                        message
+                    }
+                };
                 let Ok(line) = msg.body().deserialize::<String>() else {
                     continue;
                 };
@@ -902,6 +807,7 @@ pub fn spawn_daemon_bridge(
                 };
                 let mapped = match parsed {
                     RawEvent::State { state, mode } => Some(DaemonEvent::State { state, mode }),
+                    RawEvent::Paused { paused } => Some(DaemonEvent::Paused(paused)),
                     RawEvent::Level { rms } => Some(DaemonEvent::Level(rms)),
                     RawEvent::Transcript { transcript } => {
                         let mut confirmed = transcript.confirmed_segments.join("");
@@ -943,5 +849,5 @@ pub fn spawn_daemon_bridge(
             }
         });
     });
-    cmd_tx
+    watcher
 }

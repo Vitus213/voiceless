@@ -8,6 +8,11 @@ the day the work landed on `main`; commit hashes refer to
 
 ### Added
 
+- The web console has an Overview page with daily voice and manual typing
+  counts, weekly changes, dictation streaks, a range-selectable activity
+  heatmap, a 14-day voice trend, backend usage, and recent dictations you can
+  copy. The same aggregates are available through the authenticated `/api/stats`
+  endpoint when serving history without the daemon.
 - The Fcitx5 bridge counts manual typing as per-day totals that other tools
   can set against the voice statistics. Input-method commits add to
   `ime_chars` and direct printable keystrokes to `direct_chars`; Voiceless's
@@ -15,13 +20,15 @@ the day the work landed on `main`; commit hashes refer to
   `dev.voiceless.Fcitx5Bridge1.GetTypingStats`. They are stored in
   `$XDG_DATA_HOME/voiceless/typing_stats.json` with mode `0600` for 90 days.
   Only counts are kept, never the typed text. (5b05c96)
-- Added the native desktop client `voiceless-ui/`, built with GPUI. It draws
-  its own interface with Vulkan, reads the SQLite history, `config.toml` and
-  the manual typing totals directly, and controls the daemon over D-Bus, so
-  the daemon stays free of GUI dependencies. `just ui` runs it and
-  `just ui-test` runs its tests, both in the new `.#ui` development shell.
-  `--summary-json` and `--donut` print the same statistics for shell
-  integrations such as a top-bar widget.
+- The native GPUI desktop now uses the loopback console API for runtime
+  statistics, live transcripts, revisioned settings, and history. It adds
+  first-phrase setup, recognition models, vocabulary, modes and prompts,
+  shortcuts and text delivery, file transcription, meeting capture and review,
+  screen annotation, and diagnostics. The tray adds pause, resume, and repaste.
+  The window supports English and Simplified Chinese, `Ctrl+K` navigation,
+  compact layouts, and reduced motion. `--ctl` exposes the same dictation
+  controls as JSON for integrations such as the Noctalia panel. `--summary-json`
+  and `--donut` use runtime statistics when available and fall back to local history.
 
 ## 0.2.1 - 2026-11-28
 
