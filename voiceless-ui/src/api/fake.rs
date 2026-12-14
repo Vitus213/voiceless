@@ -10,6 +10,7 @@ use super::client::{ApiError, Request, Response, Stream, Transport};
 
 pub enum Answer {
     Json(u16, Value),
+    Revalidate(Value),
     Text(String),
 }
 
@@ -56,6 +57,13 @@ impl Transport for FakeConsole {
         self.seen.lock().unwrap().push(request.clone());
         match self.answers.get(&request.url_key()) {
             Some(Answer::Json(status, value)) => Ok(Response::json(*status, value.clone())),
+            Some(Answer::Revalidate(value)) => {
+                if request.header("if-none-match") == Some(value["revision"].to_string().as_str()) {
+                    Ok(Response::json(304, Value::Null))
+                } else {
+                    Ok(Response::json(200, value.clone()))
+                }
+            }
             Some(Answer::Text(text)) => Ok(Response {
                 status: 200,
                 body: text.clone(),
@@ -69,11 +77,11 @@ impl Transport for FakeConsole {
         match self.streams.lock().unwrap().pop_front() {
             Some(Script::Lines(lines)) => Ok(Stream {
                 status: 200,
-                lines: Box::new(lines.into_iter()),
+                reader: Box::new(std::io::Cursor::new(lines.join("\n") + "\n")),
             }),
             Some(Script::Status(status)) => Ok(Stream {
                 status,
-                lines: Box::new(std::iter::empty()),
+                reader: Box::new(std::io::empty()),
             }),
             Some(Script::Refused) | None => Err(ApiError::not_connected("connection refused")),
         }

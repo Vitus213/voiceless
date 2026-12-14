@@ -3,19 +3,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Div, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
-use super::jobs::{TextExport, decode, media_stamp};
+use super::jobs::media_stamp;
 use super::meetings::TrackKind;
+use crate::api::TextExport;
 use crate::api::client::{ApiError, ConsoleClient, encode_component as component};
-use crate::platform::{AudioPlayback, save_file};
+use crate::platform::AudioPlayback;
 use crate::theme::Palette;
-use crate::ui::{Language, TextChanged, TextInput, button};
+use crate::ui::{Language, PageRange, TextChanged, TextInput, actions, button, column};
 
 const REVIEW_LIST: &str = "/api/meetings/review";
 
@@ -208,28 +210,85 @@ fn mutate_review(
     revision: u64,
     command: ReviewCommand,
 ) -> Result<Review, ApiError> {
-    decode(console.post_long(&review_path(id), Some(&command.body(revision)))?)
+    console.post_long(&review_path(id), Some(&command.body(revision)))
 }
 
 fn export_review(console: &ConsoleClient, id: &str) -> Result<TextExport, ApiError> {
-    decode(console.post(&format!("{}/export", review_path(id)), None)?)
+    console.post(&format!("{}/export", review_path(id)), None)
 }
 
 struct ParagraphEditor {
     text: Entity<TextInput>,
     speaker: Entity<TextInput>,
-    confirmed: bool,
-    show_original: bool,
+    _subscriptions: [Subscription; 2],
 }
 
 struct Editors {
     title: Entity<TextInput>,
     paragraphs: Vec<ParagraphEditor>,
+    range: PageRange,
+    corrections: HashMap<usize, SharedString>,
+    speakers: HashMap<usize, SharedString>,
+    originals: HashSet<usize>,
+    labels: Vec<String>,
     highlights: Option<Entity<TextInput>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Editors {
+    fn speaker<'a>(&'a self, index: usize, paragraph: &'a Paragraph) -> &'a str {
+        self.speakers.get(&index).map_or_else(
+            || paragraph.speaker.as_deref().unwrap_or_default(),
+            |name| name.as_ref(),
+        )
+    }
+
+    fn show(&mut self, review: &Review, l: Language, p: Palette, cx: &mut Context<ReviewPage>) {
+        self.paragraphs.clear();
+        for index in self.range.indices.clone() {
+            let paragraph = &review.paragraphs[index];
+            let text = self
+                .corrections
+                .get(&index)
+                .cloned()
+                .unwrap_or_else(|| paragraph.text.clone().into());
+            let speaker = self
+                .speakers
+                .get(&index)
+                .cloned()
+                .unwrap_or_else(|| paragraph.speaker.clone().unwrap_or_default().into());
+            let text = cx.new(|cx| {
+                TextInput::new(text, l.text("段落文本", "Paragraph text"), p, cx).multiline(true)
+            });
+            let speaker = cx.new(|cx| TextInput::new(speaker, l.text("说话人", "Speaker"), p, cx));
+            let on_text = cx.subscribe(&text, move |page, input, _: &TextChanged, cx| {
+                let Some((editors, view)) = page.editors.as_mut().zip(page.view.as_ref()) else {
+                    return;
+                };
+                let value = input.read(cx);
+                if value.text() == view.review.paragraphs[index].text {
+                    editors.corrections.remove(&index);
+                } else {
+                    editors.corrections.insert(index, value.shared_text());
+                }
+                page.remote_preview = None;
+                cx.notify();
+            });
+            let on_speaker = cx.subscribe(&speaker, move |page, input, _: &TextChanged, cx| {
+                if let Some(editors) = &mut page.editors {
+                    editors.speakers.insert(index, input.read(cx).shared_text());
+                    page.remote_preview = None;
+                    cx.notify();
+                }
+            });
+            self.paragraphs.push(ParagraphEditor {
+                text,
+                speaker,
+                _subscriptions: [on_text, on_speaker],
+            });
+        }
+    }
+
     fn fields(&self) -> impl Iterator<Item = &Entity<TextInput>> {
         std::iter::once(&self.title)
             .chain(self.highlights.iter())
@@ -318,30 +377,21 @@ impl ReviewPage {
             audio_files: HashMap::new(),
         };
         page.load(false, cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                if this
-                    .update(cx, |page, cx| {
-                        if page
-                            .view
-                            .as_ref()
-                            .is_some_and(ReviewView::is_waiting_for_transcription)
-                        {
-                            page.load(false, cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+    pub fn poll(&mut self, entering: bool, cx: &mut Context<Self>) {
+        if entering
+            || self
+                .view
+                .as_ref()
+                .is_some_and(ReviewView::is_waiting_for_transcription)
+        {
+            self.load(false, cx);
+        }
+    }
+
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
         self.palette = palette;
         if let Some(editors) = &self.editors {
             for input in editors.fields() {
@@ -353,10 +403,6 @@ impl ReviewPage {
                 .input
                 .update(cx, |input, cx| input.set_palette(palette, cx));
         }
-        cx.notify();
-    }
-
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
         if let Some(editors) = &self.editors {
             editors.title.update(cx, |input, cx| {
@@ -449,28 +495,30 @@ impl ReviewPage {
         let requested = self.requested.clone();
         let target = requested.clone().or_else(|| self.selected.clone());
         let console = self.console.clone();
-        let task = cx.background_spawn(async move {
-            let items = decode::<Vec<ReviewItem>>(console.get(REVIEW_LIST)?)?;
-            let selected = target.filter(|id| items.iter().any(|item| item.id == *id));
-            if requested.is_some() && selected.is_none() {
-                return Err(ApiError {
-                    status: Some(404),
-                    message: "The selected meeting is unavailable for review.".into(),
-                    body: Value::Null,
-                });
-            }
-            let selected = selected.or_else(|| items.first().map(|item| item.id.clone()));
-            let view = selected
-                .map(|id| {
-                    decode::<ReviewView>(console.get(&review_path(&id))?).map(|view| (id, view))
-                })
-                .transpose()?;
-            Ok::<_, ApiError>((items, view))
-        });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || {
+                let items = console.get::<Vec<ReviewItem>>(REVIEW_LIST)?;
+                let selected = target.filter(|id| items.iter().any(|item| item.id == *id));
+                if requested.is_some() && selected.is_none() {
+                    return Err(ApiError {
+                        status: Some(404),
+                        message: "The selected meeting is unavailable for review.".into(),
+                        body: Value::Null,
+                    });
+                }
+                let selected = selected.or_else(|| items.first().map(|item| item.id.clone()));
+                let view = selected
+                    .map(|id| {
+                        console
+                            .get::<ReviewView>(&review_path(&id))
+                            .map(|view| (id, view))
+                    })
+                    .transpose()?;
+                Ok::<_, ApiError>((items, view))
+            },
+            move |page, result, cx| {
                 if page.generation != generation {
                     return;
                 }
@@ -493,7 +541,7 @@ impl ReviewPage {
                                             current.review.revision == view.review.revision
                                         });
                                     if !current || force {
-                                        page.reset_editor(&view.review, cx);
+                                        page.reset_editor(&view.review, same_meeting, cx);
                                         page.stop_audio(cx);
                                     }
                                     if !same_meeting {
@@ -514,72 +562,53 @@ impl ReviewPage {
                     }
                     Err(error) => page.load_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
-    fn reset_editor(&mut self, review: &Review, cx: &mut Context<Self>) {
+    fn reset_editor(&mut self, review: &Review, keep_position: bool, cx: &mut Context<Self>) {
         let (l, p) = (self.language, self.palette);
         let mut subscriptions = Vec::new();
-        let mut input = |value: String, hint, multiline, speaker_index: Option<usize>| {
+        let mut input = |value: String, hint, multiline| {
             let input = cx.new(|cx| TextInput::new(value, hint, p, cx).multiline(multiline));
-            subscriptions.push(cx.subscribe(&input, move |page, _, _: &TextChanged, cx| {
-                if let Some(index) = speaker_index
-                    && let Some(editor) = page
-                        .editors
-                        .as_mut()
-                        .and_then(|editors| editors.paragraphs.get_mut(index))
-                {
-                    editor.confirmed = true;
-                }
+            subscriptions.push(cx.subscribe(&input, |page, _, _: &TextChanged, cx| {
                 page.remote_preview = None;
                 cx.notify();
             }));
             input
         };
-        let title = input(
-            review.title.clone(),
-            l.text("会议标题", "Meeting title"),
-            false,
-            None,
-        );
-        let paragraphs = review
-            .paragraphs
-            .iter()
-            .enumerate()
-            .map(|(index, paragraph)| ParagraphEditor {
-                text: input(
-                    paragraph.text.clone(),
-                    l.text("段落文本", "Paragraph text"),
-                    true,
-                    None,
-                ),
-                speaker: input(
-                    paragraph.speaker.clone().unwrap_or_default(),
-                    l.text("说话人", "Speaker"),
-                    false,
-                    Some(index),
-                ),
-                confirmed: false,
-                show_original: false,
-            })
-            .collect();
-        let highlights = review.highlights.as_ref().map(|highlight| {
-            input(
-                highlight.text.clone(),
-                l.text("校对要点", "Edit highlights"),
-                true,
-                None,
-            )
-        });
-        self.editors = Some(Editors {
-            title,
-            paragraphs,
-            highlights,
+        let offset = self
+            .editors
+            .as_ref()
+            .filter(|_| keep_position)
+            .map_or(0, |e| e.range.indices.start);
+        let mut labels = HashSet::new();
+        let mut editors = Editors {
+            title: input(
+                review.title.clone(),
+                l.text("会议标题", "Meeting title"),
+                false,
+            ),
+            highlights: review
+                .highlights
+                .as_ref()
+                .map(|h| input(h.text.clone(), l.text("校对要点", "Edit highlights"), true)),
             _subscriptions: subscriptions,
-        });
+            paragraphs: Vec::new(),
+            range: PageRange::new(review.paragraphs.len(), offset, 6),
+            corrections: HashMap::new(),
+            speakers: HashMap::new(),
+            originals: HashSet::new(),
+            labels: review
+                .paragraphs
+                .iter()
+                .filter_map(|p| p.speaker.as_ref())
+                .filter(|s| labels.insert(*s))
+                .cloned()
+                .collect(),
+        };
+        editors.show(review, l, p, cx);
+        self.editors = Some(editors);
         self.included.clear();
         self.remote_preview = None;
         self.rename = None;
@@ -592,16 +621,8 @@ impl ReviewPage {
         };
         let review = &view.review;
         editors.title.read(cx).text() != review.title
-            || editors
-                .paragraphs
-                .iter()
-                .zip(&review.paragraphs)
-                .any(|(editor, paragraph)| {
-                    editor.confirmed
-                        || editor.text.read(cx).text() != paragraph.text
-                        || editor.speaker.read(cx).text()
-                            != paragraph.speaker.as_deref().unwrap_or_default()
-                })
+            || !editors.corrections.is_empty()
+            || !editors.speakers.is_empty()
             || editors
                 .highlights
                 .as_ref()
@@ -617,16 +638,20 @@ impl ReviewPage {
         if title.trim().is_empty() || !self.is_dirty(cx) {
             return;
         }
-        let paragraphs = editors
+        let paragraphs = view
+            .review
             .paragraphs
             .iter()
-            .zip(&view.review.paragraphs)
-            .filter_map(|(editor, paragraph)| {
+            .enumerate()
+            .filter_map(|(index, paragraph)| {
                 paragraph_edit(
                     paragraph,
-                    editor.text.read(cx).text(),
-                    editor.speaker.read(cx).text(),
-                    editor.confirmed,
+                    editors
+                        .corrections
+                        .get(&index)
+                        .map_or(paragraph.text.as_str(), |s| s.as_ref()),
+                    editors.speaker(index, paragraph),
+                    editors.speakers.contains_key(&index),
                 )
             })
             .collect();
@@ -658,16 +683,15 @@ impl ReviewPage {
         self.message = None;
         let revision = view.review.revision;
         let console = self.console.clone();
-        let task =
-            cx.background_spawn(async move { mutate_review(&console, &id, revision, command) });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || mutate_review(&console, &id, revision, command),
+            move |page, result, cx| {
                 let saved = result.is_ok();
                 match result {
                     Ok(review) => {
-                        page.reset_editor(&review, cx);
+                        page.reset_editor(&review, true, cx);
                         if let Some(view) = &mut page.view {
                             view.review = review;
                         }
@@ -680,10 +704,8 @@ impl ReviewPage {
                 if saved {
                     page.load(false, cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn export(&mut self, cx: &mut Context<Self>) {
@@ -696,29 +718,22 @@ impl ReviewPage {
         self.busy = true;
         self.error = None;
         let console = self.console.clone();
-        let task = cx.background_spawn(async move { export_review(&console, &id) });
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = match task.await {
-                Ok(output) => match this.update(cx, |_, cx| {
-                    save_file(cx, &output.name, output.text.into_bytes())
-                }) {
-                    Ok(save) => save.await.map_err(|error| error.to_string()),
-                    Err(_) => return,
-                },
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::files::export(
+            cx,
+            move || {
+                export_review(&console, &id)
+                    .map(TextExport::into_reader)
+                    .map_err(|e| e.to_string())
+            },
+            |page, result, cx| {
                 match result {
                     Ok(Some(path)) => page.message = Some(path.display().to_string()),
                     Ok(None) => {}
                     Err(error) => page.error = Some(error),
                 }
                 page.finish_operation(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn finish_operation(&mut self, cx: &mut Context<Self>) {
@@ -793,19 +808,26 @@ impl ReviewPage {
     }
 
     fn apply_rename(&mut self, cx: &mut Context<Self>) {
-        let (Some(rename), Some(editors)) = (&self.rename, &mut self.editors) else {
+        let (Some(rename), Some(editors), Some(view)) =
+            (&self.rename, &mut self.editors, &self.view)
+        else {
             return;
         };
         let name = rename.input.read(cx).text().trim().to_owned();
         if name.is_empty() || name == rename.previous {
             return;
         }
-        for editor in &mut editors.paragraphs {
-            if editor.speaker.read(cx).text() == rename.previous {
+        let name = SharedString::from(name);
+        for (index, paragraph) in view.review.paragraphs.iter().enumerate() {
+            if editors.speaker(index, paragraph) == rename.previous {
+                editors.speakers.insert(index, name.clone());
+            }
+        }
+        for (index, editor) in editors.range.indices.clone().zip(&editors.paragraphs) {
+            if let Some(label) = editors.speakers.get(&index) {
                 editor
                     .speaker
-                    .update(cx, |input, cx| input.set_text(name.clone(), cx));
-                editor.confirmed = true;
+                    .update(cx, |input, cx| input.set_text(label.clone(), cx));
             }
         }
         self.rename = None;
@@ -931,7 +953,7 @@ impl ReviewPage {
     fn render_track(&self, track: &ReviewTrack, cx: &mut Context<Self>) -> Div {
         let (l, p) = (self.language, self.palette);
         let kind = track.kind;
-        let mut controls = div().flex().flex_wrap().gap(px(6.));
+        let mut controls = crate::ui::actions();
         if let Some(playback) = self.audio.as_ref().filter(|item| item.kind == kind) {
             if let Ok(status) = playback.audio.status() {
                 controls = controls.child(
@@ -974,10 +996,11 @@ impl ReviewPage {
         &self,
         index: usize,
         paragraph: &Paragraph,
-        editor: &ParagraphEditor,
+        editors: &Editors,
         cx: &mut Context<Self>,
     ) -> Div {
         let (l, p) = (self.language, self.palette);
+        let editor = &editors.paragraphs[index - editors.range.indices.start];
         let id = &paragraph.id;
         let kind = paragraph.track;
         let (start, end) = (paragraph.start, paragraph.end);
@@ -987,7 +1010,7 @@ impl ReviewPage {
             media_stamp(start),
             media_stamp(end)
         );
-        let mut tools = div().flex().flex_wrap().gap(px(6.));
+        let mut tools = crate::ui::actions();
         if self.view.as_ref().is_some_and(|view| view.playable(kind)) {
             tools = tools.child(
                 button(
@@ -1007,12 +1030,10 @@ impl ReviewPage {
                 p,
             )
             .on_click(cx.listener(move |page, _, _, cx| {
-                if let Some(editor) = page
-                    .editors
-                    .as_mut()
-                    .and_then(|editors| editors.paragraphs.get_mut(index))
-                {
-                    editor.show_original = !editor.show_original;
+                if let Some(editors) = &mut page.editors {
+                    if !editors.originals.remove(&index) {
+                        editors.originals.insert(index);
+                    }
                     cx.notify();
                 }
             })),
@@ -1033,6 +1054,7 @@ impl ReviewPage {
                     ),
                     p,
                 )
+                .debug_selector(move || format!("review-include-{index}"))
                 .on_click(cx.listener(move |page, _, _, cx| {
                     if !page.included.remove(&id) {
                         page.included.insert(id.clone());
@@ -1042,16 +1064,8 @@ impl ReviewPage {
                 })),
             );
         }
-        let mut card = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .rounded(px(10.))
-            .p(px(12.))
-            .bg(p.card)
-            .child(tools);
-        if editor.show_original {
+        let mut card = crate::ui::card(p).child(tools);
+        if editors.originals.contains(&index) {
             card = card.child(div().text_color(p.muted).child(paragraph.original.clone()));
         }
         let label = format!(
@@ -1061,20 +1075,32 @@ impl ReviewPage {
         );
         if self.busy {
             return card
-                .child(editor.text.read(cx).text().to_owned())
+                .child(editor.text.read(cx).shared_text())
                 .child(label)
-                .child(editor.speaker.read(cx).text().to_owned());
+                .child(editor.speaker.read(cx).shared_text());
         }
         card.child(l.text("段落文本", "Paragraph text"))
-            .child(editor.text.clone())
+            .child(
+                div()
+                    .debug_selector(move || format!("review-text-{index}"))
+                    .child(editor.text.clone()),
+            )
             .child(label)
-            .child(editor.speaker.clone())
+            .child(
+                div()
+                    .debug_selector(move || format!("review-speaker-{index}"))
+                    .child(editor.speaker.clone()),
+            )
             .child(
                 button(
                     SharedString::from(format!("review-confirm-{id}")),
                     format!(
                         "{} {}",
-                        if editor.confirmed { "☑" } else { "☐" },
+                        if editors.speakers.contains_key(&index) {
+                            "☑"
+                        } else {
+                            "☐"
+                        },
                         l.text("保存此段的人工标注", "Save the manual speaker label")
                     ),
                     p,
@@ -1084,11 +1110,8 @@ impl ReviewPage {
                     else {
                         return;
                     };
-                    let Some(editor) = editors.paragraphs.get_mut(index) else {
-                        return;
-                    };
-                    editor.confirmed = !editor.confirmed;
-                    if !editor.confirmed {
+                    let editor = &editors.paragraphs[index - editors.range.indices.start];
+                    if editors.speakers.remove(&index).is_some() {
                         let speaker = view.review.paragraphs[index]
                             .speaker
                             .clone()
@@ -1096,6 +1119,10 @@ impl ReviewPage {
                         editor
                             .speaker
                             .update(cx, |input, cx| input.set_text(speaker, cx));
+                    } else {
+                        editors
+                            .speakers
+                            .insert(index, editor.speaker.read(cx).shared_text());
                     }
                     page.remote_preview = None;
                     cx.notify();
@@ -1111,17 +1138,9 @@ impl ReviewPage {
         cx: &mut Context<Self>,
     ) -> Div {
         let (l, p) = (self.language, self.palette);
-        let mut panel = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .rounded(px(10.))
-            .p(px(12.))
-            .bg(p.card)
-            .child(l.text("会议要点", "Meeting highlights"));
+        let mut panel = crate::ui::card(p).child(l.text("会议要点", "Meeting highlights"));
         if !self.busy && !dirty && !self.included.is_empty() {
-            let mut actions = div().flex().flex_wrap().gap(px(6.)).child(
+            let mut actions = crate::ui::actions().child(
                 button(
                     "review-local-highlights",
                     l.text(
@@ -1154,9 +1173,7 @@ impl ReviewPage {
         }
         if let Some(preview) = &self.remote_preview {
             panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
+                column()
                     .gap(px(6.))
                     .p(px(8.))
                     .bg(p.card_2)
@@ -1164,9 +1181,7 @@ impl ReviewPage {
                     .child(preview.destination.label())
                     .child(preview.excerpts.clone())
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
+                        actions()
                             .gap(px(6.))
                             .child(
                                 button(
@@ -1234,10 +1249,7 @@ impl ReviewPage {
     fn render_view(&self, view: &ReviewView, editors: &Editors, cx: &mut Context<Self>) -> Div {
         let (l, p) = (self.language, self.palette);
         let dirty = self.is_dirty(cx);
-        let mut review = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
+        let mut review = column()
             .gap(px(10.))
             .child(l.text("会议标题", "Meeting title"))
             .child(div().text_color(p.muted).child(view.data_location.clone()));
@@ -1254,9 +1266,7 @@ impl ReviewPage {
         );
         if self.waiting_for_audio {
             review = review.child(
-                div()
-                    .flex()
-                    .flex_wrap()
+                actions()
                     .gap(px(6.))
                     .child(l.text("正在读取录音…", "Loading recording…"))
                     .child(
@@ -1324,34 +1334,22 @@ impl ReviewPage {
             );
         }
         if !self.busy {
-            let mut labels = HashSet::new();
-            review = review.child(
-                div().flex().flex_wrap().gap(px(6.)).children(
-                    view.review
-                        .paragraphs
-                        .iter()
-                        .filter_map(|paragraph| paragraph.speaker.as_deref())
-                        .filter(|speaker| labels.insert(*speaker))
-                        .map(|speaker| {
-                            let speaker = speaker.to_owned();
-                            button(
-                                SharedString::from(format!("review-rename-{speaker}")),
-                                format!("{} · {speaker}", l.text("重命名说话人", "Rename speaker")),
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |page, _, window, cx| {
-                                    page.rename_speaker(speaker.clone(), window, cx)
-                                },
-                            ))
-                        }),
-                ),
-            );
+            review = review.child(actions().children(editors.labels.iter().map(|speaker| {
+                let speaker = speaker.clone();
+                let id = SharedString::from(format!("review-rename-{speaker}"));
+                button(
+                    id.clone(),
+                    format!("{} · {speaker}", l.text("重命名说话人", "Rename speaker")),
+                    p,
+                )
+                .debug_selector(move || id.to_string())
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.rename_speaker(speaker.clone(), window, cx)
+                }))
+            })));
             if let Some(rename) = &self.rename {
                 review = review.child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    column()
                         .gap(px(6.))
                         .child(l.text(
                             "修改所有同名说话人标注",
@@ -1359,12 +1357,11 @@ impl ReviewPage {
                         ))
                         .child(rename.input.clone())
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
+                            actions()
                                 .gap(px(6.))
                                 .child(
                                     button("review-apply-rename", l.text("应用", "Apply"), p)
+                                        .debug_selector(|| "review-apply-rename".into())
                                         .on_click(
                                             cx.listener(|page, _, _, cx| page.apply_rename(cx)),
                                         ),
@@ -1380,16 +1377,22 @@ impl ReviewPage {
                 );
             }
         }
-        review = review.children(
-            view.review
-                .paragraphs
-                .iter()
-                .zip(&editors.paragraphs)
-                .enumerate()
-                .map(|(index, (paragraph, editor))| {
-                    self.render_paragraph(index, paragraph, editor, cx)
-                }),
-        );
+        review = review
+            .children(
+                editors
+                    .range
+                    .controls("review", l, p, cx, |page, offset, cx| {
+                        if let Some((editors, view)) = page.editors.as_mut().zip(page.view.as_ref())
+                        {
+                            editors.range.seek(offset);
+                            editors.show(&view.review, page.language, page.palette, cx);
+                            cx.notify();
+                        }
+                    }),
+            )
+            .children(editors.range.indices.clone().map(|index| {
+                self.render_paragraph(index, &view.review.paragraphs[index], editors, cx)
+            }));
         if !view.review.paragraphs.is_empty() || view.review.highlights.is_some() {
             review = review.child(self.render_highlights(view, editors, dirty, cx));
         }
@@ -1397,6 +1400,7 @@ impl ReviewPage {
             if dirty && !editors.title.read(cx).text().trim().is_empty() {
                 review = review.child(
                     button("review-save", l.text("保存校对", "Save review"), p)
+                        .debug_selector(|| "review-save".into())
                         .bg(p.accent_dim)
                         .on_click(cx.listener(|page, _, _, cx| page.save(cx))),
                 );
@@ -1418,23 +1422,17 @@ impl ReviewPage {
 impl Render for ReviewPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (l, p) = (self.language, self.palette);
-        let mut page = div()
+        let mut page = crate::ui::column()
             .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
             .gap(px(12.))
             .text_color(p.text)
-            .child(
-                div()
-                    .text_size(px(22.))
-                    .child(l.text("会议校对", "Meeting review")),
-            );
+            .child(crate::ui::page_heading(
+                l.text("会议校对", "Meeting review"),
+                p,
+            ));
         if !self.busy {
             page = page.child(
-                div()
-                    .flex()
-                    .flex_wrap()
+                actions()
                     .gap(px(6.))
                     .children(self.items.iter().map(|item| {
                         let id = item.id.clone();
@@ -1458,15 +1456,11 @@ impl Render for ReviewPage {
         }
         if !self.busy && (self.confirm_switch.is_some() || self.confirm_reload) {
             page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
+                column()
                     .gap(px(6.))
                     .child(l.text("放弃未保存的校对？", "Discard unsaved review edits?"))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
+                        actions()
                             .gap(px(6.))
                             .child(
                                 button(
@@ -1562,6 +1556,93 @@ mod tests {
             command.body(7),
             json!({"revision":7,"action":"edit","title":"New title","paragraphs":[{"id":"paragraph","text":"Original","speaker":"","confirm_speaker":true}],"highlights":null})
         );
+    }
+
+    #[gpui::test]
+    fn review_pages_keep_edits_selection_and_offscreen_speaker_changes(cx: &mut TestAppContext) {
+        let paragraphs: Vec<_> = (0..13).map(|i| json!({
+            "id":format!("p{i}"), "track":"microphone", "start":i * 16000, "end":(i+1)*16000,
+            "original":"Raw", "text":format!("Line{i}"), "speaker":"Lee", "speaker_source":"manual"
+        })).collect();
+        let fake = Arc::new(FakeConsole::new(
+            [
+                (
+                    "GET http://localhost/api/meetings/review",
+                    Answer::Json(200, json!([{"id":"m1","started_at":"today"}])),
+                ),
+                (
+                    "GET http://localhost/api/meetings/m1/review",
+                    Answer::Json(
+                        200,
+                        json!({
+                            "review":{"title":"Demo","revision":7,"sources":[],"paragraphs":paragraphs},
+                            "jobs":[],"tracks":[],"data_location":"meetings/m1"
+                        }),
+                    ),
+                ),
+                (
+                    "POST http://localhost/api/meetings/m1/review",
+                    Answer::Json(409, json!({"error":"Conflict"})),
+                ),
+            ],
+            [],
+        ));
+        let console = ConsoleClient::new(
+            Endpoint {
+                base: "http://localhost".into(),
+                token: "test".into(),
+            },
+            fake.clone(),
+        );
+        cx.update(crate::ui::input::register_keybindings);
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            ReviewPage::new(console, Palette::for_mode(ThemeMode::Dark), cx)
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(2900.)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx, "review-last");
+        click(cx, "review-include-12");
+        click(cx, "review-text-12");
+        cx.simulate_keystrokes("end x");
+        click(cx, "review-first");
+        click(cx, "review-include-0");
+        click(cx, "review-speaker-0");
+        cx.simulate_keystrokes("end y");
+        click(cx, "review-rename-Lee");
+        cx.simulate_keystrokes("end z");
+        click(cx, "review-apply-rename");
+        click(cx, "review-last");
+        click(cx, "review-save");
+        let saved = fake.seen().into_iter().find_map(|r| r.body).unwrap();
+        let body: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(body["revision"], 7);
+        for i in 0..13 {
+            let edit = &body["paragraphs"][i];
+            assert_eq!(edit["id"], format!("p{i}"));
+            assert_eq!(edit["speaker"], if i == 0 { "Leey" } else { "Leez" });
+            assert_eq!(edit["confirm_speaker"], true);
+        }
+        assert_eq!(body["paragraphs"][12]["text"], "Line12x");
+        page.read_with(cx, |page, cx| {
+            assert!(page.is_dirty(cx));
+            assert_eq!(
+                page.chosen_paragraphs()
+                    .map(|p| p.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["p0", "p12"]
+            );
+            let editors = &page.editors.as_ref().unwrap().paragraphs;
+            assert_eq!(editors.len(), 1);
+            assert_eq!(editors[0].text.read(cx).text(), "Line12x");
+            assert_eq!(editors[0].speaker.read(cx).text(), "Leez");
+        });
     }
 
     #[gpui::test]

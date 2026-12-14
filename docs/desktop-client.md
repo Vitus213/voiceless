@@ -43,6 +43,12 @@ a top-bar widget reads the JSON, and its popup shows the PNG. `--size` is the
 logical size in pixels, clamped to 64–512; the PNG is rendered at twice that
 size and written to `<PATH>.tmp` first, then renamed.
 
+In the companion Noctalia configuration, hover over the microphone for half a
+second to see the ring, seven days of voice and manual activity, and dictation controls.
+Move into the panel to scroll recent records. Left click the microphone to open
+the native overview or focus its existing window. The hover panel leaves the
+keyboard with your current application.
+
 Page IDs are `overview`, `live`, `history`, `setup`, `engine`, `vocabulary`,
 `modes`, `hotkeys`, `jobs`, `meetings`, `review`, `annotation`, and `diagnostics`.
 `--summary-json` reports `source` as `runtime` or `history`. `--ctl` exits with
@@ -53,16 +59,61 @@ code `0` for success, `1` for a runtime failure, or `2` for invalid arguments.
 - **Overview and Live** show dictation statistics, activity, recent records,
   transcript, level, active engine, output steps, and expandable logs. The
   persistent dictation bar starts, stops, cancels, pauses, resumes, and repastes.
+  Recent dictations skip leading line breaks and show up to 240 characters
+  from one line. An ellipsis marks text beyond that line or the available width.
+  The copy button preserves the full transcript and its line breaks.
 - **First phrase and Recognition engine** cover microphone setup, practice,
-  backend selection, and model management.
+  backend selection, and model management. Opening First phrase during a
+  practice session shows the most recent microphone level immediately.
+  When you switch to Sherpa, a segment limit above 25 seconds changes to 25
+  in the draft. Shorter limits
+  and unset defaults stay as they are. The model list updates on activation.
+  Filter by language and CPU or GPU together. In narrow windows, the filters
+  move to another row so each language code remains readable.
 - **Vocabulary, Modes and prompts, and Shortcuts and typing** edit dictionaries,
   processing rules, shortcuts, and delivery settings. Save sends changed fields
   with the current revision. Apply activates the saved revision. A conflict
   keeps the draft and shows the daemon's current values. Credential replacement
-  fields open blank.
+  fields open blank. Settings uses the same console connection as the window.
+  Each editor checks for changes with the daemon. Unchanged settings, including
+  large vocabularies, can be reused across pages. Unsaved edits stay on their page.
+  If you edit a submitted field again during a save, the new edit stays in the
+  draft. If you change and undo an unrelated field while waiting, the editor
+  uses the value returned by the daemon.
+  In **Vocabulary**, choose a scope and then **Hotwords**, **Replacements** or
+  **Regular expressions**. Each page holds up to six entries. Use **First** or
+  **Last** to jump to either end. Adding an entry moves focus to the new row.
+  **Save vocabulary** above the editor saves changes across pages and scopes.
 - **History, File transcription, Meeting capture, and Meeting review** cover
   searchable dictations and versions, file jobs, and meeting recordings and
-  transcripts. Audio playback uses local temporary files.
+  transcripts. Switching tabs pauses periodic updates for the page you leave.
+  Transcription jobs and recordings continue. Returning refreshes the list and
+  preserves unsaved review edits.
+  File results show 24 segments at a time. Meeting review shows six paragraphs.
+  Use **First**, **Previous**, **Next** and **Last** to navigate. Edits and
+  highlights selections follow you across pages. Renaming a speaker updates
+  matching labels on all pages. **Save review** saves changes across the meeting.
+  Exports include the full result.
+  File transcription and history re-recognition list installed offline models
+  that this build can run. A model with no supported devices stays visible in
+  Recognition engine. Older consoles that omit device information still offer
+  installed offline models in both pickers.
+  In **First phrase** and **Recognition engine**, clicking an already selected
+  choice leaves the save confirmation or error message in place.
+  Opening a history record fetches a small waveform. Play downloads
+  the recording to a temporary file and starts playback. Leaving History releases
+  the file. Playback also works with older servers that lack waveform previews.
+  History loads short previews and searches the full original and final text.
+  Open a result to load the complete record and its versions. If that fails,
+  retry or return to the list. Loading older records and returning from details
+  keep your place in History.
+  **Previous** and **Next** let you read long transcripts and compare versions
+  a page at a time. **Copy final text** and **Correct** use the whole transcript
+  from any page.
+  Choose **Selected records** to pick entries from the pages you've loaded.
+  Selections persist as you scroll, and **Export to file** stays in view.
+  Saving a history export copies the completed download to your chosen path.
+  Cancelling the picker releases the temporary download.
 - **Screen annotation and Diagnostics** capture through the desktop portal,
   annotate screenshots, and inspect the runtime, logs, and benchmark results.
 
@@ -70,6 +121,8 @@ Use `Ctrl+K` to search pages and settings. `Tab` and `Shift+Tab` move focus.
 When the window itself has focus, `1`–`4` switch tabs, `r` refreshes, and `t`
 switches theme. Display settings remember English or Simplified Chinese and
 reduced motion in `$XDG_CONFIG_HOME/voiceless-ui/display.json`.
+New pages use the current theme and language. Changing either updates open
+editors in place, including drafts on other tabs.
 
 With `--tray` the window starts closed. The tray can open pages or control
 dictation. When dictation is active, quitting offers the choice to wait or
@@ -86,8 +139,39 @@ cancel before closing.
 | `$XDG_DATA_HOME/voiceless/typing_stats.json` | Manual typing fallback when the bridge is unavailable |
 | `$XDG_CONFIG_HOME/voiceless/config.toml` | Console address and read-only fallback metadata |
 
+On Linux, `ConsoleUrl` waits for the daemon to finish opening the console.
+A disabled console or a failed bind yields an empty address. Other D-Bus
+controls remain available. The desktop host bounds discovery by its startup
+deadline. When D-Bus is unavailable, an explicit `enabled = false` under
+`[console]` disables fallback discovery even if the port is invalid.
+`--summary-json` reads the console address, backend and shortcut together once
+per invocation.
+
+Overview and the tray load statistics in the background. Changing the date
+range while a request is in flight keeps the latest selection. The streak card
+shows consecutive days as the main value and all active days in its badge.
+Manual typing totals include all valid dates, even those before the selected
+range. The desktop ignores invalid dates and treats negative counters as zero
+when reading either the runtime or a local snapshot.
+
+When a successful console response has an unexpected format, the desktop
+reports the location of the decoding error and omits the rejected value.
+When settings change elsewhere, the desktop compares the current values with
+your edits. Lists show up to four differences per page, numbered from one.
+An insertion can shift every following position. Credentials show only whether
+they are set. **Use current values** drops the conflicting edits and preserves
+other changes. **Confirm overwrite** retries all edits against the new revision.
+Both actions apply across all pages.
+
 The desktop reconnects to the event stream after a daemon restart, refreshes
 the loopback token, and discovers a new console address if the port changes.
+After a console snapshot arrives, the window receives live text and warnings
+through that stream alone. If the stream closes, D-Bus supplies fallback
+updates until the next snapshot. Tray-only mode also uses D-Bus.
+The tray and connected window wait for messages when idle. Disconnected
+windows still retry discovery, and the microphone meter fades after recording.
+Closing the last GPUI window on Linux exits the native client, including its
+tray. The daemon stays available for hotkey dictation.
 
 ## Modules
 
@@ -95,6 +179,7 @@ the loopback token, and discovers a new console address if the port changes.
 | --- | --- |
 | `main.rs`, `app/` | Entry point, window, navigation, session state, and tray actions |
 | `api/` | Loopback HTTP, events, statistics, and D-Bus controls |
+| `inbox.rs` | Wake the window or tray when a background producer queues work |
 | `pages/`, `ui/` | Desktop pages, controls, text input, and translations |
 | `platform/` | File pickers, screenshot portal, clipboard, and audio |
 | `data.rs` | Read-only local statistics, summary JSON, and D-Bus event fallback |

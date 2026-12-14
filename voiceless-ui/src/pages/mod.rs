@@ -5,6 +5,7 @@ pub mod history;
 pub mod jobs;
 pub mod meetings;
 pub mod modes;
+mod recognition;
 pub mod review;
 pub mod setup;
 pub mod vocabulary;

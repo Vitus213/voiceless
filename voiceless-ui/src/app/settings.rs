@@ -1,12 +1,12 @@
 use gpui::{
-    AppContext, Context, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
     VoicelessApp,
-    config::{ApplyState, ConfigDraft, ConflictResolution, SaveOutcome},
+    config::{ApplyState, ConfigDraft, ConflictResolution, SaveOutcome, SaveRequest},
 };
 use crate::api::client::{self, ApiError, ConsoleClient};
 use crate::theme::Palette;
@@ -22,12 +22,67 @@ pub(super) struct Settings {
 }
 
 fn with_console<T>(
+    console: Option<ConsoleClient>,
     request: impl FnOnce(&ConsoleClient) -> Result<T, ApiError>,
 ) -> Result<Option<T>, ApiError> {
+    if let Some(client) = console {
+        return request(&client).map(Some);
+    }
     client::connect()
         .map_err(|error| ApiError::not_connected(error.to_string()))?
         .map(|client| request(&client))
         .transpose()
+}
+
+pub(crate) trait ConfigEditor {
+    fn config_mut(&mut self) -> Option<&mut ConfigDraft>;
+}
+
+impl ConfigEditor for VoicelessApp {
+    fn config_mut(&mut self) -> Option<&mut ConfigDraft> {
+        self.settings.draft.as_mut()
+    }
+}
+
+impl SaveRequest {
+    pub(crate) fn submit<T: ConfigEditor + 'static>(
+        self,
+        console: impl Into<Option<ConsoleClient>>,
+        language: crate::ui::Language,
+        cx: &mut Context<T>,
+        done: impl FnOnce(&mut T, bool, &mut Context<T>) + 'static,
+    ) {
+        let id = self.id;
+        let console = console.into();
+        cx.notify();
+        crate::ui::request(
+            cx,
+            move || {
+                with_console(console, |client| {
+                    client.put_config_fields(&self.revision, &self.fields)
+                })?
+                .ok_or_else(|| {
+                    ApiError::not_connected(language.text("控制台未启用", "Console disabled"))
+                })
+            },
+            move |page, result, cx| {
+                let Some(draft) = page.config_mut() else {
+                    return;
+                };
+                let outcome = draft.finish_save(id, result);
+                if outcome == SaveOutcome::InvalidResponse {
+                    draft.save_error = Some(
+                        language
+                            .text("保存响应无效", "Invalid save response")
+                            .into(),
+                    );
+                }
+                if outcome != SaveOutcome::Ignored {
+                    done(page, outcome == SaveOutcome::Saved, cx);
+                }
+            },
+        );
+    }
 }
 
 impl VoicelessApp {
@@ -37,37 +92,32 @@ impl VoicelessApp {
                 .settings
                 .draft
                 .as_ref()
-                .is_some_and(|draft| draft.is_dirty() || draft.is_saving())
+                .is_some_and(ConfigDraft::is_dirty)
         {
             return;
         }
         self.settings.loading = true;
         self.settings.error = None;
         cx.notify();
-        let load = cx.background_spawn(async { with_console(|client| client.get("/api/config")) });
-        cx.spawn(async move |this, cx| {
-            let result = load.await;
-            let _ = this.update(cx, |app, cx| {
+        let console = self.console.clone();
+        crate::ui::request(
+            cx,
+            move || with_console(console, ConfigDraft::load),
+            move |app, result, _| {
                 app.settings.loading = false;
                 app.settings.disabled = matches!(result, Ok(None));
                 match result {
-                    Ok(Some(value)) => {
-                        if let Some(mut draft) = ConfigDraft::from_config(value) {
-                            if let Some(status) = &app.runtime.status {
-                                draft.update_apply(&status.config_apply);
-                            }
-                            app.settings.draft = Some(draft);
-                        } else {
-                            app.settings.error = Some("守护进程返回的配置缺少修订标识".into());
+                    Ok(Some(mut draft)) => {
+                        if let Some(status) = &app.runtime.borrow().status {
+                            draft.update_apply(&status.config_apply);
                         }
+                        app.settings.draft = Some(draft);
                     }
                     Ok(None) => app.settings.draft = None,
                     Err(error) => app.settings.error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(super) fn edit_setting(
@@ -88,39 +138,15 @@ impl VoicelessApp {
     }
 
     pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self
-            .settings
-            .draft
-            .as_mut()
-            .and_then(ConfigDraft::begin_save)
-        else {
+        let Some(request) = self.config_mut().and_then(ConfigDraft::begin_save) else {
             return;
         };
         self.settings.error = None;
-        cx.notify();
-        let id = request.id;
-        let save = cx.background_spawn(async move {
-            with_console(|client| client.put_config_fields(&request.revision, request.fields))
-                .and_then(|response| {
-                    response.ok_or_else(|| ApiError::not_connected("控制台未启用"))
-                })
+        request.submit(self.console.clone(), self.language, cx, |app, saved, cx| {
+            if saved {
+                app.set_toast("已保存", cx);
+            }
         });
-        cx.spawn(async move |this, cx| {
-            let result = save.await;
-            let _ = this.update(cx, |app, cx| {
-                if let Some(draft) = &mut app.settings.draft {
-                    match draft.finish_save(id, result) {
-                        SaveOutcome::Saved => app.set_toast("已保存", cx),
-                        SaveOutcome::InvalidResponse => {
-                            app.settings.error = Some("守护进程返回的保存结果无效".into())
-                        }
-                        _ => {}
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub(super) fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -139,24 +165,19 @@ impl VoicelessApp {
         self.settings.applying = true;
         self.settings.error = None;
         cx.notify();
-        let apply = cx.background_spawn(async move {
-            with_console(|client| {
-                client.post("/api/engine/reload", Some(&json!({ "revision": revision })))
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            let result = apply.await;
-            let _ = this.update(cx, |app, cx| {
+        let console = self.console.clone();
+        crate::ui::request(
+            cx,
+            move || with_console(console, |client| client.apply_config(&revision)),
+            move |app, result, _| {
                 app.settings.applying = false;
                 match result {
                     Ok(Some(_)) => {}
                     Ok(None) => app.settings.error = Some("控制台未启用".into()),
                     Err(error) => app.settings.error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 }
 
@@ -232,67 +253,32 @@ impl VoicelessApp {
                     .or(self.settings.error.as_deref())
                     .map(|error| div().text_color(p.err).child(error.to_owned())),
             );
-        if let Some(conflict) = draft.conflict() {
-            panel = panel
-                .child(l.text(
-                    "设置已在其他入口修改。请比较当前值与草稿。",
-                    "Settings changed elsewhere. Compare the current values with your draft.",
-                ))
-                .children(conflict.fields.iter().map(|path| {
-                    let format_value = |value: Option<&Value>, present: Option<bool>| match present
-                    {
-                        Some(true) => l.text("已设置", "Set").to_owned(),
-                        Some(false) => l.text("未设置", "Unset").to_owned(),
-                        None => value
-                            .map(Value::to_string)
-                            .unwrap_or_else(|| l.text("默认", "Default").to_owned()),
-                    };
-                    let current = format_value(conflict.value(path), conflict.secret_is_set(path));
-                    let edited = format_value(draft.value(path), draft.secret_is_set(path));
-                    div().text_color(p.muted).child(format!(
-                        "{path} · {} {current} · {} {edited}",
-                        l.text("当前", "Current"),
-                        l.text("草稿", "Draft")
-                    ))
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            button(
-                                "settings-use-current",
-                                l.text("采用当前值", "Use current values"),
-                                p,
-                            )
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                if let Some(draft) = &mut app.settings.draft {
-                                    draft.resolve_conflict(ConflictResolution::UseCurrent);
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(
-                            button(
-                                "settings-overwrite",
-                                l.text("确认覆盖", "Overwrite conflicts"),
-                                p,
-                            )
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                if app.settings.draft.as_mut().is_some_and(|draft| {
-                                    draft.resolve_conflict(ConflictResolution::Overwrite)
-                                }) {
-                                    app.save_settings(cx);
-                                }
-                            })),
-                        ),
-                );
-        }
+        panel = panel.children(crate::ui::config_conflict(
+            draft,
+            l,
+            p,
+            ["settings-use-current", "settings-overwrite"],
+            true,
+            cx,
+            |app, resolution, cx| {
+                if app
+                    .settings
+                    .draft
+                    .as_mut()
+                    .is_some_and(|draft| draft.resolve_conflict(resolution))
+                {
+                    match resolution {
+                        ConflictResolution::UseCurrent => cx.notify(),
+                        ConflictResolution::Overwrite => app.save_settings(cx),
+                    }
+                }
+            },
+        ));
         let mut actions = div().flex().flex_wrap().gap(px(8.));
         if can_save {
             actions = actions.child(
                 button("settings-save", l.text("保存设置", "Save settings"), p)
+                    .debug_selector(|| "settings-save".into())
                     .on_click(cx.listener(|app, _, _, cx| app.save_settings(cx))),
             );
         } else if draft.is_saving() {

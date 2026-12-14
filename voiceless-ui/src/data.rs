@@ -1,8 +1,4 @@
-//! Direct SQLite history & config reader/writer + D-Bus daemon client.
-//!
-//! Talks directly to `~/.local/share/voiceless/history.sqlite3` (WAL),
-//! `~/.config/voiceless/config.toml`, and `dev.voiceless.Daemon` on the
-//! user D-Bus session bus — zero HTTP overhead.
+//! Local history and settings fallback, tray statistics and the D-Bus bridge.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -20,11 +16,11 @@ pub const FCITX5_BUS_NAME: &str = "org.fcitx.Fcitx5";
 pub const FCITX5_BRIDGE_PATH: &str = "/voiceless";
 pub const FCITX5_BRIDGE_INTERFACE: &str = "dev.voiceless.Fcitx5Bridge1";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct TypingDayStats {
     pub ime_chars: i64,
     pub direct_chars: i64,
-    #[allow(dead_code)]
     pub commits: i64,
 }
 
@@ -34,26 +30,47 @@ impl TypingDayStats {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct DailyBucket {
     pub date: String,
     pub records: i64,
     pub characters: i64,
     pub duration_seconds: f64,
+    #[serde(skip)]
     pub manual_chars: i64,
+    #[serde(skip)]
     pub manual_ime_chars: i64,
+    #[serde(skip)]
     pub manual_direct_chars: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct HistoryRow {
     pub id: String,
     pub created_at: String,
+    #[serde(default, deserialize_with = "null_default")]
     pub duration_seconds: f64,
-    pub final_text: String,
+    pub final_text: std::sync::Arc<str>,
+    #[serde(default, deserialize_with = "null_default")]
     pub character_count: i64,
+    #[serde(default = "quick_mode", deserialize_with = "record_mode")]
     pub processing_mode: String,
+    #[serde(default, deserialize_with = "null_default")]
     pub asr_provider: String,
+}
+
+fn null_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn quick_mode() -> String {
+    "quick".into()
+}
+
+fn record_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_else(quick_mode))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,38 +99,10 @@ pub struct StatsSnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSnapshot {
     pub streaming_backend: String,
-    pub local_model: String,
     pub hotkey: String,
-    pub inject_prefer: String,
-    pub save_history: bool,
-    pub save_audio: bool,
-    pub remove_fillers: bool,
-    pub strip_trailing_period: bool,
-    pub pause_media: bool,
-    pub cues: bool,
-}
-
-#[derive(Debug, Clone)]
-pub enum DaemonEvent {
-    Connected(String),
-    Disconnected,
-    State {
-        state: String,
-        mode: String,
-    },
-    Paused(bool),
-    Level(f32),
-    Transcript {
-        confirmed: String,
-        partial: String,
-        is_final: bool,
-    },
-    Finalized {
-        ok: bool,
-        method: String,
-    },
-    SessionDone,
-    Message(String),
+    pub console_enabled: bool,
+    pub console_host: String,
+    pub console_port: u16,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -125,7 +114,7 @@ pub fn data_dir() -> PathBuf {
         .join("voiceless")
 }
 
-pub fn config_path() -> PathBuf {
+fn config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -147,7 +136,7 @@ pub fn format_ymd(date: Date) -> String {
     )
 }
 
-fn parse_ymd(value: &str) -> Option<Date> {
+pub(crate) fn parse_ymd(value: &str) -> Option<Date> {
     let mut parts = value.split('-');
     let year: i32 = parts.next()?.parse().ok()?;
     let month = Month::try_from(parts.next()?.parse::<u8>().ok()?).ok()?;
@@ -222,42 +211,31 @@ fn open_db() -> Option<Connection> {
     let _ = conn.pragma_update(None, "busy_timeout", 3_000);
     Some(conn)
 }
-#[derive(Debug, Deserialize)]
-struct RawTypingStatsFile {
-    #[serde(default)]
-    days: BTreeMap<String, RawTypingDay>,
+
+/// Apply the daemon's calendar and counter rules to bridge and console data alike.
+pub(crate) fn typing_days<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, TypingDayStats>, D::Error> {
+    let mut days = BTreeMap::<String, TypingDayStats>::deserialize(input)?;
+    days.retain(|date, day| {
+        day.ime_chars = day.ime_chars.max(0);
+        day.direct_chars = day.direct_chars.max(0);
+        day.commits = day.commits.max(0);
+        date.len() == 10
+            && Date::parse(date, &time::format_description::well_known::Iso8601::DATE).is_ok()
+    });
+    Ok(days)
 }
 
-#[derive(Debug, Deserialize)]
-struct RawTypingDay {
-    #[serde(default)]
-    ime_chars: i64,
-    #[serde(default)]
-    direct_chars: i64,
-    #[serde(default)]
-    commits: i64,
-}
-
-/// Parse `typing_stats.json` (or `GetTypingStats` D-Bus payload) into a date-keyed map.
-/// Malformed or empty payloads degrade gracefully to an empty map.
 pub fn parse_typing_stats_json(raw: &str) -> BTreeMap<String, TypingDayStats> {
-    let Ok(parsed) = serde_json::from_str::<RawTypingStatsFile>(raw) else {
-        return BTreeMap::new();
-    };
-    parsed
-        .days
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                k,
-                TypingDayStats {
-                    ime_chars: v.ime_chars.max(0),
-                    direct_chars: v.direct_chars.max(0),
-                    commits: v.commits.max(0),
-                },
-            )
-        })
-        .collect()
+    #[derive(Deserialize)]
+    struct Snapshot {
+        #[serde(deserialize_with = "typing_days")]
+        days: BTreeMap<String, TypingDayStats>,
+    }
+    serde_json::from_str::<Snapshot>(raw)
+        .map(|s| s.days)
+        .unwrap_or_default()
 }
 
 /// Query live manual typing stats from the Fcitx5 bridge via D-Bus with a short
@@ -306,8 +284,9 @@ fn query_fcitx5_typing_stats() -> Option<String> {
 /// Merge manual Fcitx5 typing stats into a `StatsSnapshot` for `today`.
 pub fn merge_typing_stats(
     snap: &mut StatsSnapshot,
-    typing: &BTreeMap<String, TypingDayStats>,
+    typing: BTreeMap<String, TypingDayStats>,
     today: Date,
+    start: Date,
 ) {
     if typing.is_empty() {
         return;
@@ -318,103 +297,176 @@ pub fn merge_typing_stats(
         snap.manual_today_direct = t.direct_chars;
         snap.manual_today_chars = t.total_chars();
     }
-    snap.manual_total_chars = typing.values().map(TypingDayStats::total_chars).sum();
-    snap.manual_week_chars = (0..7_i64)
-        .filter_map(|i| typing.get(&format_ymd(today - Duration::days(i))))
-        .map(TypingDayStats::total_chars)
-        .sum();
-
-    let mut by_date: BTreeMap<String, DailyBucket> =
-        snap.daily.drain(..).map(|d| (d.date.clone(), d)).collect();
-    for (date, td) in typing {
-        let entry = by_date.entry(date.clone()).or_insert_with(|| DailyBucket {
-            date: date.clone(),
-            records: 0,
-            characters: 0,
-            duration_seconds: 0.0,
-            manual_chars: 0,
-            manual_ime_chars: 0,
-            manual_direct_chars: 0,
-        });
-        entry.manual_ime_chars = td.ime_chars;
-        entry.manual_direct_chars = td.direct_chars;
-        entry.manual_chars = td.total_chars();
+    let first = format_ymd(start);
+    let week = format_ymd(today - Duration::days(6));
+    // Both SQLite and the console supply sorted voice days. Search only this
+    // prefix while appending manual-only days, then restore chronological order.
+    let voice_days = snap.daily.len();
+    for (date, counts) in typing {
+        let total = counts.total_chars();
+        snap.manual_total_chars = snap.manual_total_chars.saturating_add(total);
+        if date >= week && date <= today_key {
+            snap.manual_week_chars = snap.manual_week_chars.saturating_add(total);
+        }
+        if date < first || date > today_key {
+            continue;
+        }
+        let day = match snap.daily[..voice_days].binary_search_by(|day| day.date.cmp(&date)) {
+            Ok(i) => &mut snap.daily[i],
+            Err(_) => snap.daily.push_mut(DailyBucket {
+                date,
+                ..Default::default()
+            }),
+        };
+        day.manual_ime_chars = counts.ime_chars;
+        day.manual_direct_chars = counts.direct_chars;
+        day.manual_chars = total;
     }
-    snap.daily = by_date.into_values().collect();
+    if snap.daily.len() != voice_days {
+        snap.daily.sort_unstable_by(|a, b| a.date.cmp(&b.date));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_typing_ignores_impossible_dates_and_keeps_leap_days() {
+        let days = parse_typing_stats_json(
+            r#"{"days":{
+                "2024-02-29":{"ime_chars":-5,"direct_chars":7},
+                "2025-02-29":{"ime_chars":100},
+                "2025-01-02-extra":{"direct_chars":50}
+            }}"#,
+        );
+        assert_eq!(days.len(), 1);
+        assert_eq!(days["2024-02-29"].total_chars(), 7);
+    }
+
+    #[test]
+    fn local_totals_keep_old_records_and_streaks_across_the_chart_boundary() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE recognition_history(created_at TEXT, character_count INTEGER, duration_seconds REAL);
+             INSERT INTO recognition_history VALUES
+             ('2026-01-01T02:00:00Z', 100, 10), ('2026-01-09T23:00:00Z', 8, 1),
+             ('2026-01-10T23:00:00Z', 12, 2), ('2026-01-11T23:00:00Z', 15, 3),
+             ('2026-01-12T04:00:00Z', 5, 4), ('unknown', 1, NULL);",
+        )
+        .unwrap();
+        let today = Date::from_calendar_date(2026, Month::January, 12).unwrap();
+        let stats = history_totals(&conn, today, today, "+60 minutes");
+        assert_eq!(
+            (stats.total_chars, stats.total_records, stats.total_duration),
+            (141, 6, 20.)
+        );
+        assert_eq!(
+            (stats.today_chars, stats.today_records, stats.today_duration),
+            (20, 2, 7.)
+        );
+        assert_eq!(
+            (stats.week_chars, stats.week_records, stats.prev_week_chars),
+            (40, 4, 100)
+        );
+        assert_eq!(
+            (
+                stats.active_days,
+                stats.streak_current,
+                stats.streak_longest
+            ),
+            (4, 3, 3)
+        );
+        assert_eq!(stats.daily.len(), 1);
+        assert_eq!(stats.daily[0].date, "2026-01-12");
+    }
+}
+
+/// One chronological scan supplies totals and streaks, including history before
+/// the chart window. Undated rows still contribute to lifetime totals.
+fn history_totals(conn: &Connection, today: Date, start: Date, tz: &str) -> StatsSnapshot {
+    let mut snap = StatsSnapshot::default();
+    let mut previous: Option<Date> = None;
+    let mut run = 0;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(date(created_at, ?1), '') AS day,
+                COUNT(*), COALESCE(SUM(character_count), 0), COALESCE(SUM(duration_seconds), 0.0)
+         FROM recognition_history GROUP BY day ORDER BY day",
+    ) && let Ok(rows) = stmt.query_map([tz], |row| {
+        Ok(DailyBucket {
+            date: row.get(0)?,
+            records: row.get(1)?,
+            characters: row.get(2)?,
+            duration_seconds: row.get(3)?,
+            ..Default::default()
+        })
+    }) {
+        for day in rows.flatten() {
+            snap.total_records += day.records;
+            snap.total_chars += day.characters;
+            snap.total_duration += day.duration_seconds;
+            let Some(date) = parse_ymd(&day.date) else {
+                continue;
+            };
+            run = if previous.and_then(Date::next_day) == Some(date) {
+                run + 1
+            } else {
+                1
+            };
+            previous = Some(date);
+            snap.active_days += 1;
+            snap.streak_longest = snap.streak_longest.max(run);
+            if date == today {
+                snap.today_chars = day.characters;
+                snap.today_records = day.records;
+                snap.today_duration = day.duration_seconds;
+            }
+            match (today - date).whole_days() {
+                0..=6 => {
+                    snap.week_chars += day.characters;
+                    snap.week_records += day.records;
+                }
+                7..=13 => snap.prev_week_chars += day.characters,
+                _ => {}
+            }
+            if date >= start {
+                snap.daily.push(day);
+            }
+        }
+    }
+    if previous == Some(today) || previous.and_then(Date::next_day) == Some(today) {
+        snap.streak_current = run;
+    }
+    snap
+}
+
+/// Tray tooltips need only voice totals. Skip manual typing, providers and recent text.
+pub fn load_tray_stats() -> StatsSnapshot {
+    let offset = local_utc_offset();
+    let today = OffsetDateTime::now_utc().to_offset(offset).date();
+    let tz = format!("{:+} minutes", offset.whole_minutes());
+    open_db().map_or_else(StatsSnapshot::default, |conn| {
+        history_totals(&conn, today, today, &tz)
+    })
 }
 
 pub fn load_stats(days: i64, recent_limit: i64) -> StatsSnapshot {
     let days = days.clamp(30, 365);
-    let mut snap = StatsSnapshot::default();
     let offset = local_utc_offset();
-    let today = OffsetDateTime::now_utc().to_offset(offset).date();
-    let typing = load_typing_stats();
-    let Some(conn) = open_db() else {
-        merge_typing_stats(&mut snap, &typing, today);
-        return snap;
-    };
-    if let Ok((recs, chars, dur)) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(character_count), 0), COALESCE(SUM(duration_seconds), 0.0) FROM recognition_history",
-        [],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?)),
-    ) {
-        snap.total_records = recs;
-        snap.total_chars = chars;
-        snap.total_duration = dur;
-    }
-
-    let offset = local_utc_offset();
-    let tz_mins = offset.whole_minutes();
-    let tz_mod = format!("{tz_mins:+} minutes");
     let today = OffsetDateTime::now_utc().to_offset(offset).date();
     let start_date = today - Duration::days(days - 1);
+    let tz_mod = format!("{:+} minutes", offset.whole_minutes());
+    let conn = open_db();
+    let mut snap = conn.as_ref().map_or_else(StatsSnapshot::default, |conn| {
+        history_totals(conn, today, start_date, &tz_mod)
+    });
+    merge_typing_stats(&mut snap, load_typing_stats(), today, start_date);
+    let Some(conn) = conn else { return snap };
     let start_str = format_ymd(start_date);
     let utc_cutoff = (OffsetDateTime::now_utc() - Duration::days(days + 1))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
 
-    let mut by_date: BTreeMap<String, DailyBucket> = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT substr(datetime(created_at, ?1), 1, 10) AS day,
-                COUNT(*), COALESCE(SUM(character_count), 0), COALESCE(SUM(duration_seconds), 0.0)
-         FROM recognition_history
-         WHERE created_at >= ?2
-         GROUP BY day HAVING day >= ?3 ORDER BY day ASC",
-    ) && let Ok(rows) = stmt.query_map(params![tz_mod, utc_cutoff, start_str], |r| {
-        Ok(DailyBucket {
-            date: r.get(0)?,
-            records: r.get(1)?,
-            characters: r.get(2)?,
-            duration_seconds: r.get(3)?,
-            manual_chars: 0,
-            manual_ime_chars: 0,
-            manual_direct_chars: 0,
-        })
-    }) {
-        for b in rows.flatten() {
-            by_date.insert(b.date.clone(), b);
-        }
-    }
-
-    let today_key = format_ymd(today);
-    if let Some(t) = by_date.get(&today_key) {
-        snap.today_chars = t.characters;
-        snap.today_records = t.records;
-        snap.today_duration = t.duration_seconds;
-    }
-
-    for i in 0..7_i64 {
-        if let Some(d) = by_date.get(&format_ymd(today - Duration::days(i))) {
-            snap.week_chars += d.characters;
-            snap.week_records += d.records;
-        }
-        if let Some(d) = by_date.get(&format_ymd(today - Duration::days(i + 7))) {
-            snap.prev_week_chars += d.characters;
-        }
-    }
-    snap.daily = by_date.into_values().collect();
-    merge_typing_stats(&mut snap, &typing, today);
-    let mut providers: Vec<(String, i64)> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT COALESCE(asr_provider, ''), COUNT(*) FROM recognition_history
          WHERE created_at >= ?2 AND substr(datetime(created_at, ?1), 1, 10) >= ?3
@@ -424,46 +476,10 @@ pub fn load_stats(days: i64, recent_limit: i64) -> StatsSnapshot {
     }) {
         for (k, n) in rows.flatten() {
             if !k.is_empty() {
-                providers.push((k, n));
+                snap.providers.push((k, n));
             }
         }
     }
-    snap.providers = providers;
-
-    // Streaks over all dates
-    let mut all_dates = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT substr(datetime(created_at, ?1), 1, 10) AS day
-         FROM recognition_history WHERE day IS NOT NULL ORDER BY day ASC",
-    ) && let Ok(rows) = stmt.query_map(params![tz_mod], |r| r.get::<_, String>(0))
-    {
-        for s in rows.flatten() {
-            if let Some(d) = parse_ymd(&s) {
-                all_dates.push(d);
-            }
-        }
-    }
-    snap.active_days = all_dates.len() as i64;
-    if !all_dates.is_empty() {
-        let mut longest = 1_i64;
-        let mut run = 1_i64;
-        for w in all_dates.windows(2) {
-            if w[0].next_day() == Some(w[1]) {
-                run += 1;
-                longest = longest.max(run);
-            } else {
-                run = 1;
-            }
-        }
-        let last = *all_dates.last().unwrap();
-        snap.streak_longest = longest;
-        snap.streak_current = if last == today || last.next_day() == Some(today) {
-            run
-        } else {
-            0
-        };
-    }
-
     if let Ok(mut stmt) = conn.prepare(
         "SELECT id, created_at, COALESCE(duration_seconds, 0.0), final_text,
                 COALESCE(character_count, 0), COALESCE(processing_mode, 'quick'),
@@ -474,7 +490,7 @@ pub fn load_stats(days: i64, recent_limit: i64) -> StatsSnapshot {
             id: r.get(0)?,
             created_at: r.get(1)?,
             duration_seconds: r.get(2)?,
-            final_text: r.get(3)?,
+            final_text: r.get::<_, String>(3)?.into(),
             character_count: r.get(4)?,
             processing_mode: r.get(5)?,
             asr_provider: r.get(6)?,
@@ -487,95 +503,109 @@ pub fn load_stats(days: i64, recent_limit: i64) -> StatsSnapshot {
 }
 
 pub fn load_config() -> ConfigSnapshot {
-    let path = config_path();
-    let mut cfg = ConfigSnapshot {
-        streaming_backend: "local-offline".to_owned(),
-        local_model: "qwen3-asr-1.7b-gguf".to_owned(),
-        hotkey: "未设置".to_owned(),
-        inject_prefer: "fcitx5".to_owned(),
-        save_history: true,
-        save_audio: false,
-        remove_fillers: true,
-        strip_trailing_period: false,
-        pause_media: false,
-        cues: true,
-    };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return cfg;
-    };
-    let Ok(doc) = raw.parse::<toml::Table>() else {
-        return cfg;
-    };
-    if let Some(t) = doc.get("asr").and_then(|v| v.as_table())
-        && let Some(s) = t.get("streaming_backend").and_then(|v| v.as_str())
-    {
-        cfg.streaming_backend = s.to_owned();
-    }
-    if let Some(t) = doc.get("local").and_then(|v| v.as_table())
-        && let Some(s) = t.get("model").and_then(|v| v.as_str())
-    {
-        cfg.local_model = s.to_owned();
-    }
-    if let Some(t) = doc.get("hotkey").and_then(|v| v.as_table())
-        && let Some(s) = t.get("key").and_then(|v| v.as_str())
-    {
-        cfg.hotkey = s.strip_prefix("KEY_").unwrap_or(s).to_owned();
-    }
-    if let Some(t) = doc.get("inject").and_then(|v| v.as_table())
-        && let Some(s) = t.get("prefer").and_then(|v| v.as_str())
-    {
-        cfg.inject_prefer = s.to_owned();
-    }
-    if let Some(t) = doc.get("history").and_then(|v| v.as_table()) {
-        if let Some(b) = t.get("enabled").and_then(|v| v.as_bool()) {
-            cfg.save_history = b;
-        }
-        if let Some(b) = t.get("save_audio").and_then(|v| v.as_bool()) {
-            cfg.save_audio = b;
-        }
-    }
-    if let Some(t) = doc.get("text").and_then(|v| v.as_table()) {
-        if let Some(b) = t.get("remove_fillers").and_then(|v| v.as_bool()) {
-            cfg.remove_fillers = b;
-        }
-        if let Some(b) = t.get("strip_trailing_period").and_then(|v| v.as_bool()) {
-            cfg.strip_trailing_period = b;
-        }
-    }
-    if let Some(t) = doc.get("audio").and_then(|v| v.as_table()) {
-        if let Some(b) = t.get("pause_media").and_then(|v| v.as_bool()) {
-            cfg.pause_media = b;
-        }
-        if let Some(b) = t.get("cues").and_then(|v| v.as_bool()) {
-            cfg.cues = b;
-        }
-    }
-    cfg
+    ConfigSnapshot::parse(&std::fs::read_to_string(config_path()).unwrap_or_default())
 }
 
-#[derive(Deserialize)]
+impl ConfigSnapshot {
+    pub(crate) fn parse(raw: &str) -> Self {
+        // Ignore vocabulary and credentials. Read each setting independently so
+        // an invalid sibling cannot override an explicit console disable flag.
+        #[derive(Default, Deserialize)]
+        struct Sections {
+            asr: Option<toml::Value>,
+            hotkey: Option<toml::Value>,
+            console: Option<toml::Value>,
+        }
+        let sections = toml::from_str::<Sections>(raw).unwrap_or_default();
+        let console = |key: &str| sections.console.as_ref()?.get(key);
+        let key = sections
+            .hotkey
+            .as_ref()
+            .and_then(|s| s.get("key")?.as_str())
+            .unwrap_or("未设置");
+        Self {
+            streaming_backend: sections
+                .asr
+                .as_ref()
+                .and_then(|s| s.get("streaming_backend")?.as_str())
+                .unwrap_or("local-offline")
+                .into(),
+            hotkey: key.strip_prefix("KEY_").unwrap_or(key).into(),
+            console_enabled: console("enabled")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(true),
+            console_host: console("host")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("127.0.0.1")
+                .into(),
+            console_port: console("port")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(8790),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RawTranscript {
-    #[serde(default)]
     authoritative_text: String,
-    #[serde(default)]
     partial_text: String,
-    #[serde(default)]
     confirmed_segments: Vec<String>,
-    #[serde(default)]
     is_final: bool,
 }
 
-#[derive(Deserialize)]
-struct RawInjection {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    method: String,
+/// The same two display runs serve snapshots, live events and the fallback bus.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(from = "RawTranscript")]
+pub struct Transcript {
+    pub confirmed: gpui::SharedString,
+    pub partial: gpui::SharedString,
+    pub is_final: bool,
 }
 
-#[derive(Deserialize)]
+impl From<RawTranscript> for Transcript {
+    fn from(raw: RawTranscript) -> Self {
+        let mut segments = raw.confirmed_segments.into_iter();
+        let mut partial = raw.partial_text;
+        let confirmed = if raw.is_final && !raw.authoritative_text.is_empty() {
+            raw.authoritative_text
+        } else {
+            let mut text = segments.next().unwrap_or_default();
+            text.extend(segments);
+            if raw.is_final {
+                text.push_str(&partial);
+            } else if text.is_empty() && partial.is_empty() {
+                text = raw.authoritative_text;
+            }
+            text
+        };
+        if raw.is_final {
+            partial = String::new();
+        }
+        Self {
+            confirmed: confirmed.into(),
+            partial: partial.into(),
+            is_final: raw.is_final,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BusInjection {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub method: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum RawEvent {
+pub enum DaemonEvent {
+    #[serde(skip)]
+    Connected(String),
+    #[serde(skip)]
+    Disconnected,
     State {
         state: String,
         #[serde(default)]
@@ -588,27 +618,23 @@ enum RawEvent {
         rms: f32,
     },
     Transcript {
-        transcript: RawTranscript,
+        transcript: Transcript,
     },
     Finalized {
-        injection: Option<RawInjection>,
+        injection: BusInjection,
     },
-    Session {},
-    Completed,
+    #[serde(rename = "session", alias = "completed")]
+    SessionDone {},
     Cancelled,
-    Warning {
-        message: String,
-    },
-    Error {
+    #[serde(rename = "warning", alias = "error")]
+    Message {
         message: String,
     },
     #[serde(other)]
     Other,
 }
 
-/// Fast synchronous one-shot D-Bus `Status` probe at startup so the UI opens
-/// immediately with `"idle"` / `"recording"` / `"down"` instead of flickering
-/// `"连接中"`.
+/// Synchronous status probe for CLI and background discovery.
 pub fn query_initial_daemon_state() -> String {
     query_controller_string("Status").unwrap_or_else(|| "down".to_owned())
 }
@@ -645,26 +671,23 @@ pub fn build_summary_json(
 ) -> serde_json::Value {
     let offset = local_utc_offset();
     let today = OffsetDateTime::now_utc().to_offset(offset).date();
-    let by_date: BTreeMap<&str, (i64, i64)> = stats
-        .daily
-        .iter()
-        .map(|d| (d.date.as_str(), (d.characters, d.manual_chars)))
-        .collect();
-    let spark7: Vec<i64> = (0..7_i64)
-        .rev()
-        .map(|i| {
-            let key = format_ymd(today - Duration::days(i));
-            by_date.get(key.as_str()).map_or(0, |v| v.0)
-        })
-        .collect();
-    let spark7_manual: Vec<i64> = (0..7_i64)
-        .rev()
-        .map(|i| {
-            let key = format_ymd(today - Duration::days(i));
-            by_date.get(key.as_str()).map_or(0, |v| v.1)
-        })
-        .collect();
-    let today_combined = stats.today_chars + stats.manual_today_chars;
+    let mut spark7 = [0; 7];
+    let mut spark7_manual = [0; 7];
+    for day in stats.daily.iter().rev() {
+        let Some(date) = parse_ymd(&day.date) else {
+            continue;
+        };
+        let ago = (today - date).whole_days();
+        if ago > 6 {
+            break;
+        }
+        if ago >= 0 {
+            let index = 6 - ago as usize;
+            spark7[index] = day.characters;
+            spark7_manual[index] = day.manual_chars;
+        }
+    }
+    let today_combined = stats.today_chars.saturating_add(stats.manual_today_chars);
     let voice_share_pct: i64 = if today_combined > 0 {
         ((stats.today_chars as f64 / today_combined as f64) * 100.0).round() as i64
     } else {
@@ -693,7 +716,7 @@ pub fn build_summary_json(
         .map(|r| {
             serde_json::json!({
                 "id": r.id,
-                "text": r.final_text,
+                "text": r.final_text.as_ref(),
                 "chars": r.character_count,
                 "time": fmt_short_time(&r.created_at),
                 "duration": fmt_duration(r.duration_seconds),
@@ -737,7 +760,7 @@ pub fn build_summary_json(
     })
 }
 
-async fn publish_bus_status(proxy: &zbus::Proxy<'_>, tx: &std::sync::mpsc::Sender<DaemonEvent>) {
+async fn publish_bus_status(proxy: &zbus::Proxy<'_>, tx: &crate::inbox::Sender<DaemonEvent>) {
     let status = tokio::time::timeout(std::time::Duration::from_millis(500), async {
         let state: String = proxy.call("Status", &()).await?;
         let paused: bool = proxy.call("Paused", &()).await?;
@@ -746,108 +769,60 @@ async fn publish_bus_status(proxy: &zbus::Proxy<'_>, tx: &std::sync::mpsc::Sende
     .await;
     if let Ok(Ok((state, paused))) = status {
         let _ = tx.send(DaemonEvent::Connected(state));
-        let _ = tx.send(DaemonEvent::Paused(paused));
+        let _ = tx.send(DaemonEvent::Paused { paused });
     } else {
         let _ = tx.send(DaemonEvent::Disconnected);
     }
 }
 
-/// Watch daemon events until the returned handle is dropped.
+/// The window yields the bus subscription while it has a console snapshot.
 pub fn spawn_daemon_bridge(
-    tx: std::sync::mpsc::Sender<DaemonEvent>,
-) -> tokio::sync::oneshot::Sender<()> {
-    let (watcher, mut closed) = tokio::sync::oneshot::channel();
+    tx: crate::inbox::Sender<DaemonEvent>,
+) -> tokio::sync::watch::Sender<bool> {
+    let (enabled, mut requested) = tokio::sync::watch::channel(true);
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("tokio rt");
-        rt.block_on(async move {
-            let Ok(conn) = zbus::Connection::session().await else {
-                let _ = tx.send(DaemonEvent::Disconnected);
-                return;
-            };
-
-            let Ok(proxy) = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE).await else {
-                let _ = tx.send(DaemonEvent::Disconnected);
-                return;
-            };
-            let Ok(mut stream) = proxy.receive_signal("Event").await else {
-                return;
-            };
-            let Ok(mut owners) = proxy.receive_owner_changed().await else {
-                return;
-            };
-            publish_bus_status(&proxy, &tx).await;
-
-            loop {
-                let msg = tokio::select! {
-                    _ = &mut closed => break,
-                    owner = owners.next() => {
-                        if owner.is_none() {
+            .expect("desktop bus runtime")
+            .block_on(async move {
+                while requested.wait_for(|enabled| *enabled).await.is_ok() {
+                    tokio::select! {
+                        result = requested.changed() => if result.is_err() { break; },
+                        _ = watch_bus(&tx) => {
                             let _ = tx.send(DaemonEvent::Disconnected);
-                            break;
+                            if requested.changed().await.is_err() { break; }
                         }
-                        publish_bus_status(&proxy, &tx).await;
-                        continue;
                     }
-                    message = stream.next() => {
-                        let Some(message) = message else {
-                            let _ = tx.send(DaemonEvent::Disconnected);
-                            break;
-                        };
-                        message
-                    }
-                };
-                let Ok(line) = msg.body().deserialize::<String>() else {
-                    continue;
-                };
-                let Ok(parsed) = serde_json::from_str::<RawEvent>(&line) else {
-                    continue;
-                };
-                let mapped = match parsed {
-                    RawEvent::State { state, mode } => Some(DaemonEvent::State { state, mode }),
-                    RawEvent::Paused { paused } => Some(DaemonEvent::Paused(paused)),
-                    RawEvent::Level { rms } => Some(DaemonEvent::Level(rms)),
-                    RawEvent::Transcript { transcript } => {
-                        let mut confirmed = transcript.confirmed_segments.join("");
-                        let mut partial = transcript.partial_text;
-                        if transcript.is_final {
-                            if !transcript.authoritative_text.is_empty() {
-                                confirmed = transcript.authoritative_text;
-                            } else {
-                                confirmed.push_str(&partial);
-                            }
-                            partial.clear();
-                        } else if confirmed.is_empty() && partial.is_empty() {
-                            confirmed = transcript.authoritative_text;
-                        }
-                        Some(DaemonEvent::Transcript {
-                            confirmed,
-                            partial,
-                            is_final: transcript.is_final,
-                        })
-                    }
-                    RawEvent::Finalized { injection } => {
-                        injection.map(|inj| DaemonEvent::Finalized {
-                            ok: inj.ok,
-                            method: inj.method,
-                        })
-                    }
-                    RawEvent::Session {} | RawEvent::Completed => Some(DaemonEvent::SessionDone),
-                    RawEvent::Cancelled => Some(DaemonEvent::Message("已取消".to_owned())),
-                    RawEvent::Warning { message } | RawEvent::Error { message } => {
-                        Some(DaemonEvent::Message(message))
-                    }
-                    RawEvent::Other => None,
-                };
-                if let Some(ev) = mapped
-                    && tx.send(ev).is_err()
+                }
+            });
+    });
+    enabled
+}
+
+async fn watch_bus(tx: &crate::inbox::Sender<DaemonEvent>) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let proxy = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE).await?;
+    let mut stream = proxy.receive_signal("Event").await?;
+    let mut owners = proxy.receive_owner_changed().await?;
+    publish_bus_status(&proxy, tx).await;
+    loop {
+        tokio::select! {
+            owner = owners.next() => {
+                if owner.is_none() { break; }
+                publish_bus_status(&proxy, tx).await;
+            }
+            message = stream.next() => {
+                let Some(message) = message else { break };
+                if let Ok(line) = message.body().deserialize::<&str>()
+                    && let Ok(event) = serde_json::from_str::<DaemonEvent>(line)
+                    && !matches!(event, DaemonEvent::Other)
+                    && tx.send(event).is_err()
                 {
                     break;
                 }
             }
-        });
-    });
-    watcher
+        }
+    }
+    Ok(())
 }

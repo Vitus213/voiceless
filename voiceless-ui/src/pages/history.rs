@@ -1,24 +1,23 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, Div, ElementId, Entity,
     InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Render,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
-    point, px,
+    SharedString, Stateful, Styled as _, Window, canvas, div, point, px,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use time::{Date, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use crate::api::client::{ApiError, ConsoleClient};
-use crate::platform::{AudioPlayback, audio::PlaybackStatus, save_file};
+use crate::api::client::{ApiError, ConsoleClient, encode_component};
+use crate::api::models::{Model, installed_models};
+use crate::platform::{AudioPlayback, audio::PlaybackStatus};
 use crate::theme::Palette;
-use crate::ui::{Language, TextInput, button};
+use crate::ui::{Language, TextInput, actions, card, column, field, page_action, page_heading};
 
 const PAGE_SIZE: usize = 50;
 const EXPORT_FORMATS: [&str; 4] = ["txt", "md", "csv", "json"];
@@ -29,28 +28,8 @@ const POLICY_FIELDS: [&str; 4] = [
     "failed_audio_mb",
 ];
 
-fn decode<T: DeserializeOwned>(body: Value) -> Result<T, ApiError> {
-    serde_json::from_value(body).map_err(|error| ApiError {
-        status: Some(200),
-        message: format!("Invalid console response: {error}"),
-        body: Value::Null,
-    })
-}
-
-fn escape(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
 fn record_path(id: &str) -> String {
-    format!("/api/records/{}", escape(id))
+    format!("/api/records/{}", encode_component(id))
 }
 
 fn local_time(instant: OffsetDateTime) -> OffsetDateTime {
@@ -77,20 +56,19 @@ fn local_day_start(day: Date) -> Option<String> {
         .ok()
 }
 
-fn timestamp(value: &str) -> String {
-    OffsetDateTime::parse(value, &Rfc3339).map_or_else(
-        |_| value.to_owned(),
-        |instant| {
-            let date = local_time(instant);
-            format!(
-                "{} {:02}:{:02}:{:02}",
-                date.date(),
-                date.hour(),
-                date.minute(),
-                date.second()
-            )
-        },
-    )
+fn timestamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    let Ok(instant) = OffsetDateTime::parse(&value, &Rfc3339) else {
+        return Ok(value);
+    };
+    let date = local_time(instant);
+    Ok(format!(
+        "{} {:02}:{:02}:{:02}",
+        date.date(),
+        date.hour(),
+        date.minute(),
+        date.second()
+    ))
 }
 
 #[derive(Default)]
@@ -131,10 +109,14 @@ impl Filter {
 #[derive(Clone, Deserialize)]
 struct Record {
     id: String,
+    #[serde(deserialize_with = "timestamp")]
     created_at: String,
-    duration_seconds: f64,
+    duration_seconds: Option<f64>,
+    preview: Option<String>,
+    #[serde(default)]
     raw_text: String,
     processed_text: Option<String>,
+    #[serde(default)]
     final_text: String,
     processing_mode: Option<String>,
     status: Option<String>,
@@ -147,6 +129,10 @@ struct Record {
 }
 
 impl Record {
+    fn duration(&self) -> Option<Duration> {
+        Duration::try_from_secs_f64(self.duration_seconds?).ok()
+    }
+
     fn audio(&self) -> bool {
         self.has_audio.unwrap_or_else(|| self.audio_path.is_some())
     }
@@ -176,7 +162,7 @@ struct PageRequest {
 
 impl PageRequest {
     fn fetch(&self, console: &ConsoleClient) -> Result<RecordsPage, ApiError> {
-        decode(console.get(&self.path)?)
+        console.get(&self.path)
     }
 }
 
@@ -193,13 +179,13 @@ impl Search {
         if self.loading || self.exhausted {
             return None;
         }
-        let mut path = format!("/api/records?limit={PAGE_SIZE}");
+        let mut path = format!("/api/records?limit={PAGE_SIZE}&preview=true");
         for (key, value) in self
             .filter
             .pairs()
             .chain(self.next_cursor.as_deref().map(|cursor| ("cursor", cursor)))
         {
-            let _ = write!(path, "&{key}={}", escape(value));
+            let _ = write!(path, "&{key}={}", encode_component(value));
         }
         self.loading = true;
         self.error = None;
@@ -337,6 +323,7 @@ struct Version {
 
 #[derive(Deserialize)]
 struct Versions {
+    record: Option<Record>,
     revisions: Vec<Version>,
 }
 
@@ -389,19 +376,10 @@ impl Adoption {
         let path = format!(
             "{}/revisions/{}/adopt",
             record_path(&self.record_id),
-            escape(&self.version_id)
+            encode_component(&self.version_id)
         );
-        decode(console.post(&path, Some(&json!({"expected": self.expected})))?)
+        console.post(&path, Some(&json!({"expected": self.expected})))
     }
-}
-
-#[derive(Deserialize)]
-struct Model {
-    id: String,
-    name: String,
-    installed: bool,
-    kind: String,
-    in_use: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -485,6 +463,7 @@ struct RecoveryList {
 #[derive(Deserialize)]
 struct FailedAudio {
     id: String,
+    #[serde(deserialize_with = "timestamp")]
     saved_at: String,
     reason: String,
     bytes: u64,
@@ -519,57 +498,6 @@ fn summary(text: &str, limit: usize) -> String {
     result
 }
 
-fn waveform<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<(f32, f32)>> {
-    reader.rewind()?;
-    let mut riff = [0; 12];
-    reader.read_exact(&mut riff)?;
-    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
-        return Ok(Vec::new());
-    }
-    let mut pcm16 = false;
-    loop {
-        let mut header = [0; 8];
-        reader.read_exact(&mut header)?;
-        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        let padded = i64::from(size) + i64::from(size % 2);
-        match &header[..4] {
-            b"fmt " if size >= 16 => {
-                let mut format = [0; 16];
-                reader.read_exact(&mut format)?;
-                pcm16 = format[..2] == [1, 0] && format[14..16] == [16, 0];
-                reader.seek(SeekFrom::Current(padded - 16))?;
-            }
-            b"data" if pcm16 => {
-                let samples = u64::from(size / 2);
-                let buckets = samples.min(100);
-                let mut peaks = Vec::with_capacity(buckets as usize);
-                let mut buffer = [0; 8192];
-                let mut consumed = 0;
-                for bucket in 1..=buckets {
-                    let end = bucket * samples / buckets * 2;
-                    let (mut min, mut max) = (0, 0);
-                    while consumed < end {
-                        let count = (end - consumed).min(buffer.len() as u64) as usize;
-                        reader.read_exact(&mut buffer[..count])?;
-                        for sample in buffer[..count].chunks_exact(2) {
-                            let sample = i16::from_le_bytes([sample[0], sample[1]]);
-                            min = min.min(sample);
-                            max = max.max(sample);
-                        }
-                        consumed += count as u64;
-                    }
-                    peaks.push((f32::from(min) / 32768., f32::from(max) / 32768.));
-                }
-                return Ok(peaks);
-            }
-            b"data" => return Ok(Vec::new()),
-            _ => {
-                reader.seek(SeekFrom::Current(padded))?;
-            }
-        }
-    }
-}
-
 struct CorrectionDraft {
     input: Entity<TextInput>,
     expected: String,
@@ -591,8 +519,13 @@ struct Recording {
     generation: u64,
 }
 
+fn passage(text: &str) -> &str {
+    crate::ui::grapheme_prefix(text, 600)
+}
+
 struct Detail {
     record: Record,
+    page_starts: HashMap<&'static str, Vec<usize>>,
     versions: Vec<Version>,
     version_loading: bool,
     version_error: Option<String>,
@@ -610,6 +543,7 @@ impl Detail {
     fn new(record: Record) -> Self {
         Self {
             record,
+            page_starts: HashMap::new(),
             versions: Vec::new(),
             version_loading: false,
             version_error: None,
@@ -652,7 +586,7 @@ struct RetentionForm {
 
 struct RetentionConfirmation {
     preview: RetentionPreview,
-    fields: Vec<(String, Value)>,
+    fields: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -674,6 +608,9 @@ pub struct HistoryPage {
     facets: Facets,
     facet_error: Option<String>,
     search: Search,
+    filter_focus: gpui::FocusHandle,
+    browse_list: gpui::ListState,
+    export_list: gpui::ListState,
     detail: Option<Detail>,
     detail_generation: u64,
     tools: Option<Tools>,
@@ -708,6 +645,9 @@ impl HistoryPage {
             facets: Facets::default(),
             facet_error: None,
             search: Search::default(),
+            filter_focus: cx.focus_handle(),
+            browse_list: gpui::ListState::new(2, gpui::ListAlignment::Top, px(240.)),
+            export_list: gpui::ListState::new(1, gpui::ListAlignment::Top, px(240.)),
             detail: None,
             detail_generation: 0,
             tools: None,
@@ -724,7 +664,7 @@ impl HistoryPage {
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
         self.palette = palette;
         for input in [&self.query, &self.from, &self.to]
             .into_iter()
@@ -738,10 +678,6 @@ impl HistoryPage {
         {
             input.update(cx, |input, cx| input.set_palette(palette, cx));
         }
-        cx.notify();
-    }
-
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
         self.query.update(cx, |input, cx| {
             input.set_hint(
@@ -758,48 +694,47 @@ impl HistoryPage {
             audio.generation = audio.generation.wrapping_add(1);
             audio.loading = false;
             audio.playback = None;
+            audio.file = None;
             audio.status = None;
             cx.notify();
         }
     }
 
-    fn run<T: Send + 'static>(
-        cx: &mut Context<Self>,
-        work: impl FnOnce() -> T + Send + 'static,
-        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-    ) {
-        let task = cx.background_executor().spawn(async move { work() });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
-                done(page, result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn load_page(&mut self, cx: &mut Context<Self>) {
+        if self.search.records.is_empty() {
+            self.browse_list.reset(2);
+            self.browse_list
+                .splice_focusable(0..1, [Some(self.filter_focus.clone())]);
+        }
         let Some(request) = self.search.begin() else {
             return;
         };
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
             move || {
                 let result = request.fetch(&console);
                 (request, result)
             },
-            |page, (request, result), _| page.search.finish(&request, result),
+            |page, (request, result), _| {
+                let old = page.search.records.len();
+                page.search.finish(&request, result);
+                let added = page.search.records.len() - old;
+                if added > 0 {
+                    // Keep the filters and loaded rows. Replace the old footer with the
+                    // next page and a new footer without moving the reading position.
+                    page.browse_list.splice(old + 1..old + 2, added + 1);
+                }
+            },
         );
         cx.notify();
     }
 
     fn load_facets(&mut self, cx: &mut Context<Self>) {
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
-            move || decode(console.get("/api/records/facets")?),
+            move || console.get("/api/records/facets"),
             |page, result, _| match result {
                 Ok(facets) => {
                     page.facets = facets;
@@ -899,7 +834,20 @@ impl HistoryPage {
         self.detail = Some(Detail::new(record));
         self.load_versions(cx);
         if has_audio {
-            self.load_audio(cx);
+            let path = format!("{}/waveform?buckets=100", record_path(id));
+            let console = self.console.clone();
+            let generation = self.detail_generation;
+            crate::ui::request(
+                cx,
+                move || console.get::<Vec<(f32, f32)>>(&path),
+                move |page, result, _| {
+                    if page.detail_generation == generation
+                        && let Some(detail) = &mut page.detail
+                    {
+                        detail.recording.peaks = result.ok().map(Into::into);
+                    }
+                },
+            );
         }
         cx.notify();
     }
@@ -924,14 +872,17 @@ impl HistoryPage {
         else {
             return;
         };
-        let path = format!("{}/revisions", record_path(&detail.record.id));
+        let path = format!(
+            "{}/revisions?include_record=true",
+            record_path(&detail.record.id)
+        );
         let generation = self.detail_generation;
         let console = self.console.clone();
         detail.version_loading = true;
         detail.version_error = None;
-        Self::run(
+        crate::ui::request(
             cx,
-            move || decode::<Versions>(console.get(&path)?),
+            move || console.get::<Versions>(&path),
             move |page, result, _| {
                 if page.detail_generation != generation {
                     return;
@@ -939,8 +890,19 @@ impl HistoryPage {
                 let detail = page.detail.as_mut().unwrap();
                 detail.version_loading = false;
                 match result {
-                    Ok(Versions { revisions }) => {
-                        if let Some(current) = revisions
+                    Ok(Versions { revisions, record }) => {
+                        if let Some(record) = record.filter(|record| {
+                            record.id == detail.record.id && record.preview.is_none()
+                        }) {
+                            detail.record = record;
+                        } else if detail.record.preview.is_some() {
+                            detail.version_error = Some(
+                                page.language
+                                    .text("无法读取完整记录", "Full record unavailable")
+                                    .into(),
+                            );
+                            return;
+                        } else if let Some(current) = revisions
                             .iter()
                             .find(|version| version.state == VersionState::Current)
                         {
@@ -955,6 +917,7 @@ impl HistoryPage {
                             detail.record.character_count =
                                 Some(current.final_text.chars().count() as u64);
                         }
+                        detail.page_starts.clear();
                         detail.versions = revisions;
                     }
                     Err(error) => detail.version_error = Some(error.to_string()),
@@ -975,7 +938,7 @@ impl HistoryPage {
         detail.error = None;
         self.stop_audio(cx);
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
             move || deletion.send(&console),
             |page, result, cx| {
@@ -1032,7 +995,7 @@ impl HistoryPage {
         let body = json!({"text": text, "expected": draft.expected});
         self.write_revision(
             self.language.text("正在保存纠正…", "Saving correction…"),
-            move |console| decode(console.post(&path, Some(&body))?),
+            move |console| console.post(&path, Some(&body)),
             cx,
         );
     }
@@ -1051,9 +1014,9 @@ impl HistoryPage {
         detail.status = None;
         detail.busy = Some(self.language.text("正在读取模型…", "Loading models…"));
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
-            move || decode::<Vec<Model>>(console.get("/api/models")?),
+            move || installed_models(&console),
             |page, result, _| {
                 let Some(detail) = &mut page.detail else {
                     return;
@@ -1061,12 +1024,6 @@ impl HistoryPage {
                 detail.busy = None;
                 match result {
                     Ok(models) => {
-                        let models: Vec<_> = models
-                            .into_iter()
-                            .filter(|model| {
-                                model.installed && matches!(model.kind.as_str(), "gguf" | "sherpa")
-                            })
-                            .collect();
                         let selected = models
                             .iter()
                             .find(|model| model.in_use)
@@ -1095,7 +1052,7 @@ impl HistoryPage {
         self.write_revision(
             self.language
                 .text("正在重新识别…", "Recognizing recording…"),
-            move |console| decode(console.post_long(&path, Some(&body))?),
+            move |console| console.post_long(&path, Some(&body)),
             cx,
         );
     }
@@ -1143,7 +1100,7 @@ impl HistoryPage {
         detail.error = None;
         detail.status = None;
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
             move || write(&console),
             |page, result, cx| {
@@ -1156,6 +1113,7 @@ impl HistoryPage {
                         let adopted = change.revision.state == VersionState::Current;
                         detail.comparison = (!adopted).then(|| change.revision.id.clone());
                         change.apply(&mut detail.record, &mut detail.versions);
+                        detail.page_starts.clear();
                         detail.correction = None;
                         detail.recognition = None;
                         detail.status = Some(
@@ -1200,48 +1158,11 @@ impl HistoryPage {
         (audio.generation == audio_generation).then_some(audio)
     }
 
-    fn load_audio(&mut self, cx: &mut Context<Self>) {
-        let Some(detail) = &mut self.detail else {
+    fn play(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_mut() else {
             return;
         };
         let audio = &mut detail.recording;
-        if audio.loading || audio.file.is_some() {
-            return;
-        }
-        let console = self.console.clone();
-        let path = format!("/api/audio/{}.wav", escape(&detail.record.id));
-        let detail_generation = self.detail_generation;
-        let audio_generation = audio.generation;
-        audio.loading = true;
-        audio.error = None;
-        Self::run(
-            cx,
-            move || {
-                let mut file = console.get_file(&path)?;
-                let peaks = waveform(file.as_file_mut()).unwrap_or_default();
-                Ok::<_, ApiError>((file, peaks))
-            },
-            move |page, result, _| {
-                let Some(audio) = page.recording(detail_generation, audio_generation) else {
-                    return;
-                };
-                audio.loading = false;
-                match result {
-                    Ok((file, peaks)) => {
-                        audio.file = Some(Arc::new(file));
-                        audio.peaks = Some(peaks.into());
-                    }
-                    Err(error) => audio.error = Some(error.to_string()),
-                }
-            },
-        );
-        cx.notify();
-    }
-
-    fn play(&mut self, cx: &mut Context<Self>) {
-        let Some(audio) = self.detail.as_mut().map(|detail| &mut detail.recording) else {
-            return;
-        };
         if audio.loading {
             return;
         }
@@ -1278,7 +1199,7 @@ impl HistoryPage {
             let audio_generation = audio.generation;
             audio.loading = true;
             audio.error = None;
-            Self::run(
+            crate::ui::request(
                 cx,
                 move || AudioPlayback::play_file(file.path()),
                 move |page, result, cx| {
@@ -1296,7 +1217,29 @@ impl HistoryPage {
                 },
             );
         } else {
-            self.load_audio(cx);
+            let console = self.console.clone();
+            let path = format!("/api/audio/{}.wav", encode_component(&detail.record.id));
+            let detail_generation = self.detail_generation;
+            let audio_generation = audio.generation;
+            audio.loading = true;
+            audio.error = None;
+            crate::ui::request(
+                cx,
+                move || console.get_file(&path),
+                move |page, result, cx| {
+                    let Some(audio) = page.recording(detail_generation, audio_generation) else {
+                        return;
+                    };
+                    audio.loading = false;
+                    match result {
+                        Ok(file) => {
+                            audio.file = Some(Arc::new(file));
+                            page.play(cx);
+                        }
+                        Err(error) => audio.error = Some(error.to_string()),
+                    }
+                },
+            );
         }
         cx.notify();
     }
@@ -1316,7 +1259,7 @@ impl HistoryPage {
         audio.generation = audio.generation.wrapping_add(1);
         let detail_generation = self.detail_generation;
         let audio_generation = audio.generation;
-        Self::run(
+        crate::ui::request(
             cx,
             move || {
                 let result = player.seek(position);
@@ -1397,7 +1340,10 @@ impl HistoryPage {
         self.error = None;
         self.status = None;
         match tools {
-            Tools::Export => self.export = ExportOptions::default(),
+            Tools::Export => {
+                self.export = ExportOptions::default();
+                self.export_list.reset(1);
+            }
             Tools::Retention => self.load_retention(cx),
             Tools::Recovery => self.load_recovery(cx),
         }
@@ -1429,20 +1375,15 @@ impl HistoryPage {
         self.tool_busy = true;
         self.error = None;
         let console = self.console.clone();
-        let download = cx
-            .background_executor()
-            .spawn(async move { console.post_download("/api/history/export", &body) });
-        cx.spawn(async move |this, cx| {
-            let result = match download.await {
-                Ok(bytes) => {
-                    let Ok(save) = this.update(cx, |_, cx| save_file(cx, &filename, bytes)) else {
-                        return;
-                    };
-                    save.await.map_err(|error| error.to_string())
-                }
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::files::export(
+            cx,
+            move || {
+                console
+                    .post_download("/api/history/export", &body)
+                    .map(|file| (filename, file))
+                    .map_err(|e| e.to_string())
+            },
+            |page, result, _| {
                 page.tool_busy = false;
                 match result {
                     Ok(Some(path)) => {
@@ -1456,11 +1397,8 @@ impl HistoryPage {
                     Ok(None) => {}
                     Err(error) => page.error = Some(error),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     fn load_retention(&mut self, cx: &mut Context<Self>) {
@@ -1468,9 +1406,9 @@ impl HistoryPage {
         self.tool_busy = true;
         self.error = None;
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
-            move || decode::<RetentionSettings>(console.get("/api/config")?),
+            move || console.get::<RetentionSettings>("/api/config"),
             |page, result, cx| {
                 page.tool_busy = false;
                 match result {
@@ -1521,7 +1459,7 @@ impl HistoryPage {
             failed_audio_days,
             failed_audio_mb,
         };
-        let mut fields: Vec<_> = POLICY_FIELDS
+        let mut fields: serde_json::Map<_, _> = POLICY_FIELDS
             .into_iter()
             .zip(policy.values())
             .zip(form.saved.history.policy.values())
@@ -1529,19 +1467,19 @@ impl HistoryPage {
             .map(|((key, value), _)| (format!("history.{key}"), json!(value)))
             .collect();
         if form.save_failed_audio != form.saved.history.save_failed_audio {
-            fields.push((
+            fields.insert(
                 "history.save_failed_audio".into(),
                 json!(form.save_failed_audio),
-            ));
+            );
         }
         self.error = None;
         self.tool_busy = true;
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
             move || {
                 let preview =
-                    decode(console.post("/api/history/retention/preview", Some(&json!(policy)))?)?;
+                    console.post("/api/history/retention/preview", Some(&json!(policy)))?;
                 Ok::<_, ApiError>(RetentionConfirmation { preview, fields })
             },
             |page, result, _| {
@@ -1567,27 +1505,25 @@ impl HistoryPage {
         let revision = form.saved.revision.clone();
         let console = self.console.clone();
         let RetentionConfirmation { preview, fields } = confirmation;
-        Self::run(
+        crate::ui::request(
             cx,
             move || {
-                let cleanup = console
-                    .post(
-                        "/api/history/retention/confirm",
-                        Some(&json!({"snapshot": preview.snapshot})),
-                    )
-                    .and_then(decode::<Removal>);
+                let cleanup = console.post::<Removal>(
+                    "/api/history/retention/confirm",
+                    Some(&json!({"snapshot": preview.snapshot})),
+                );
                 match cleanup {
                     Ok(Removal { report }) => {
                         let saved = if fields.is_empty() {
                             Ok(())
                         } else {
-                            console.put_config_fields(&revision, fields).map(|_| ())
+                            console.put_config_fields(&revision, &fields).map(|_| ())
                         };
                         Ok((report, saved))
                     }
                     Err(mut error) => {
                         let renewed = if error.status == Some(409) {
-                            decode(error.body["preview"].take())
+                            serde_json::from_value(error.body["preview"].take())
                                 .ok()
                                 .map(|preview| RetentionConfirmation { preview, fields })
                         } else {
@@ -1655,9 +1591,9 @@ impl HistoryPage {
         self.tool_busy = true;
         self.error = None;
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
-            move || decode(console.get("/api/history/recovery")?),
+            move || console.get("/api/history/recovery"),
             |page, result, _| {
                 page.tool_busy = false;
                 match result {
@@ -1682,15 +1618,13 @@ impl HistoryPage {
         self.tool_busy = true;
         self.error = None;
         let console = self.console.clone();
-        Self::run(
+        crate::ui::request(
             cx,
             move || {
-                let result = console
-                    .post(
-                        &format!("/api/history/recovery/{}/reopen", escape(&id)),
-                        None,
-                    )
-                    .and_then(decode::<Reopened>);
+                let result = console.post::<Reopened>(
+                    &format!("/api/history/recovery/{}/reopen", encode_component(&id)),
+                    None,
+                );
                 (id, result)
             },
             |page, (id, result), _| {
@@ -1707,37 +1641,7 @@ impl HistoryPage {
     }
 }
 
-fn stack() -> Div {
-    div().flex().flex_col().gap(px(10.)).min_w(px(0.))
-}
-
-fn controls() -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.))
-        .min_w(px(0.))
-}
-
 impl HistoryPage {
-    fn card(&self) -> Div {
-        stack()
-            .p(px(14.))
-            .bg(self.palette.card)
-            .border_1()
-            .border_color(self.palette.edge)
-            .rounded(px(12.))
-    }
-
-    fn title(&self, label: &'static str) -> Div {
-        div()
-            .text_size(px(23.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(self.palette.text)
-            .child(label)
-    }
-
     fn note(&self, message: impl Into<SharedString>) -> Div {
         div()
             .text_size(px(13.))
@@ -1750,7 +1654,7 @@ impl HistoryPage {
     }
 
     fn labeled(&self, name: &'static str, body: impl IntoElement) -> Div {
-        stack().gap(px(4.)).child(self.note(name)).child(body)
+        field(name, body, self.palette)
     }
 
     fn action(
@@ -1761,16 +1665,7 @@ impl HistoryPage {
         cx: &Context<Self>,
         click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let control = button(id, label, self.palette).max_w(gpui::relative(1.));
-        if enabled {
-            let p = self.palette;
-            control
-                .tab_index(0)
-                .focus(move |style| style.bg(p.accent_dim))
-                .on_click(cx.listener(move |page, _, window, cx| click(page, window, cx)))
-        } else {
-            control.opacity(0.55).cursor_default()
-        }
+        page_action(self.palette, id, label, enabled, cx, click)
     }
 
     fn toggle(label: &str, active: bool) -> String {
@@ -1830,7 +1725,7 @@ impl HistoryPage {
             FilterField::App => &self.facets.apps,
             FilterField::Model => &self.facets.models,
             FilterField::Audio => {
-                return controls().children(["", "with", "without"].into_iter().map(|value| {
+                return actions().children(["", "with", "without"].into_iter().map(|value| {
                     self.action(
                         (ElementId::from("audio-filter"), value),
                         self.audio_filter_name(value),
@@ -1843,7 +1738,7 @@ impl HistoryPage {
                 }));
             }
         };
-        self.card()
+        card(self.palette)
             .child(self.note(field.label(l)))
             .children(
                 self.facet_error
@@ -1860,7 +1755,7 @@ impl HistoryPage {
                 )
             }))
             .child(
-                controls()
+                actions()
                     .child(self.action(
                         "all-facets",
                         l.text("全部", "Any"),
@@ -1894,14 +1789,13 @@ impl HistoryPage {
                 },
             ))
         };
-        let filters = self
-            .card()
+        let filters = card(self.palette)
             .child(search_field(
                 l.text("搜索记录", "Search records"),
                 &self.query,
             ))
             .child(
-                controls()
+                actions()
                     .child(
                         search_field(l.text("开始日期", "Start date"), &self.from)
                             .flex_1()
@@ -1914,7 +1808,7 @@ impl HistoryPage {
                     ),
             )
             .child(
-                controls().children(
+                actions().children(
                     [
                         FilterField::Mode,
                         FilterField::App,
@@ -1927,7 +1821,7 @@ impl HistoryPage {
             )
             .children(self.filter_menu.map(|field| self.filter_options(field, cx)))
             .child(
-                controls()
+                actions()
                     .child(
                         self.action(
                             "search",
@@ -1938,22 +1832,28 @@ impl HistoryPage {
                         )
                         .bg(self.palette.accent_dim),
                     )
-                    .child(self.action(
-                        "clear",
-                        l.text("清除筛选", "Clear filters"),
-                        true,
-                        cx,
-                        |page, _, cx| page.clear_filters(cx),
-                    )),
+                    .child(
+                        self.action(
+                            "clear",
+                            l.text("清除筛选", "Clear filters"),
+                            true,
+                            cx,
+                            |page, _, cx| page.clear_filters(cx),
+                        )
+                        .debug_selector(|| "clear-history".into()),
+                    ),
             );
-        let actions = controls()
-            .child(self.action(
-                "open-export",
-                l.text("导出记录", "Export records"),
-                !self.search.loading,
-                cx,
-                |page, _, cx| page.open_tools(Tools::Export, cx),
-            ))
+        let toolbar = actions()
+            .child(
+                self.action(
+                    "open-export",
+                    l.text("导出记录", "Export records"),
+                    !self.search.loading,
+                    cx,
+                    |page, _, cx| page.open_tools(Tools::Export, cx),
+                )
+                .debug_selector(|| "open-export".into()),
+            )
             .child(self.action(
                 "open-retention",
                 l.text("保留策略", "Retention policy"),
@@ -1975,44 +1875,85 @@ impl HistoryPage {
                 cx,
                 |page, _, cx| page.reset_results(cx),
             ));
-        let records = self.search.records.iter().map(|record| {
-            let id = record.id.clone();
-            let metadata = self.note(format!(
-                "{} · {} · {}",
-                timestamp(&record.created_at),
-                duration_label(
-                    Duration::try_from_secs_f64(record.duration_seconds).unwrap_or_default()
-                ),
-                if record.audio() {
-                    l.text("有录音", "Recording")
-                } else {
-                    l.text("仅文本", "Text only")
-                }
-            ));
-            let label = stack()
+        column()
+            .child(page_heading(l.text("历史", "History"), self.palette))
+            .child(filters)
+            .child(toolbar)
+    }
+
+    fn render_record(&self, record: &Record, selecting: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let l = self.language;
+        let id = record.id.clone();
+        let text = record.preview.as_ref().unwrap_or(&record.final_text);
+        if selecting {
+            let ready = !self.tool_busy;
+
+            let label = column()
                 .gap(px(4.))
-                .child(div().line_clamp(2).child(summary(&record.final_text, 240)))
-                .child(metadata);
-            self.action(
-                (ElementId::from("history-record"), id.clone()),
-                label,
-                true,
-                cx,
-                move |page, _, cx| page.open_detail(&id, cx),
-            )
-            .w_full()
-            .p(px(14.))
-            .rounded(px(10.))
-            .bg(self.palette.card)
-            .border_1()
-            .border_color(self.palette.edge)
-        });
-        let footer = if self.search.loading {
+                .child(Self::toggle(
+                    &summary(text, 110),
+                    self.export.selected.contains(&record.id),
+                ))
+                .child(self.note(record.created_at.clone()));
+            return self
+                .action(
+                    (ElementId::from("export-record"), id.clone()),
+                    label,
+                    ready,
+                    cx,
+                    move |page, _, cx| {
+                        if !page.export.selected.remove(&id) {
+                            page.export.selected.insert(id.clone());
+                        }
+                        cx.notify();
+                    },
+                )
+                .debug_selector(|| format!("export-record-{}", record.id))
+                .rounded(px(8.))
+                .w_full();
+        }
+
+        let metadata = self.note(format!(
+            "{} · {} · {}",
+            record.created_at,
+            record
+                .duration()
+                .map(duration_label)
+                .unwrap_or_else(|| "—".into()),
+            if record.audio() {
+                l.text("有录音", "Recording")
+            } else {
+                l.text("仅文本", "Text only")
+            }
+        ));
+        let label = column()
+            .gap(px(4.))
+            .child(div().line_clamp(2).child(summary(text, 240)))
+            .child(metadata);
+        self.action(
+            (ElementId::from("history-record"), id.clone()),
+            label,
+            true,
+            cx,
+            move |page, _, cx| page.open_detail(&id, cx),
+        )
+        .debug_selector(|| format!("history-record-{}", record.id))
+        .w_full()
+        .p(px(14.))
+        .rounded(px(10.))
+        .bg(self.palette.card)
+        .border_1()
+        .border_color(self.palette.edge)
+    }
+
+    fn render_footer(&self, cx: &Context<Self>) -> Div {
+        let l = self.language;
+        if self.search.loading {
             self.note(l.text("正在读取记录…", "Loading records…"))
         } else if let Some(error) = &self.search.error {
-            stack()
+            column()
                 .child(self.error_note(error.to_string()))
-                .child(controls().child(self.action(
+                .child(actions().child(self.action(
                     "retry-records",
                     l.text("重试", "Retry"),
                     true,
@@ -2024,35 +1965,143 @@ impl HistoryPage {
         } else if self.search.exhausted {
             self.note(l.text("已显示全部符合条件的记录", "All matching records shown"))
         } else {
-            controls().child(self.action(
-                "load-older",
-                l.text("更早的记录", "Load older records"),
-                true,
-                cx,
-                |page, _, cx| page.load_page(cx),
-            ))
+            actions().child(
+                self.action(
+                    "load-older",
+                    l.text("更早的记录", "Load older records"),
+                    true,
+                    cx,
+                    |page, _, cx| page.load_page(cx),
+                )
+                .debug_selector(|| "load-older".into()),
+            )
+        }
+    }
+
+    fn record_list(&self, selecting: bool, cx: &Context<Self>) -> Div {
+        let state = if selecting {
+            &self.export_list
+        } else {
+            &self.browse_list
         };
-        stack()
-            .child(self.title(l.text("历史", "History")))
-            .child(filters)
-            .child(actions)
-            .child(stack().gap(px(8.)).children(records))
-            .child(footer)
+        let rows = gpui::list(
+            state.clone(),
+            cx.processor(move |page, index: usize, _, cx| {
+                let row = if index == 0 {
+                    if selecting {
+                        page.render_tools(Tools::Export, cx)
+                    } else {
+                        page.render_browse(cx).track_focus(&page.filter_focus)
+                    }
+                } else if let Some(record) = page.search.records.get(index - 1) {
+                    div().child(page.render_record(record, selecting, cx))
+                } else {
+                    page.render_footer(cx)
+                };
+                row.w_full().pb(px(8.)).into_any_element()
+            }),
+        );
+        column()
+            .size_full()
+            .min_h_0()
+            .child(rows.w_full().flex_1())
+            .children(selecting.then(|| self.export_action(cx)))
+    }
+
+    fn passage_view(
+        &self,
+        detail: &Detail,
+        key: &'static str,
+        text: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let starts = detail.page_starts.get(key).map_or(&[][..], Vec::as_slice);
+        let start = starts.last().copied().unwrap_or(0);
+        let visible = passage(&text[start..]);
+        let end = start + visible.len();
+        let body = div().child(visible.to_owned());
+        if start == 0 && end == text.len() {
+            return body;
+        }
+        let l = self.language;
+        let number = starts.len() + 1;
+        let turn = |id: &'static str, label: &'static str, enabled, forward| {
+            self.action(
+                (ElementId::from(key), id),
+                label,
+                enabled,
+                cx,
+                move |page, _, cx| {
+                    if let Some(detail) = &mut page.detail {
+                        let starts = detail.page_starts.entry(key).or_default();
+                        if forward {
+                            starts.push(end);
+                        } else {
+                            starts.pop();
+                        }
+                        cx.notify();
+                    }
+                },
+            )
+            .debug_selector(move || format!("{key}-{id}"))
+        };
+        column()
+            .child(
+                actions()
+                    .child(turn(
+                        "previous",
+                        l.text("上一页", "Previous"),
+                        start > 0,
+                        false,
+                    ))
+                    .child(
+                        self.note(format!("{} {number}", l.text("页码", "Page")))
+                            .debug_selector(move || format!("{key}-page-{number}")),
+                    )
+                    .child(turn(
+                        "next",
+                        l.text("下一页", "Next"),
+                        end < text.len(),
+                        true,
+                    )),
+            )
+            .child(body)
     }
 
     fn render_detail(&self, detail: &Detail, cx: &Context<Self>) -> Div {
         let l = self.language;
         let record = &detail.record;
         let ready = detail.busy.is_none();
+        let header = column()
+            .child(
+                actions().child(
+                    self.action(
+                        "back-history",
+                        l.text("返回历史", "Back to history"),
+                        ready,
+                        cx,
+                        |page, _, cx| page.close_detail(cx),
+                    )
+                    .debug_selector(|| "back-history".into()),
+                ),
+            )
+            .child(page_heading(
+                l.text("记录详情", "Record details"),
+                self.palette,
+            ));
+        if let Some(preview) = &record.preview {
+            return header
+                .child(self.note(summary(preview, 240)))
+                .child(self.render_versions(detail, cx));
+        }
         let metadata = [
-            Some(timestamp(&record.created_at)),
+            Some(record.created_at.clone()),
             record.app_id.clone(),
             record.processing_mode.clone(),
-            (!record.audio()).then(|| {
-                duration_label(
-                    Duration::try_from_secs_f64(record.duration_seconds).unwrap_or_default(),
-                )
-            }),
+            record
+                .duration()
+                .filter(|_| !record.audio())
+                .map(duration_label),
             record.asr_provider.clone(),
             record.asr_model.clone(),
             record.status.clone(),
@@ -2075,14 +2124,17 @@ impl HistoryPage {
                 cx.notify();
             }
         };
-        let actions = controls()
-            .child(self.action(
-                "copy-history",
-                l.text("复制最终文字", "Copy final text"),
-                true,
-                cx,
-                copy,
-            ))
+        let toolbar = actions()
+            .child(
+                self.action(
+                    "copy-history",
+                    l.text("复制最终文字", "Copy final text"),
+                    true,
+                    cx,
+                    copy,
+                )
+                .debug_selector(|| "copy-history".into()),
+            )
             .children(detail.correction.is_none().then(|| {
                 self.action(
                     "edit-history",
@@ -2118,16 +2170,18 @@ impl HistoryPage {
                 )
                 .text_color(self.palette.err)
             }));
-        let text = self
-            .card()
-            .child(self.labeled(
-                l.text("最终文字", "Final text"),
-                div().text_size(px(16.)).child(record.final_text.clone()),
-            ))
+        let text = card(self.palette)
+            .child(
+                self.labeled(
+                    l.text("最终文字", "Final text"),
+                    self.passage_view(detail, "final", &record.final_text, cx)
+                        .text_size(px(16.)),
+                ),
+            )
             .children((record.raw_text != record.final_text).then(|| {
                 self.labeled(
                     l.text("识别原文", "Original recognition"),
-                    div().child(record.raw_text.clone()),
+                    self.passage_view(detail, "original", &record.raw_text, cx),
                 )
             }))
             .children(
@@ -2138,23 +2192,14 @@ impl HistoryPage {
                     .map(|text| {
                         self.labeled(
                             l.text("处理后文字", "Processed text"),
-                            div().child(text.clone()),
+                            self.passage_view(detail, "processed", text, cx),
                         )
                     }),
             );
-        stack()
-            .child(controls().child(self.action(
-                "back-history",
-                l.text("返回历史", "Back to history"),
-                ready,
-                cx,
-                |page, _, cx| page.close_detail(cx),
-            )))
-            .child(self.title(l.text("记录详情", "Record details")))
+        header
             .child(self.note(metadata))
+            .child(toolbar)
             .children(record.audio().then(|| self.render_audio(detail, cx)))
-            .child(text)
-            .child(actions)
             .children(detail.busy.map(|busy| self.note(busy)))
             .children(
                 detail
@@ -2186,19 +2231,20 @@ impl HistoryPage {
                     .as_ref()
                     .map(|models| self.render_recognition(models, ready, cx)),
             )
+            .child(text)
             .child(self.render_versions(detail, cx))
     }
 
     fn render_delete(&self, cx: &Context<Self>) -> Div {
         let l = self.language;
-        self.card()
+        card(self.palette)
             .border_color(self.palette.err)
             .child(l.text(
                 "永久删除这条记录和它的录音？",
                 "Permanently delete this record and its recording?",
             ))
             .child(
-                controls()
+                actions()
                     .child(self.action(
                         "cancel-delete",
                         l.text("取消", "Cancel"),
@@ -2234,7 +2280,7 @@ impl HistoryPage {
         let l = self.language;
         let ready = detail.busy.is_none() && !detail.version_loading;
         let stale = draft.expected != detail.record.final_text;
-        self.card()
+        card(self.palette)
             .child(self.labeled(
                 l.text("纠正后的文字", "Corrected text"),
                 draft.input.clone(),
@@ -2246,7 +2292,7 @@ impl HistoryPage {
                 ))
             }))
             .child(
-                controls()
+                actions()
                     .child(self.action(
                         "cancel-correction",
                         l.text("取消纠正", "Cancel correction"),
@@ -2294,42 +2340,37 @@ impl HistoryPage {
         cx: &Context<Self>,
     ) -> Div {
         let l = self.language;
-        let choices =
-            controls().children(models.models.iter().enumerate().map(|(index, model)| {
-                let id = model.id.clone();
-                let name = if model.name.is_empty() {
-                    &model.id
-                } else {
-                    &model.name
-                };
-                self.action(
-                    ("recognition-model", index),
-                    Self::toggle(name, models.selected.as_deref() == Some(&model.id)),
-                    ready,
-                    cx,
-                    move |page, _, cx| {
-                        if let Some(models) = page
-                            .detail
-                            .as_mut()
-                            .and_then(|detail| detail.recognition.as_mut())
-                        {
-                            models.selected = Some(id.clone());
-                            cx.notify();
-                        }
-                    },
-                )
-            }));
-        self.card()
+        let choices = actions().children(models.models.iter().enumerate().map(|(index, model)| {
+            let id = model.id.clone();
+            let name = model.label();
+            self.action(
+                ("recognition-model", index),
+                Self::toggle(name, models.selected.as_deref() == Some(&model.id)),
+                ready,
+                cx,
+                move |page, _, cx| {
+                    if let Some(models) = page
+                        .detail
+                        .as_mut()
+                        .and_then(|detail| detail.recognition.as_mut())
+                    {
+                        models.selected = Some(id.clone());
+                        cx.notify();
+                    }
+                },
+            )
+        }));
+        card(self.palette)
             .child(self.note(l.text("本地识别模型", "Local recognition model")))
             .children(models.models.is_empty().then(|| {
                 self.note(l.text(
-                    "没有已安装的本地识别模型",
-                    "No installed local recognition models",
+                    "没有可用的已安装本地识别模型",
+                    "No installed local recognition models available in this build",
                 ))
             }))
             .child(choices)
             .child(
-                controls()
+                actions()
                     .child(self.action(
                         "cancel-recognition",
                         l.text("取消", "Cancel"),
@@ -2381,7 +2422,7 @@ impl HistoryPage {
             let compared = detail.comparison.as_deref() == Some(version.id.as_str())
                 && version.state != VersionState::Current;
             let compare_id = version.id.clone();
-            stack()
+            column()
                 .border_t_1()
                 .border_color(self.palette.edge)
                 .pt(px(10.))
@@ -2391,7 +2432,7 @@ impl HistoryPage {
                         .then(|| div().line_clamp(2).child(summary(&version.final_text, 240))),
                 )
                 .children((version.state != VersionState::Current).then(|| {
-                    controls().child(self.action(
+                    actions().child(self.action(
                         (ElementId::from("compare-version"), version.id.clone()),
                         if compared {
                             l.text("收起比较", "Close comparison")
@@ -2403,6 +2444,8 @@ impl HistoryPage {
                         move |page, _, cx| {
                             if let Some(detail) = &mut page.detail {
                                 detail.comparison = (!compared).then(|| compare_id.clone());
+                                detail.page_starts.remove("current");
+                                detail.page_starts.remove("selected");
                             }
                             cx.notify();
                         },
@@ -2411,14 +2454,14 @@ impl HistoryPage {
                 .children(compared.then(|| {
                     let expected = detail.record.final_text.clone();
                     let adopt_id = version.id.clone();
-                    self.card()
+                    card(self.palette)
                         .bg(self.palette.bg)
                         .child(
-                            controls()
+                            actions()
                                 .child(
                                     self.labeled(
                                         l.text("当前文字", "Current text"),
-                                        div().child(expected.clone()),
+                                        self.passage_view(detail, "current", &expected, cx),
                                     )
                                     .flex_1()
                                     .min_w(px(195.)),
@@ -2426,14 +2469,19 @@ impl HistoryPage {
                                 .child(
                                     self.labeled(
                                         l.text("所选版本", "Selected version"),
-                                        div().child(version.final_text.clone()),
+                                        self.passage_view(
+                                            detail,
+                                            "selected",
+                                            &version.final_text,
+                                            cx,
+                                        ),
                                     )
                                     .flex_1()
                                     .min_w(px(195.)),
                                 ),
                         )
                         .child(
-                            controls().child(
+                            actions().child(
                                 self.action(
                                     (ElementId::from("adopt-version"), version.id.clone()),
                                     if version.state == VersionState::Pending {
@@ -2450,7 +2498,7 @@ impl HistoryPage {
                         )
                 }))
         });
-        self.card()
+        card(self.palette)
             .child(l.text("版本历史", "Version history"))
             .children(
                 detail
@@ -2458,15 +2506,18 @@ impl HistoryPage {
                     .then(|| self.note(l.text("正在读取版本…", "Loading versions…"))),
             )
             .children(detail.version_error.as_ref().map(|error| {
-                stack()
-                    .child(self.error_note(error.clone()))
-                    .child(controls().child(self.action(
-                        "retry-versions",
-                        l.text("重试", "Retry"),
-                        ready,
-                        cx,
-                        |page, _, cx| page.load_versions(cx),
-                    )))
+                column().child(self.error_note(error.clone())).child(
+                    actions().child(
+                        self.action(
+                            "retry-versions",
+                            l.text("重试", "Retry"),
+                            ready,
+                            cx,
+                            |page, _, cx| page.load_versions(cx),
+                        )
+                        .debug_selector(|| "retry-versions".into()),
+                    ),
+                )
             }))
             .children(
                 (!detail.version_loading
@@ -2486,18 +2537,12 @@ impl HistoryPage {
         let position = playback.map_or(Duration::ZERO, |status| status.position);
         let duration = playback
             .and_then(|status| status.duration)
-            .unwrap_or_else(|| {
-                Duration::try_from_secs_f64(detail.record.duration_seconds).unwrap_or_default()
-            });
-        let progress = if duration.is_zero() {
-            0.
-        } else {
-            (position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
-        };
+            .or_else(|| detail.record.duration());
+        let progress = duration.filter(|d| !d.is_zero()).map_or(0., |d| {
+            (position.as_secs_f32() / d.as_secs_f32()).clamp(0., 1.)
+        });
         let play = if audio.loading {
             l.text("正在读取录音…", "Loading recording…")
-        } else if audio.file.is_none() {
-            l.text("加载录音", "Load recording")
         } else {
             match playback {
                 Some(status) if status.finished => l.text("重新播放", "Replay"),
@@ -2507,7 +2552,7 @@ impl HistoryPage {
             }
         };
         let can_seek = !audio.loading && playback.is_some();
-        self.card()
+        card(self.palette)
             .children(
                 audio
                     .peaks
@@ -2554,16 +2599,19 @@ impl HistoryPage {
                     }),
             )
             .child(
-                controls()
-                    .child(self.action(
-                        "play-recording",
-                        play,
-                        !audio.loading
-                            && !detail.deletion.pending(&detail.record.id)
-                            && detail.busy.is_none(),
-                        cx,
-                        |page, _, cx| page.play(cx),
-                    ))
+                actions()
+                    .child(
+                        self.action(
+                            "play-recording",
+                            play,
+                            !audio.loading
+                                && !detail.deletion.pending(&detail.record.id)
+                                && detail.busy.is_none(),
+                            cx,
+                            |page, _, cx| page.play(cx),
+                        )
+                        .debug_selector(|| "play-recording".into()),
+                    )
                     .child(self.action(
                         "back-five",
                         l.text("后退 5 秒", "Back 5 seconds"),
@@ -2579,18 +2627,14 @@ impl HistoryPage {
                         can_seek,
                         cx,
                         move |page, _, cx| {
-                            page.seek(
-                                position
-                                    .saturating_add(Duration::from_secs(5))
-                                    .min(duration),
-                                cx,
-                            );
+                            let next = position.saturating_add(Duration::from_secs(5));
+                            page.seek(duration.map_or(next, |d| d.min(next)), cx);
                         },
                     ))
                     .child(self.note(format!(
                         "{} / {}",
                         duration_label(position),
-                        duration_label(duration)
+                        duration.map(duration_label).unwrap_or_else(|| "—".into())
                     ))),
             )
             .children(
@@ -2614,15 +2658,20 @@ impl HistoryPage {
                 self.render_recovery(cx),
             ),
         };
-        stack()
-            .child(controls().child(self.action(
-                "close-history-tool",
-                l.text("返回历史", "Back to history"),
-                !self.tool_busy,
-                cx,
-                |page, _, cx| page.close_tools(cx),
-            )))
-            .child(self.title(title))
+        column()
+            .child(
+                actions().child(
+                    self.action(
+                        "close-history-tool",
+                        l.text("返回历史", "Back to history"),
+                        !self.tool_busy,
+                        cx,
+                        |page, _, cx| page.close_tools(cx),
+                    )
+                    .debug_selector(|| "close-history-tool".into()),
+                ),
+            )
+            .child(page_heading(title, self.palette))
             .children(
                 self.tool_busy
                     .then(|| self.note(l.text("正在处理…", "Working…"))),
@@ -2637,7 +2686,7 @@ impl HistoryPage {
             (false, l.text("全部筛选结果", "All matching records")),
             (true, l.text("选中的记录", "Selected records")),
         ];
-        let choices = controls().children(scopes.into_iter().map(|(selected_only, label)| {
+        let choices = actions().children(scopes.into_iter().map(|(selected_only, label)| {
             self.action(
                 ("export-scope", usize::from(selected_only)),
                 Self::toggle(label, self.export.selected_only == selected_only),
@@ -2645,11 +2694,24 @@ impl HistoryPage {
                 cx,
                 move |page, _, cx| {
                     page.export.selected_only = selected_only;
+                    page.export_list.reset(if selected_only {
+                        page.search.records.len() + 1
+                    } else {
+                        1
+                    });
                     cx.notify();
                 },
             )
+            .debug_selector(move || {
+                if selected_only {
+                    "export-selected"
+                } else {
+                    "export-all"
+                }
+                .into()
+            })
         }));
-        let formats = controls().children(EXPORT_FORMATS.into_iter().enumerate().map(
+        let formats = actions().children(EXPORT_FORMATS.into_iter().enumerate().map(
             |(index, format)| {
                 self.action(
                     ("export-format", index),
@@ -2663,66 +2725,46 @@ impl HistoryPage {
                 )
             },
         ));
-        self.card()
+        card(self.palette)
             .child(self.labeled(l.text("导出范围", "Export scope"), choices))
             .child(self.labeled(l.text("导出格式", "Export format"), formats))
-            .child(controls().child(self.action(
-                "export-with-audio",
-                Self::toggle(
-                    l.text("包含录音文件（ZIP）", "Include recordings (ZIP)"),
-                    self.export.include_audio,
-                ),
-                ready,
-                cx,
-                |page, _, cx| {
-                    page.export.include_audio = !page.export.include_audio;
-                    cx.notify();
-                },
-            )))
-            .children(self.export.selected_only.then(|| {
-                stack()
-                    .children(
-                        self.search
-                            .records
-                            .is_empty()
-                            .then(|| self.note(l.text("没有可选的记录", "No records to select"))),
-                    )
-                    .children(self.search.records.iter().map(|record| {
-                        let id = record.id.clone();
-                        let label = stack()
-                            .gap(px(4.))
-                            .child(Self::toggle(
-                                &summary(&record.final_text, 110),
-                                self.export.selected.contains(&record.id),
-                            ))
-                            .child(self.note(timestamp(&record.created_at)));
-                        self.action(
-                            (ElementId::from("export-record"), id.clone()),
-                            label,
-                            ready,
-                            cx,
-                            move |page, _, cx| {
-                                if !page.export.selected.remove(&id) {
-                                    page.export.selected.insert(id.clone());
-                                }
-                                cx.notify();
-                            },
-                        )
-                        .rounded(px(8.))
-                    }))
-            }))
             .child(
-                controls().child(
+                actions().child(
                     self.action(
-                        "save-history-export",
-                        l.text("导出到文件", "Export to file"),
-                        ready && (!self.export.selected_only || !self.export.selected.is_empty()),
+                        "export-with-audio",
+                        Self::toggle(
+                            l.text("包含录音文件（ZIP）", "Include recordings (ZIP)"),
+                            self.export.include_audio,
+                        ),
+                        ready,
                         cx,
-                        |page, _, cx| page.export(cx),
+                        |page, _, cx| {
+                            page.export.include_audio = !page.export.include_audio;
+                            cx.notify();
+                        },
                     )
-                    .bg(self.palette.accent_dim),
+                    .debug_selector(|| "export-with-audio".into()),
                 ),
             )
+            .children(
+                (self.export.selected_only && self.search.records.is_empty())
+                    .then(|| self.note(l.text("没有可选的记录", "No records to select"))),
+            )
+    }
+
+    fn export_action(&self, cx: &Context<Self>) -> Div {
+        let l = self.language;
+        let ready = !self.tool_busy;
+        actions().child(
+            self.action(
+                "save-history-export",
+                l.text("导出到文件", "Export to file"),
+                ready && (!self.export.selected_only || !self.export.selected.is_empty()),
+                cx,
+                |page, _, cx| page.export(cx),
+            )
+            .bg(self.palette.accent_dim),
+        )
     }
 
     fn render_retention(&self, cx: &Context<Self>) -> Div {
@@ -2731,7 +2773,7 @@ impl HistoryPage {
             return div();
         }
         let Some(form) = &self.retention else {
-            return controls().child(self.action(
+            return actions().child(self.action(
                 "retry-retention",
                 l.text("重新读取保留策略", "Reload retention policy"),
                 true,
@@ -2745,12 +2787,11 @@ impl HistoryPage {
             let recordings = preview.text.recordings + preview.audio.recordings;
             let failures = preview.recovery.recordings;
             let bytes = preview.text.bytes + preview.audio.bytes + preview.recovery.bytes;
-            return self
-                .card()
+            return card(self.palette)
                 .border_color(self.palette.amber)
                 .child(l.text("确认永久清理以下内容", "Confirm permanent removal"))
                 .child(
-                    controls()
+                    actions()
                         .child(self.note(format!("{} {rows}", l.text("文本记录", "Text records"))))
                         .child(self.note(format!("{} {recordings}", l.text("录音", "Recordings"))))
                         .child(self.note(format!(
@@ -2767,7 +2808,7 @@ impl HistoryPage {
                         .map(|sample| self.note(summary(&sample.text, 180))),
                 )
                 .child(
-                    controls()
+                    actions()
                         .child(self.action(
                             "cancel-cleanup",
                             l.text("返回编辑", "Back to policy"),
@@ -2800,18 +2841,18 @@ impl HistoryPage {
             l.text("失败录音保留天数", "Failed recording retention (days)"),
             l.text("失败录音容量上限（MiB）", "Failed recording limit (MiB)"),
         ];
-        self.card()
+        card(self.palette)
             .child(self.note(l.text(
                 "0 表示不限期限或容量。",
                 "0 keeps the category without a time or size limit.",
             )))
-            .child(controls().children(
+            .child(actions().children(
                 names.into_iter().zip(&form.inputs).map(|(name, input)| {
                     self.labeled(name, input.clone()).flex_1().min_w(px(180.))
                 }),
             ))
             .child(
-                controls()
+                actions()
                     .child(self.action(
                         "keep-failed-recordings",
                         Self::toggle(
@@ -2842,7 +2883,7 @@ impl HistoryPage {
 
     fn render_recovery(&self, cx: &Context<Self>) -> Div {
         let l = self.language;
-        let mut view = stack().child(controls().child(self.action(
+        let mut view = column().child(actions().child(self.action(
             "refresh-recovery",
             l.text("刷新", "Refresh"),
             !self.tool_busy,
@@ -2868,11 +2909,11 @@ impl HistoryPage {
                 .children(recovery.recordings.iter().map(|record| {
                     let id = record.id.clone();
                     let queued = self.reopened.get(&id);
-                    self.card()
+                    card(self.palette)
                         .child(record.reason.clone())
                         .child(self.note(format!(
                             "{} · {}",
-                            timestamp(&record.saved_at),
+                            record.saved_at,
                             size_label(record.bytes)
                         )))
                         .children(queued.map(|job| {
@@ -2883,7 +2924,7 @@ impl HistoryPage {
                             .text_color(self.palette.accent)
                         }))
                         .children(queued.is_none().then(|| {
-                            controls().child(self.action(
+                            actions().child(self.action(
                                 (ElementId::from("reopen-recording"), id.clone()),
                                 l.text("加入本地转写队列", "Queue local transcription"),
                                 recovery.can_reopen && !self.tool_busy,
@@ -2899,15 +2940,18 @@ impl HistoryPage {
 
 impl Render for HistoryPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if let Some(detail) = &self.detail {
-            self.render_detail(detail, cx)
-        } else if let Some(tools) = self.tools {
-            self.render_tools(tools, cx)
-        } else {
-            self.render_browse(cx)
+        let (content, scrolling) = match (&self.detail, self.tools) {
+            (Some(detail), _) => (self.render_detail(detail, cx), false),
+            (_, Some(Tools::Export)) => (self.record_list(true, cx), true),
+            (_, Some(tools)) => (self.render_tools(tools, cx), false),
+            (_, None) => (self.record_list(false, cx), true),
         };
-        stack()
-            .w_full()
+        let view = if scrolling {
+            column().h_full().min_h_0()
+        } else {
+            column()
+        };
+        view.w_full()
             .text_color(self.palette.text)
             .children(
                 self.status
@@ -2954,41 +2998,270 @@ mod tests {
     }
 
     #[test]
-    fn waveform_reads_pcm_after_an_odd_sized_metadata_chunk() {
-        let mut wav = b"RIFF\0\0\0\0WAVEJUNK\x01\0\0\0x\0".to_vec();
-        wav.extend_from_slice(b"fmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\x00\x7d\0\0\x02\0\x10\0");
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&400_u32.to_le_bytes());
-        for _ in 0..100 {
-            wav.extend_from_slice(&i16::MIN.to_le_bytes());
-            wav.extend_from_slice(&16384_i16.to_le_bytes());
+    fn reading_pages_preserve_combining_marks_and_the_last_partial_line() {
+        let first = format!("{}a\u{301}", "文".repeat(599));
+        let source = format!("{first}{first}last line\n");
+        let mut rest = source.as_str();
+        for expected in [first.as_str(), first.as_str(), "last line\n"] {
+            let shown = passage(rest);
+            assert_eq!(shown, expected);
+            rest = &rest[shown.len()..];
         }
-        let riff_size = (wav.len() as u32 - 8).to_le_bytes();
-        wav[4..8].copy_from_slice(&riff_size);
-        let mut recording = io::Cursor::new(wav);
-        recording.seek(SeekFrom::End(0)).unwrap();
-        assert_eq!(waveform(&mut recording).unwrap(), vec![(-1.0, 0.5); 100]);
+        assert!(rest.is_empty());
+    }
+
+    #[gpui::test]
+    fn history_preview_requires_full_text_before_copy(cx: &mut gpui::TestAppContext) {
+        let excerpt = "文".repeat(241);
+        let full = format!("{}a\u{301} complete ending", "文".repeat(599));
+        let (client, fake) = console([
+            (
+                "GET http://127.0.0.1:8790/api/records?limit=50&preview=true",
+                Answer::Json(
+                    200,
+                    json!({"records":[
+                        {"id":"lost","preview":"unavailable","created_at":"2026-12-01T10:05:00Z","has_audio":false},
+                        {"id":"long","preview":excerpt,"created_at":"2026-12-01T10:05:00Z","has_audio":true}
+                    ]}),
+                ),
+            ),
+            (
+                "GET http://127.0.0.1:8790/api/records/lost/revisions?include_record=true",
+                Answer::Json(404, json!({"error":"deleted"})),
+            ),
+            (
+                "GET http://127.0.0.1:8790/api/records/long/revisions?include_record=true",
+                Answer::Json(200, json!({"record":record("long",&full),"revisions":[]})),
+            ),
+        ]);
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            HistoryPage::new(client, Palette::for_mode(crate::theme::ThemeMode::Dark), cx)
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(1200.)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        assert!(!fake.seen().iter().any(|r| r.url.contains("/revisions")));
+        click(cx, "history-record-lost");
+        assert!(cx.debug_bounds("copy-history").is_none());
+        click(cx, "retry-versions");
+        assert_eq!(
+            fake.seen()
+                .iter()
+                .filter(|r| r.url.contains("/lost/revisions"))
+                .count(),
+            2
+        );
+        click(cx, "back-history");
+        click(cx, "history-record-long");
+        click(cx, "final-next");
+        assert!(cx.debug_bounds("final-page-2").is_some());
+        click(cx, "final-previous");
+        click(cx, "final-next");
+        click(cx, "copy-history");
+        assert_eq!(cx.read_from_clipboard().unwrap().text(), Some(full));
+    }
+
+    #[gpui::test]
+    fn long_history_keeps_browsing_and_export_positions_separate(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, VisualTestContext};
+        let records: Vec<_> = (0..50)
+            .map(|i| record(&i.to_string(), &format!("entry {i}")))
+            .collect();
+        let (client, fake) = console([
+            (
+                "GET http://127.0.0.1:8790/api/records?limit=50&preview=true",
+                Answer::Json(200, json!({"records":records,"next_cursor":"older"})),
+            ),
+            (
+                "GET http://127.0.0.1:8790/api/records?limit=50&preview=true&cursor=older",
+                Answer::Json(200, json!({"records":[record("old", "oldest result")]})),
+            ),
+        ]);
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            HistoryPage::new(client, Palette::for_mode(crate::theme::ThemeMode::Dark), cx)
+        });
+        cx.simulate_resize(gpui::size(px(920.), px(900.)));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, id| {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(
+                bounds.top() >= px(0.) && bounds.bottom() <= px(900.),
+                "{id} {bounds:?}"
+            );
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        let scroll = |cx: &mut VisualTestContext, id, dy| {
+            for _ in 0..50 {
+                if cx
+                    .debug_bounds(id)
+                    .is_some_and(|b| b.top() >= px(0.) && b.bottom() <= px(900.))
+                {
+                    return;
+                }
+                cx.simulate_event(ScrollWheelEvent {
+                    position: point(px(450.), px(560.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            }
+            panic!("could not scroll to {id}");
+        };
+        assert!(cx.debug_bounds("history-record-0").is_some());
+        assert!(
+            cx.debug_bounds("history-record-49").is_none(),
+            "distant records are still mounted"
+        );
+        scroll(cx, "load-older", -400.);
+        click(cx, "load-older");
+        // GPUI retains debug selectors from previous frames. Check the current
+        // list geometry for rows that have already been painted.
+        page.read_with(cx, |page, _| {
+            assert!(page.browse_list.bounds_for_item(1).is_none())
+        });
+        scroll(cx, "history-record-old", -180.);
+        let before = cx.debug_bounds("history-record-old").unwrap();
+        click(cx, "history-record-old");
+        page.read_with(cx, |page, _| {
+            assert_eq!(
+                page.detail.as_ref().unwrap().record.final_text,
+                "oldest result"
+            )
+        });
+        click(cx, "back-history");
+        assert_eq!(cx.debug_bounds("history-record-old"), Some(before));
+        cx.simulate_click(before.center(), Modifiers::none());
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.detail.as_ref().unwrap().record.id, "old")
+        });
+        click(cx, "back-history");
+        let scroll_home = |cx: &mut VisualTestContext| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(450.), px(560.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(20000.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        scroll_home(cx);
+        click(cx, "open-export");
+        click(cx, "export-selected");
+        click(cx, "export-record-0");
+        assert!(cx.debug_bounds("export-record-old").is_none());
+        scroll(cx, "export-record-old", -400.);
+        click(cx, "export-record-old");
+        page.read_with(cx, |page, _| {
+            assert!(page.export_list.bounds_for_item(1).is_none());
+            assert_eq!(
+                page.export.selected,
+                BTreeSet::from(["0".into(), "old".into()])
+            )
+        });
+        scroll_home(cx);
+        click(cx, "close-history-tool");
+        click(cx, "clear-history");
+        click(cx, "history-record-0");
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.detail.as_ref().unwrap().record.id, "0");
+            assert_eq!(page.search.records.last().unwrap().id, "49");
+        });
+        assert_eq!(
+            fake.seen()
+                .iter()
+                .filter(|r| r.url.contains("cursor=older"))
+                .count(),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn waveform_preview_does_not_download_audio_until_play(cx: &mut gpui::TestAppContext) {
+        let mut old = record("old", "kept transcript");
+        old["duration_seconds"] = Value::Null;
+        let (client, fake) = console([
+            (
+                "GET http://127.0.0.1:8790/api/records?limit=50&preview=true",
+                Answer::Json(200, json!({"records":[old]})),
+            ),
+            (
+                "GET http://127.0.0.1:8790/api/records/old/waveform?buckets=100",
+                Answer::Json(404, json!({})),
+            ),
+            (
+                "GET http://127.0.0.1:8790/api/audio/old.wav",
+                Answer::Json(410, json!({"error":"expired"})),
+            ),
+        ]);
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            HistoryPage::new(client, Palette::for_mode(crate::theme::ThemeMode::Dark), cx)
+        });
+        cx.simulate_resize(gpui::size(px(920.), px(1100.)));
+        cx.run_until_parked();
+        let row = cx.debug_bounds("history-record-old").unwrap();
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let downloads = || {
+            fake.seen()
+                .iter()
+                .filter(|r| r.url.ends_with("old.wav"))
+                .count()
+        };
+        assert_eq!(downloads(), 0);
+        page.read_with(cx, |page, _| {
+            assert_eq!(
+                page.detail.as_ref().unwrap().record.final_text,
+                "kept transcript"
+            )
+        });
+        for attempt in 1..=2 {
+            let play = cx.debug_bounds("play-recording").unwrap();
+            cx.simulate_click(play.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(downloads(), attempt);
+            page.read_with(cx, |page, _| {
+                assert!(
+                    page.detail
+                        .as_ref()
+                        .unwrap()
+                        .recording
+                        .error
+                        .as_deref()
+                        .unwrap()
+                        .contains("expired")
+                )
+            });
+        }
     }
 
     #[test]
     fn search_sends_escaped_query_filters_and_cursor_then_resets_for_a_new_query() {
         let (client, fake) = console([
             (
-                "GET http://127.0.0.1:8790/api/records?limit=50&q=cat%20%26%20%E7%8B%97&app=so.stencil%2Ftern&audio=with",
+                "GET http://127.0.0.1:8790/api/records?limit=50&preview=true&q=cat%20%26%20%E7%8B%97&app=so.stencil%2Ftern&audio=with",
                 Answer::Json(
                     200,
                     json!({ "records": [record("newest", "cat & 狗")], "next_cursor": "10:05|newest" }),
                 ),
             ),
             (
-                "GET http://127.0.0.1:8790/api/records?limit=50&q=cat%20%26%20%E7%8B%97&app=so.stencil%2Ftern&audio=with&cursor=10%3A05%7Cnewest",
+                "GET http://127.0.0.1:8790/api/records?limit=50&preview=true&q=cat%20%26%20%E7%8B%97&app=so.stencil%2Ftern&audio=with&cursor=10%3A05%7Cnewest",
                 Answer::Json(
                     200,
                     json!({ "records": [record("oldest", "older match")], "next_cursor": null }),
                 ),
             ),
             (
-                "GET http://127.0.0.1:8790/api/records?limit=50&q=bird",
+                "GET http://127.0.0.1:8790/api/records?limit=50&preview=true&q=bird",
                 Answer::Json(200, json!({ "records": [], "next_cursor": null })),
             ),
         ]);

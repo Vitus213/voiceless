@@ -144,6 +144,10 @@ impl TextInput {
         &self.content
     }
 
+    pub(crate) fn shared_text(&self) -> SharedString {
+        self.content.clone()
+    }
+
     /// Synchronize from a caller's model without emitting an edit event.
     pub fn set_text(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
         let value = value.into();

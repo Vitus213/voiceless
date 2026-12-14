@@ -12,7 +12,7 @@ pub enum ThemeMode {
     Light,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub bg: Hsla,
     pub sidebar: Hsla,

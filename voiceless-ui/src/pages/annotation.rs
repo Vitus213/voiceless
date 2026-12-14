@@ -7,17 +7,17 @@ use std::sync::Arc;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Bounds, ContentMask, Context, Div, Entity, FocusHandle, FontWeight, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathBuilder, Pixels, Point, Render, RenderImage, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div, fill, point, px, rgb, size,
+    AppContext as _, Bounds, ContentMask, Context, Div, Entity, FocusHandle, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathBuilder, Pixels,
+    Point, Render, RenderImage, Stateful, Styled as _, Window, canvas, div, fill, point, px, rgb,
+    size,
 };
 
 use crate::platform::{
     SCREENSHOT_PORTAL_SUPPORTED, copy_png, pick_files, request_screenshot, save_file,
 };
 use crate::theme::Palette;
-use crate::ui::{Language, TextInput, button};
+use crate::ui::{Language, TextInput, page_action};
 
 const INK: [u8; 4] = [240, 72, 72, 255];
 type ImagePoint = Point<i32>;
@@ -100,14 +100,10 @@ impl AnnotationPage {
         }
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
         self.palette = palette;
         self.text
             .update(cx, |text, cx| text.set_palette(palette, cx));
-        cx.notify();
-    }
-
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
         self.text
             .update(cx, |text, cx| text.set_hint(text_hint(language), cx));
@@ -426,16 +422,7 @@ impl AnnotationPage {
         enabled: bool,
         handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let palette = self.palette;
-        let button = button(id, label, palette).debug_selector(move || id.into());
-        if enabled {
-            button
-                .tab_index(0)
-                .focus(|style| style.bg(palette.card_hover))
-                .on_click(cx.listener(move |page, _, window, cx| handler(page, window, cx)))
-        } else {
-            button.opacity(0.5).cursor_default()
-        }
+        page_action(self.palette, id, label, enabled, cx, handler).debug_selector(move || id.into())
     }
 }
 
@@ -472,12 +459,10 @@ impl Render for AnnotationPage {
             .min_w_0()
             .gap_3()
             .text_color(palette.text)
-            .child(
-                div()
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(text("屏幕标注", "Screen annotation")),
-            )
+            .child(crate::ui::page_heading(
+                text("屏幕标注", "Screen annotation"),
+                palette,
+            ))
             .child(
                 div()
                     .flex()

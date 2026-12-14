@@ -10,7 +10,7 @@ mod screenshot;
 
 pub use audio::AudioPlayback;
 pub use clipboard::copy_png;
-pub use files::{pick_files, save_file};
+pub use files::{pick_files, save_file, save_reader};
 pub use screenshot::{SCREENSHOT_PORTAL_SUPPORTED, request_screenshot};
 
 fn operation_error(action: &str, kind: ErrorKind, error: impl Display) -> io::Error {

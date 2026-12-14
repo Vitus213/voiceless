@@ -11,13 +11,15 @@ mod navigation;
 mod page_views;
 pub(crate) mod runtime;
 mod settings;
+pub(crate) use settings::ConfigEditor;
 mod tray_action;
 
+use crate::inbox;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -35,12 +37,12 @@ use crate::api::stats::{self, StatsSource};
 use crate::assets::Assets;
 use crate::chart::{DonutSlice, donut_chart};
 use crate::data::{
-    ConfigSnapshot, DaemonEvent, DailyBucket, StatsSnapshot, backend_label, fmt_duration, fmt_num,
+    ConfigSnapshot, DaemonEvent, StatsSnapshot, backend_label, fmt_duration, fmt_num,
     fmt_short_time, format_ymd, load_config, load_stats, local_utc_offset, spawn_daemon_bridge,
 };
 use crate::theme::{Palette, ThemeMode};
 use crate::tray::{TrayAction, TrayBridge, TrayState, spawn_tray};
-use crate::ui::{DisplayPreferences, Language, button};
+use crate::ui::{DisplayPreferences, Language, actions, button, card, column, section_title};
 use crate::{api, data};
 use nav::Tab;
 
@@ -48,21 +50,35 @@ use nav::Tab;
 /// Noto Sans CJK SC crisp sans-serif hierarchy).
 const UI_FONT: &str = "Noto Sans CJK SC";
 const MONO_FONT: &str = "Maple Mono NF CN";
+const SIDEBAR_WIDTH: Pixels = px(200.);
 
-/// One line of text that ends in an ellipsis once it overflows.
-///
-/// This is `line_clamp(1)`, not `whitespace_nowrap()` + `text_ellipsis()`.
-/// GPUI keys a text layout's cache on its wrap width alone, and for the nowrap
-/// form that width is always `None`, so the first measurement is kept for good.
-/// A `flex_1` + `min_w_0` column is first laid out at zero width, which left
-/// every recent row showing nothing but "…".
-fn truncated_line(text: String, color: gpui::Hsla) -> gpui::Div {
-    div()
-        .min_w_0()
-        .text_size(px(13.5))
-        .text_color(color)
-        .line_clamp(1)
-        .child(text)
+fn recent_line(text: &SharedString) -> SharedString {
+    let body = text.trim_start_matches(['\r', '\n']);
+    let prefix = crate::ui::grapheme_prefix(body, 240);
+    let line = prefix
+        .split_once(['\r', '\n'])
+        .map_or(prefix, |(first, _)| first);
+    if line.len() == text.len() {
+        text.clone()
+    } else if line.len() < body.len() || body.is_empty() {
+        format!("{line}…").into()
+    } else {
+        line.to_owned().into()
+    }
+}
+
+/// Keep the label out of the flex measurement pass. GPUI shortens its font
+/// runs when truncating, so an initial zero-width pass can spoil the final fit.
+fn truncated_line(text: impl IntoElement, color: gpui::Hsla) -> gpui::Div {
+    div().relative().w_full().h(px(22.)).child(
+        div()
+            .absolute()
+            .inset_0()
+            .text_size(px(13.5))
+            .text_color(color)
+            .truncate()
+            .child(text),
+    )
 }
 
 /// The `[hotkey] key` string as the docs name it: `"Ctrl+KEY_RIGHTMETA"`
@@ -94,6 +110,30 @@ fn hotkey_label(hotkey: &str) -> String {
         .join("+")
 }
 
+/// At most one read in flight. A newer request invalidates its result immediately,
+/// even if the user selects the original range again before the next poll.
+#[derive(Default)]
+struct StatsRefresh {
+    pending: bool,
+    running: bool,
+}
+
+impl StatsRefresh {
+    fn begin(&mut self) -> bool {
+        if self.running || !self.pending {
+            return false;
+        }
+        self.pending = false;
+        self.running = true;
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        self.running = false;
+        !self.pending
+    }
+}
+
 struct VoicelessApp {
     focus_handle: FocusHandle,
     tab: Tab,
@@ -105,28 +145,69 @@ struct VoicelessApp {
     pages: page_views::PageViews,
     hotkeys: hotkey::HotkeyPage,
     stats: StatsSnapshot,
+    activity: Activity,
     config: ConfigSnapshot,
-    stats_source: StatsSource,
-    stats_requested: u64,
-    refresh_stats: bool,
+    stats_source: Option<StatsSource>,
+    refresh: StatsRefresh,
+    wake: Arc<Notify>,
     console: Option<ConsoleClient>,
     window_days: i64,
-    selected_date: Option<String>,
+    selected_date: Option<time::Date>,
     daemon_state: String,
     daemon_mode: String,
-    runtime: runtime::RuntimeState,
+    runtime: runtime::Runtime,
     bus_paused: Option<bool>,
     settings: settings::Settings,
     live_details: live::LiveDetails,
     level: f32,
     level_bars: [f32; 16],
-    confirmed_text: String,
-    partial_text: String,
+    transcript: data::Transcript,
     live_note: String,
     copied_id: Option<String>,
     toast: Option<String>,
     anim_epoch: u64,
     tray: TrayBridge,
+}
+
+/// Dense daily counts shared by the calendar and trend chart. Index once per
+/// snapshot so rendering a microphone level never reparses dates or history.
+struct Activity {
+    start: time::Date,
+    counts: Vec<i64>,
+    peak: i64,
+    chars: i64,
+    records: i64,
+}
+
+impl Activity {
+    fn new(stats: &StatsSnapshot, days: i64, today: time::Date) -> Self {
+        let start = today - TimeDuration::days(days - 1);
+        let mut counts = vec![0; days as usize];
+        let mut chars = 0;
+        let mut records = 0;
+        for day in &stats.daily {
+            if let Some(date) = data::parse_ymd(&day.date)
+                && let Some(count) = counts.get_mut((date - start).whole_days() as usize)
+            {
+                *count = day.characters;
+                chars += day.characters;
+                records += day.records;
+            }
+        }
+        let peak = counts.iter().copied().max().unwrap_or_default().max(1);
+        Self {
+            start,
+            counts,
+            peak,
+            chars,
+            records,
+        }
+    }
+
+    fn level(&self, index: usize) -> usize {
+        let ratio = self.counts[index] as f64 / self.peak as f64;
+        [0., 0.25, 0.52, 0.78].partition_point(|&threshold| threshold < ratio)
+    }
 }
 
 impl Focusable for VoicelessApp {
@@ -139,26 +220,23 @@ impl VoicelessApp {
     fn new(
         initial_tab: Tab,
         initial_theme: ThemeMode,
-        daemon_state: String,
         tray: TrayBridge,
+        bus: tokio::sync::watch::Sender<bool>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (ev_tx, ev_rx) = mpsc::channel::<DaemonEvent>();
-        let watcher = spawn_daemon_bridge(ev_tx);
-
-        cx.spawn(async move |this, cx| {
-            let _watcher = watcher;
-            let (discovered_tx, discovered_rx) = mpsc::channel();
-            let mut next_probe = std::time::Instant::now();
+        let wake = Arc::new(Notify::new());
+        let signal = wake.clone();
+        let fallback = bus.clone();
+        let listener = cx.spawn(async move |this, cx| {
+            let (discovered_tx, discovered_rx) = inbox::channel(&signal);
+            let mut next_probe = Instant::now();
+            let mut next_fade = None;
             let mut discovering = false;
             let mut known_console: Option<ConsoleClient> = None;
             let mut feed: Option<(mpsc::Receiver<FeedMsg>, api::events::FeedStop)> = None;
             let mut connected = false;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(45))
-                    .await;
-                if !connected && !discovering && std::time::Instant::now() >= next_probe {
+                if !connected && !discovering && Instant::now() >= next_probe {
                     discovering = true;
                     let tx = discovered_tx.clone();
                     cx.background_executor().spawn(async move {
@@ -170,7 +248,7 @@ impl VoicelessApp {
                 let discovery = discovered_rx.try_recv().ok();
                 if discovery.is_some() {
                     discovering = false;
-                    next_probe = std::time::Instant::now() + Duration::from_secs(3);
+                    next_probe = Instant::now() + Duration::from_secs(3);
                 }
                 let alive = this.update(cx, |app, cx| {
                     let mut changed = false;
@@ -178,30 +256,26 @@ impl VoicelessApp {
                         for message in events.try_iter() {
                             let snapshot = matches!(&message, FeedMsg::Line(event) if event["type"] == "snapshot");
                             let disconnected = matches!(&message, FeedMsg::Disconnected { .. });
-                            let forwarded = match &message {
-                                FeedMsg::Line(event) if app.uses_page_event(event["type"].as_str()) => Some(event.clone()),
-                                FeedMsg::Disconnected { .. } => Some(serde_json::Value::Null),
-                                _ => None,
-                            };
-                            let before = app.runtime.status.as_ref().map(|status| status.event_sequence);
-                            let applied = app.handle_runtime_message(message);
-                            let after = app.runtime.status.as_ref().map(|status| status.event_sequence);
-                            if (applied || before != after) && let Some(event) = forwarded {
-                                app.forward_page_event(&event, cx);
-                            }
+                            // Repeated HTTP failures must not clear a working bus session.
+                            if disconnected && !connected && app.daemon_state != "down" { continue; }
+                            let applied = app.handle_runtime_message(message, cx);
                             if snapshot && applied {
-                                if !connected { app.refresh_modes(cx); }
-                                connected = true;
-                                app.refresh_stats = true;
+                                if !connected {
+                                    fallback.send_replace(false);
+                                    app.refresh_modes(cx);
+                                    connected = true;
+                                }
+                                app.refresh.pending = true;
                                 app.route_enter(cx);
                                 if app.tab == Tab::Live { app.refresh_live_details(cx); }
-                            } else if disconnected {
+                            } else if disconnected && connected {
                                 connected = false;
+                                fallback.send_replace(true);
                             }
                             changed |= applied;
                         }
                     }
-                    if let Some((Ok(discovered), bus_state)) = discovery {
+                    if !connected && let Some((Ok(discovered), bus_state)) = discovery {
                         let previous = known_console.as_ref().and_then(ConsoleClient::endpoint);
                         let endpoint = discovered.as_ref().and_then(ConsoleClient::endpoint);
                         if previous.as_ref().map(|value| &value.base) != endpoint.as_ref().map(|value| &value.base) {
@@ -211,9 +285,8 @@ impl VoicelessApp {
                                 known_console = discovered;
                             }
                             app.console = known_console.as_ref().filter(|client| client.endpoint().is_some()).cloned();
-                            feed = app.console.clone().map(spawn_feed);
-                            connected = false;
-                            app.refresh_stats = true;
+                            feed = app.console.clone().map(|client| spawn_feed(client, &signal));
+                            app.refresh.pending = true;
                             if app.tab == Tab::Hotkeys { app.load_hotkey_page(cx); }
                             if app.tab == Tab::Settings { app.load_settings(cx); }
                             changed = true;
@@ -223,21 +296,21 @@ impl VoicelessApp {
                             changed = true;
                         }
                     }
-                    for event in ev_rx.try_iter() {
-                        if feed.is_none() || matches!(event, DaemonEvent::Message(_)) {
-                            app.handle_daemon_event(event);
-                            changed = true;
-                        }
-                    }
-                    if std::mem::take(&mut app.refresh_stats) {
+                    if app.refresh.begin() {
                         app.fetch_stats(cx);
                     }
                     if app.daemon_state != "recording" && app.level > 0.005 {
-                        app.level *= 0.80;
-                        for bar in &mut app.level_bars {
-                            *bar *= 0.80;
+                        let now = Instant::now();
+                        if next_fade.is_none_or(|due| now >= due) {
+                            app.level *= 0.80;
+                            for bar in &mut app.level_bars {
+                                *bar *= 0.80;
+                            }
+                            next_fade = Some(now + Duration::from_millis(45));
+                            changed = true;
                         }
-                        changed = true;
+                    } else {
+                        next_fade = None;
                     }
                     if changed {
                         cx.notify();
@@ -246,19 +319,25 @@ impl VoicelessApp {
                 if !alive {
                     break;
                 }
+                let probe = (!connected && !discovering).then_some(next_probe);
+                if let Some(due) = probe.into_iter().chain(next_fade).min() {
+                    tokio::select! {
+                        _ = signal.notified() => {},
+                        _ = cx.background_executor().timer(due.saturating_duration_since(Instant::now())) => {},
+                    }
+                } else {
+                    signal.notified().await;
+                }
             }
+        });
+        cx.on_release(move |_, _| {
+            drop(listener);
+            bus.send_if_modified(|enabled| !std::mem::replace(enabled, true));
         })
         .detach();
 
-        let window_days = 182;
-        let stats = load_stats(window_days, 60);
-        let config = load_config();
-        tray.update(TrayState::from_snapshot(
-            daemon_state.clone(),
-            config.streaming_backend.clone(),
-            None,
-            &stats,
-        ));
+        let daemon_state = tray.borrow().daemon_state.clone();
+        let bus_paused = tray.borrow().paused;
         let prefs = DisplayPreferences::load();
         Self {
             focus_handle: cx.focus_handle(),
@@ -270,24 +349,31 @@ impl VoicelessApp {
             navigation: navigation::Navigation::default(),
             pages: page_views::PageViews::default(),
             hotkeys: hotkey::HotkeyPage::new(cx),
-            stats,
-            stats_source: StatsSource::History,
-            stats_requested: 0,
-            refresh_stats: false,
+            stats: StatsSnapshot::default(),
+            activity: Activity::new(
+                &StatsSnapshot::default(),
+                182,
+                OffsetDateTime::now_utc().date(),
+            ),
+            stats_source: None,
+            refresh: StatsRefresh {
+                pending: true,
+                running: false,
+            },
+            wake,
             console: None,
-            config,
-            window_days,
+            config: ConfigSnapshot::default(),
+            window_days: 182,
             selected_date: None,
             daemon_state,
             daemon_mode: "quick".to_owned(),
-            runtime: runtime::RuntimeState::default(),
-            bus_paused: None,
+            runtime: Default::default(),
+            bus_paused,
             settings: settings::Settings::default(),
             live_details: live::LiveDetails::default(),
             level: 0.0,
             level_bars: [0.0; 16],
-            confirmed_text: String::new(),
-            partial_text: String::new(),
+            transcript: Default::default(),
             live_note: String::new(),
             copied_id: None,
             toast: None,
@@ -381,40 +467,52 @@ impl VoicelessApp {
     }
 
     fn sync_tray(&self) {
-        self.tray.update(TrayState::from_snapshot(
-            self.daemon_state.clone(),
-            self.runtime
-                .status
-                .as_ref()
-                .map(|status| status.backend.clone())
-                .unwrap_or_else(|| self.config.streaming_backend.clone()),
-            self.runtime
-                .status
-                .as_ref()
-                .map(|status| status.paused)
-                .or(self.bus_paused),
-            &self.stats,
-        ));
+        let runtime = self.runtime.borrow();
+        let status = runtime.status.as_ref();
+        self.tray.send_modify(|tray| {
+            tray.daemon_state.clone_from(&self.daemon_state);
+            tray.paused = status.map(|s| s.paused).or(self.bus_paused);
+            if let Some(status) = status {
+                tray.backend.clone_from(&status.backend);
+            } else if self.stats_source.is_some() {
+                tray.backend.clone_from(&self.config.streaming_backend);
+            }
+        });
     }
 
-    fn handle_runtime_message(&mut self, message: FeedMsg) -> bool {
+    fn phase_note(&self, phase: &str) -> &'static str {
+        let l = self.language;
+        match phase {
+            "preparing" => l.text("正在准备…", "Preparing…"),
+            "recording" => l.text("正在聆听…", "Listening…"),
+            "recognizing" => l.text("正在识别…", "Recognizing…"),
+            "processing" => l.text("正在处理…", "Processing…"),
+            "delivering" => l.text("正在上屏…", "Typing…"),
+            "completed" => l.text("识别完成", "Recognition complete"),
+            "cancelled" => l.text("已取消", "Cancelled"),
+            "no-speech" => l.text("没有检测到语音", "No speech detected"),
+            _ => "",
+        }
+    }
+
+    fn handle_runtime_message(&mut self, message: FeedMsg, cx: &mut Context<Self>) -> bool {
         let mut value = match message {
             FeedMsg::Line(value) => value,
             FeedMsg::Disconnected { error } => {
                 let changed = self.daemon_state != "down" || self.live_note != error;
-                if self.runtime.status.is_some() {
+                if self.runtime.borrow().status.is_some() {
                     self.reset_live_details();
-                    self.refresh_stats = true;
+                    self.refresh.pending = true;
                 }
-                self.runtime.disconnect();
+                self.runtime.borrow_mut().disconnect();
+                self.forward_page_event(&serde_json::Value::Null, false, cx);
                 if let Some(draft) = &mut self.settings.draft {
                     draft.update_apply(&serde_json::Value::Null);
                 }
                 self.daemon_state = "down".to_owned();
                 self.level = 0.0;
                 self.level_bars.fill(0.0);
-                self.confirmed_text.clear();
-                self.partial_text.clear();
+                self.transcript = Default::default();
                 self.live_note = error;
                 if changed {
                     self.sync_tray();
@@ -425,6 +523,7 @@ impl VoicelessApp {
         let replaced = value["type"] == "snapshot"
             && self
                 .runtime
+                .borrow()
                 .status
                 .as_ref()
                 .is_some_and(|status| value["status"]["runtime_id"] != status.runtime_id);
@@ -435,11 +534,16 @@ impl VoicelessApp {
         };
         let previous_sequence = self
             .runtime
+            .borrow()
             .status
             .as_ref()
             .map(|status| status.event_sequence);
         let level = value["type"] == "level";
         let refresh = value["type"] == "session";
+        let update_text = matches!(
+            value["type"].as_str(),
+            Some("snapshot" | "state" | "transcript" | "cancelled" | "phase")
+        );
         let update_tray = matches!(
             value["type"].as_str(),
             Some("snapshot" | "state" | "paused" | "engine")
@@ -448,14 +552,38 @@ impl VoicelessApp {
             value["type"].as_str(),
             Some("snapshot" | "engine" | "config-apply")
         );
-        if !self.runtime.apply(value) {
-            return self
+        let applied = self.runtime.borrow_mut().apply(&mut value);
+        if !applied
+            && self
                 .runtime
+                .borrow()
                 .status
                 .as_ref()
                 .map(|status| status.event_sequence)
-                != previous_sequence
-                && self.receive_live_log(log);
+                == previous_sequence
+        {
+            return false;
+        }
+        if (applied && !refresh) || value["type"] == "meeting" {
+            self.forward_page_event(&value, replaced, cx);
+        }
+        if !applied {
+            // Runtime and sequence have been checked, including notices without a session.
+            if matches!(value["type"].as_str(), Some("warning" | "error"))
+                && value["session_id"].as_u64().is_none_or(|id| {
+                    self.runtime
+                        .borrow()
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.session_id)
+                        == Some(id)
+                })
+                && let serde_json::Value::String(message) = value["message"].take()
+            {
+                self.live_note = message;
+                return true;
+            }
+            return self.receive_live_log(log);
         }
         if replaced {
             self.reset_live_details();
@@ -463,30 +591,22 @@ impl VoicelessApp {
             self.level_bars.fill(0.0);
         }
         if level {
-            self.handle_daemon_event(DaemonEvent::Level(self.runtime.level));
+            let level = self.runtime.borrow().level;
+            self.handle_daemon_event(DaemonEvent::Level { rms: level });
             return true;
         }
-        if let Some(status) = &self.runtime.status {
+        if let Some(status) = &self.runtime.borrow().status {
             if update_settings && let Some(draft) = &mut self.settings.draft {
                 draft.update_apply(&status.config_apply);
             }
             self.daemon_state.clone_from(&status.state);
             self.daemon_mode.clone_from(&status.mode);
-            match status
-                .session
-                .as_ref()
-                .and_then(|session| session.transcript.as_ref())
-            {
-                Some(transcript) => {
-                    let (confirmed, partial) = transcript.display();
-                    self.confirmed_text = confirmed;
-                    self.partial_text.clear();
-                    self.partial_text.push_str(partial);
-                }
-                None => {
-                    self.confirmed_text.clear();
-                    self.partial_text.clear();
-                }
+            if update_text {
+                self.transcript = status
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.transcript.clone())
+                    .unwrap_or_default();
             }
             let session = status.session.as_ref();
             self.live_note = session
@@ -496,21 +616,7 @@ impl VoicelessApp {
                         .as_deref()
                         .or_else(|| session.injection["message"].as_str())
                 })
-                .or_else(|| {
-                    session.map(|session| {
-                        self.language.t(match session.phase.as_str() {
-                            "preparing" => "正在准备…",
-                            "recording" => "正在聆听…",
-                            "recognizing" => "正在识别…",
-                            "processing" => "正在处理…",
-                            "delivering" => "正在上屏…",
-                            "completed" => "识别完成",
-                            "cancelled" => "已取消",
-                            "no-speech" => "没有检测到语音",
-                            _ => "",
-                        })
-                    })
-                })
+                .or_else(|| session.map(|session| self.phase_note(&session.phase)))
                 .unwrap_or_default()
                 .to_owned();
         }
@@ -526,19 +632,22 @@ impl VoicelessApp {
     fn handle_daemon_event(&mut self, ev: DaemonEvent) {
         match ev {
             DaemonEvent::Connected(state) => {
+                if self.daemon_state == "down" && state != "down" {
+                    self.live_note.clear();
+                }
                 self.daemon_state = state;
                 self.sync_tray();
             }
             DaemonEvent::Disconnected => {
                 self.daemon_state = "down".to_owned();
+                self.transcript = Default::default();
                 self.bus_paused = None;
                 self.sync_tray();
             }
             DaemonEvent::State { state, mode } => {
                 if state == "recording" {
-                    self.confirmed_text.clear();
-                    self.partial_text.clear();
-                    self.live_note = "正在聆听…".to_owned();
+                    self.transcript = Default::default();
+                    self.live_note = self.phase_note("recording").into();
                 } else {
                     self.level = 0.0;
                 }
@@ -548,11 +657,11 @@ impl VoicelessApp {
                 }
                 self.sync_tray();
             }
-            DaemonEvent::Paused(paused) => {
+            DaemonEvent::Paused { paused } => {
                 self.bus_paused = Some(paused);
                 self.sync_tray();
             }
-            DaemonEvent::Level(rms) => {
+            DaemonEvent::Level { rms } => {
                 let scaled = (rms.max(0.0) * 3.2).powf(0.6).min(1.0);
                 self.level = self.level * 0.4 + scaled * 0.6;
                 for i in (1..self.level_bars.len()).rev() {
@@ -560,60 +669,77 @@ impl VoicelessApp {
                 }
                 self.level_bars[0] = self.level;
             }
-            DaemonEvent::Transcript {
-                confirmed,
-                partial,
-                is_final,
-            } => {
-                self.confirmed_text = confirmed;
-                self.partial_text = partial;
-                if is_final {
-                    self.live_note = "识别完成".to_owned();
+            DaemonEvent::Transcript { transcript } => {
+                if transcript.is_final {
+                    self.live_note = self.phase_note("completed").into();
                 }
+                self.transcript = transcript;
             }
-            DaemonEvent::Finalized { ok, method } => {
-                self.live_note = if ok {
-                    format!("已上屏 · {method}")
+            DaemonEvent::Cancelled => {
+                self.transcript = Default::default();
+                self.live_note = self.phase_note("cancelled").into();
+            }
+            DaemonEvent::Finalized { injection } => {
+                let label = if injection.ok {
+                    self.language.text("已上屏", "Typed")
                 } else {
-                    format!("上屏失败 · {method}")
+                    self.language.text("上屏失败", "Typing failed")
                 };
+                self.live_note = format!("{label} · {}", injection.method);
             }
-            DaemonEvent::SessionDone => {
+            DaemonEvent::SessionDone {} => {
                 self.reload_data();
                 self.sync_tray();
             }
-            DaemonEvent::Message(msg) => {
-                self.live_note = msg;
-            }
+            DaemonEvent::Message { message } => self.live_note = message,
+            DaemonEvent::Other => {}
         }
     }
 
     fn reload_data(&mut self) {
-        self.refresh_stats = true;
-        self.config = load_config();
-        self.anim_epoch = self.anim_epoch.wrapping_add(1);
+        self.refresh.pending = true;
+        self.wake.notify_one();
     }
 
     fn fetch_stats(&mut self, cx: &mut Context<Self>) {
         let client = self.console.clone();
         let days = self.window_days;
-        self.stats_requested = self.stats_requested.wrapping_add(1);
-        let request = self.stats_requested;
-        let fetch = cx
-            .background_executor()
-            .spawn(async move { stats::load_stats(client.as_ref(), days, 60) });
-        cx.spawn(async move |this, cx| {
-            let (stats, source) = fetch.await;
-            let _ = this.update(cx, |app, cx| {
-                if app.stats_requested == request && app.window_days == days {
-                    app.stats = stats;
-                    app.stats_source = source;
-                    app.sync_tray();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        crate::ui::request(
+            cx,
+            move || (stats::load_stats(client.as_ref(), days, 6), load_config()),
+            |app, ((stats, source), config), _| app.accept_stats(stats, source, config),
+        );
+    }
+
+    fn accept_stats(&mut self, stats: StatsSnapshot, source: StatsSource, config: ConfigSnapshot) {
+        if !self.refresh.finish() {
+            self.wake.notify_one();
+            return;
+        }
+        let today = OffsetDateTime::now_utc()
+            .to_offset(local_utc_offset())
+            .date();
+        self.activity = Activity::new(&stats, self.window_days, today);
+        self.stats = stats;
+        self.stats_source = Some(source);
+        self.config = config;
+        self.anim_epoch = self.anim_epoch.wrapping_add(1);
+        self.tray.send_replace(TrayState::from_snapshot(
+            self.daemon_state.clone(),
+            self.runtime
+                .borrow()
+                .status
+                .as_ref()
+                .map_or(&self.config.streaming_backend, |s| &s.backend)
+                .clone(),
+            self.runtime
+                .borrow()
+                .status
+                .as_ref()
+                .map(|s| s.paused)
+                .or(self.bus_paused),
+            &self.stats,
+        ));
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -654,6 +780,7 @@ impl VoicelessApp {
 
     fn paused(&self) -> bool {
         self.runtime
+            .borrow()
             .status
             .as_ref()
             .map(|status| status.paused)
@@ -665,20 +792,110 @@ impl VoicelessApp {
         svg().path(path).size(sz).text_color(color).flex_shrink_0()
     }
 
-    fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (state_text, _) = self.state_display();
-        let dot_color = match self.daemon_state.as_str() {
+    fn icon_button(id: impl Into<ElementId>, p: Palette) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .size(px(30.))
+            .flex_shrink_0()
+            .rounded_full()
+            .hover(move |style| style.bg(p.card_hover))
+            .flex()
+            .items_center()
+            .justify_center()
+    }
+
+    fn heading(icon: &'static str, label: &'static str, p: Palette) -> gpui::Div {
+        actions().justify_between().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .size(px(26.))
+                        .rounded(px(9.))
+                        .bg(p.card_2)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Self::render_icon(icon, px(14.), p.muted)),
+                )
+                .child(section_title(label, p)),
+        )
+    }
+
+    fn choices<T: Copy + std::fmt::Display + 'static>(
+        p: Palette,
+        prefix: &'static str,
+        options: impl IntoIterator<Item = (T, &'static str)>,
+        active: impl Fn(T) -> bool,
+        cx: &Context<Self>,
+        select: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Copy + 'static,
+    ) -> gpui::Div {
+        actions()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(16.))
+            .bg(p.sidebar)
+            .border_1()
+            .border_color(p.edge)
+            .children(options.into_iter().map(|(value, label)| {
+                let selected = active(value);
+                div()
+                    .id(SharedString::from(format!("{prefix}-{value}")))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px(px(11.))
+                    .py(px(5.))
+                    .rounded_full()
+                    .when(selected, |d| d.bg(p.card))
+                    .focus(move |style| style.bg(p.accent_dim))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected { p.text } else { p.muted })
+                    .on_click(cx.listener(move |app, _, window, cx| select(app, value, window, cx)))
+                    .child(label)
+            }))
+    }
+
+    fn state_color(&self, p: Palette) -> gpui::Hsla {
+        match self.daemon_state.as_str() {
+            "idle" if self.paused() => p.amber,
             "idle" => p.accent,
             "recording" => p.rec,
             "stopping" => p.amber,
             "down" => p.err,
             _ => p.muted,
-        };
+        }
+    }
+
+    fn state_badge(&self, p: Palette) -> gpui::Div {
+        let recording = self.daemon_state == "recording";
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded_full()
+            .border_1()
+            .bg(if recording { p.rec_dim } else { p.card })
+            .border_color(if recording { p.rec } else { p.edge })
+            .text_size(px(12.))
+            .text_color(if recording { p.rec } else { p.text_2 })
+            .child(div().size(px(7.)).rounded_full().bg(self.state_color(p)))
+            .child(self.state_display().0)
+    }
+
+    fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (state_text, _) = self.state_display();
+        let dot_color = self.state_color(p);
 
         let tabs = Tab::ALL;
 
         div()
-            .w(px(200.))
+            .w(SIDEBAR_WIDTH)
             .h_full()
             .flex_shrink_0()
             .bg(p.sidebar)
@@ -848,15 +1065,7 @@ impl VoicelessApp {
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                div()
-                                    .id("btn-refresh")
-                                    .cursor_pointer()
-                                    .size(px(30.))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(p.card))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                Self::icon_button("btn-refresh", p)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|app, _, window, cx| {
@@ -869,15 +1078,7 @@ impl VoicelessApp {
                                     .child(Self::render_icon(Assets::REFRESH, px(14.), p.muted)),
                             )
                             .child(
-                                div()
-                                    .id("btn-theme")
-                                    .cursor_pointer()
-                                    .size(px(30.))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(p.card))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                Self::icon_button("btn-theme", p)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|app, _, window, cx| {
@@ -914,18 +1115,12 @@ impl VoicelessApp {
         foot_right: String,
         p: Palette,
     ) -> impl IntoElement {
-        div()
+        card(p)
             .id(id)
             .debug_selector(move || id.to_owned())
             .flex_1()
             .min_w(px(140.))
-            .bg(p.card)
-            .border_1()
-            .border_color(p.edge)
-            .rounded(px(20.))
             .p(px(15.))
-            .flex()
-            .flex_col()
             .gap(px(10.))
             .hover(|s| s.bg(p.card_hover))
             .child(
@@ -1008,7 +1203,6 @@ impl VoicelessApp {
         let l = self.language;
         let chars = l.text("字", "chars");
         let sessions = |count| format!("{count}{}", l.text("次", " sessions"));
-        let (state_text, _) = self.state_display();
         let is_rec = self.daemon_state == "recording";
 
         let (week_badge, week_ok) = if s.prev_week_chars > 0 {
@@ -1047,25 +1241,15 @@ impl VoicelessApp {
             fmt_duration(s.total_duration)
         };
 
-        // Build heatmap data
-        let offset = local_utc_offset();
-        let today = OffsetDateTime::now_utc().to_offset(offset).date();
-        let by_date: BTreeMap<&str, &DailyBucket> =
-            s.daily.iter().map(|d| (d.date.as_str(), d)).collect();
-        let start = today - TimeDuration::days(self.window_days - 1);
+        let activity = &self.activity;
+        let start = activity.start;
+        let days = activity.counts.len();
         let pad_days = start.weekday().number_days_from_sunday() as usize;
-        let max_chars = s
-            .daily
-            .iter()
-            .map(|d| d.characters)
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        let total_cells = pad_days + self.window_days as usize;
+        let total_cells = pad_days + days;
         let num_cols = total_cells.div_ceil(7);
 
         let gap = if compact { 2. } else { 3. };
-        let target_cell = if self.window_days > 200 { 10.5 } else { 12.5 };
+        let target_cell = if days > 200 { 10.5 } else { 12.5 };
         let cell_sz = if compact {
             let width = f32::from(width);
             ((width - 84. + gap) / num_cols as f32 - gap).clamp(2., target_cell)
@@ -1073,30 +1257,38 @@ impl VoicelessApp {
             target_cell
         };
 
-        let mut month_labels: BTreeMap<usize, String> = BTreeMap::new();
-        let mut last_m_col: Option<usize> = None;
-        for i in 0..self.window_days {
-            let dt = start + TimeDuration::days(i);
-            let col = (pad_days + i as usize) / 7;
-            let label_gap = if compact {
-                (24. / (cell_sz + gap)).ceil() as usize
-            } else {
-                3
-            };
-            if (dt.day() == 1 || i == 0) && last_m_col.is_none_or(|prev| col >= prev + label_gap) {
-                let label = match l {
-                    Language::Chinese => format!("{}月", u8::from(dt.month())),
-                    Language::English => dt.month().to_string().chars().take(3).collect(),
-                };
-                month_labels.insert(col, label);
-                last_m_col = Some(col);
+        let label_gap = if compact {
+            (24. / (cell_sz + gap)).ceil() as usize
+        } else {
+            3
+        };
+        let mut last_label = None;
+        let month_labels = (0..num_cols).map(|col| {
+            // A column crosses a month boundary if its last date is in the first week.
+            let last = ((col + 1) * 7 - pad_days).min(days) - 1;
+            let date = start + TimeDuration::days(last as i64);
+            if col > 0
+                && (date.day() as usize > last + pad_days - col * 7 + 1
+                    || last_label.is_some_and(|prev| col < prev + label_gap))
+            {
+                return String::new();
             }
-        }
-
-        let window_chars: i64 = s.daily.iter().map(|d| d.characters).sum();
-        let window_recs: i64 = s.daily.iter().map(|d| d.records).sum();
-        let detail_text = if let Some(sel) = &self.selected_date {
-            if let Some(d) = by_date.get(sel.as_str()) {
+            last_label = Some(col);
+            let month = if col == 0 {
+                start.month()
+            } else {
+                date.month()
+            };
+            match l {
+                Language::Chinese => format!("{}月", u8::from(month)),
+                Language::English => month.to_string().chars().take(3).collect(),
+            }
+        });
+        let detail_text = if self.stats_source.is_none() || days != self.window_days as usize {
+            l.text("正在读取…", "Loading…").to_owned()
+        } else if let Some(date) = self.selected_date {
+            let sel = format_ymd(date);
+            if let Some(d) = s.daily.iter().find(|day| day.date == sel) {
                 format!(
                     "{sel} · {} {chars} · {} · {}",
                     fmt_num(d.characters),
@@ -1109,29 +1301,17 @@ impl VoicelessApp {
         } else {
             format!(
                 "{} {chars} · {}",
-                fmt_num(window_chars),
-                sessions(window_recs)
+                fmt_num(activity.chars),
+                sessions(activity.records)
             )
         };
 
-        // 14-day bars
-        let mut trend_items = Vec::with_capacity(14);
-        for i in (0..14_i64).rev() {
-            let dt = today - TimeDuration::days(i);
-            let ymd = format_ymd(dt);
-            let chars = by_date.get(ymd.as_str()).map_or(0, |d| d.characters);
-            trend_items.push((dt.day(), chars));
-        }
-        let trend_max = trend_items.iter().map(|x| x.1).max().unwrap_or(0).max(1);
+        let trend = &activity.counts[days - 14..];
+        let trend_max = trend.iter().copied().max().unwrap_or_default().max(1);
 
         let prov_total: i64 = s.providers.iter().map(|(_, n)| *n).sum::<i64>().max(1);
 
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
+        column().w_full().gap(px(16.))
             // Header
             .child(
                 div()
@@ -1145,33 +1325,7 @@ impl VoicelessApp {
                             .items_center()
                             .gap(px(10.))
                             .child(crate::ui::page_heading(l.text("总览", "Overview"), p))
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded_full()
-                                    .bg(p.card)
-                                    .border_1()
-                                    .border_color(p.edge)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().size(px(7.)).rounded_full().bg(
-                                        if self.daemon_state == "idle" {
-                                            p.accent
-                                        } else if is_rec {
-                                            p.rec
-                                        } else {
-                                            p.err
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(p.text_2)
-                                            .child(state_text),
-                                    ),
-                            ),
+                            .child(self.state_badge(p)),
                     )
                     .child(
                         div()
@@ -1279,7 +1433,7 @@ impl VoicelessApp {
                         Assets::FLAME,
                         p.amber_dim,
                         p.amber,
-                        format!("{}{}", s.active_days, l.text("天", " days")),
+                        format!("{} {}{}", l.text("活跃", "Active"), s.active_days, l.text("天", " days")),
                         false,
                         s.streak_current.to_string(),
                         l.text("天", "days"),
@@ -1302,97 +1456,27 @@ impl VoicelessApp {
                         p,
                     )),
             )
-            // Row 2: GitHub-style rounded heatmap card
             .child(
-                div()
+                card(p)
                     .w_full()
-                    .min_w_0()
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.edge)
-                    .rounded(px(20.))
-                    .p(px(18.))
-                    .flex()
-                    .flex_col()
                     .gap(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .size(px(26.))
-                                            .rounded(px(9.))
-                                            .bg(p.card_2)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(Self::render_icon(
-                                                Assets::CALENDAR,
-                                                px(14.),
-                                                p.muted,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(14.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(l.text("活跃度", "Activity")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p(px(3.))
-                                    .rounded_full()
-                                    .bg(p.sidebar)
-                                    .border_1()
-                                    .border_color(p.edge)
-                                    .flex()
-                                    .gap(px(2.))
-                                    .children(
-                                        [(90_i64, l.text("90天", "90 days")), (182, l.text("半年", "6 months")), (365, l.text("全年", "1 year"))]
-                                            .into_iter()
-                                            .map(|(days, lbl)| {
-                                                let active = self.window_days == days;
-                                                div()
-                                                    .id(SharedString::from(format!("range-{days}")))
-                                                    .cursor_pointer()
-                                                    .px(px(11.))
-                                                    .py(px(4.))
-                                                    .rounded_full()
-                                                    .when(active, |d| d.bg(p.card))
-                                                    .text_size(px(12.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if active {
-                                                        p.text
-                                                    } else {
-                                                        p.muted
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |app, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            if app.window_days != days {
-                                                                app.window_days = days;
-                                                                app.selected_date = None;
-                                                                app.reload_data();
-                                                                window.refresh();
-                                                                cx.notify();
-                                                            }
-                                                        }),
-                                                    )
-                                                    .child(lbl)
-                                            }),
-                                    ),
-                            ),
-                    )
+                    .child(Self::heading(Assets::CALENDAR, l.text("活跃度", "Activity"), p).child(
+                        Self::choices(
+                            p,
+                            "range",
+                            [(90, l.text("90天", "90 days")), (182, l.text("半年", "6 months")), (365, l.text("全年", "1 year"))],
+                            |days| self.window_days == days,
+                            cx,
+                            |app, days, _, cx| {
+                                if app.window_days != days {
+                                    app.window_days = days;
+                                    app.selected_date = None;
+                                    app.reload_data();
+                                    cx.notify();
+                                }
+                            },
+                        ),
+                    ))
                     // Scrollable month header + 7-row week columns
                     .child(
                         div()
@@ -1406,9 +1490,7 @@ impl VoicelessApp {
                                     .flex_col()
                                     .gap(px(4.))
                                     .child(div().pl(px(24.)).flex().gap(px(gap)).children(
-                                        (0..num_cols).map(|col| {
-                                            let lbl =
-                                                month_labels.get(&col).cloned().unwrap_or_default();
+                                        month_labels.map(|lbl| {
                                             div()
                                                 .w(px(cell_sz))
                                                 .h(px(14.))
@@ -1451,69 +1533,24 @@ impl VoicelessApp {
                                                                     .size(px(cell_sz))
                                                                     .into_any_element();
                                                             }
-                                                            let day_idx = (idx - pad_days) as i64;
-                                                            let dt =
-                                                                start + TimeDuration::days(day_idx);
-                                                            let ymd = format_ymd(dt);
-                                                            let chars = by_date
-                                                                .get(ymd.as_str())
-                                                                .map_or(0, |d| d.characters);
-                                                            let lvl = if chars <= 0 {
-                                                                0
-                                                            } else {
-                                                                let r =
-                                                                    chars as f64 / max_chars as f64;
-                                                                if r <= 0.25 {
-                                                                    1
-                                                                } else if r <= 0.52 {
-                                                                    2
-                                                                } else if r <= 0.78 {
-                                                                    3
-                                                                } else {
-                                                                    4
-                                                                }
-                                                            };
-                                                            let selected =
-                                                                self.selected_date.as_deref()
-                                                                    == Some(&ymd);
-                                                            let ymd_click = ymd.clone();
+                                                            let day = idx - pad_days;
+                                                            let date = start + TimeDuration::days(day as i64);
                                                             div()
-                                                                .id(SharedString::from(format!(
-                                                                    "hm-{ymd}"
-                                                                )))
+                                                                .id(("hm", day))
                                                                 .cursor_pointer()
                                                                 .size(px(cell_sz))
                                                                 .rounded(px(3.5))
-                                                                .bg(p.heat[lvl])
-                                                                .when(selected, |d| {
-                                                                    d.border_1()
-                                                                        .border_color(p.text)
+                                                                .bg(p.heat[activity.level(day)])
+                                                                .when(self.selected_date == Some(date), |d| {
+                                                                    d.border_1().border_color(p.text)
                                                                 })
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(
-                                                                        move |app, _, window, cx| {
-                                                                            cx.stop_propagation();
-                                                                            if app
-                                                                                .selected_date
-                                                                                .as_deref()
-                                                                                == Some(&ymd_click)
-                                                                            {
-                                                                                app.selected_date =
-                                                                                    None;
-                                                                            } else {
-                                                                                app.selected_date =
-                                                                                    Some(
-                                                                                        ymd_click
-                                                                                            .clone(
-                                                                                            ),
-                                                                                    );
-                                                                            }
-                                                                            window.refresh();
-                                                                            cx.notify();
-                                                                        },
-                                                                    ),
-                                                                )
+                                                                .on_mouse_down(MouseButton::Left, cx.listener(
+                                                                    move |app, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        app.selected_date = (app.selected_date != Some(date)).then_some(date);
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
                                                                 .into_any_element()
                                                         }),
                                                     )
@@ -1555,49 +1592,12 @@ impl VoicelessApp {
                     .gap(px(14.))
                     // 14-day bars
                     .child(
-                        div()
+                        card(p)
                             .flex_1()
                             .min_w(px(if compact { 0. } else { 360. }))
-                            .bg(p.card)
-                            .border_1()
-                            .border_color(p.edge)
-                            .rounded(px(20.))
-                            .p(px(18.))
-                            .flex()
-                            .flex_col()
                             .gap(px(14.))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .size(px(26.))
-                                                    .rounded(px(9.))
-                                                    .bg(p.card_2)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(Self::render_icon(
-                                                        Assets::BAR_CHART,
-                                                        px(14.),
-                                                        p.muted,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child(l.text("近 14 天", "Last 14 days")),
-                                            ),
-                                    )
+                                Self::heading(Assets::BAR_CHART, l.text("近 14 天", "Last 14 days"), p)
                                     .child(
                                         div()
                                             .px(px(9.))
@@ -1611,16 +1611,15 @@ impl VoicelessApp {
                             )
                             .child(
                                 div().h(px(126.)).flex().items_end().gap(px(6.)).children(
-                                    trend_items.into_iter().enumerate().map(
-                                        |(idx, (day, chars))| {
+                                    trend.iter().enumerate().map(
+                                        |(idx, &chars)| {
+                                            let day = (start + TimeDuration::days((days - 14 + idx) as i64)).day();
                                             let target_h = if chars > 0 {
                                                 ((chars as f32 / trend_max as f32) * 94.0).max(8.0)
                                             } else {
                                                 0.0
                                             };
-                                            let anim_id = ElementId::Name(SharedString::from(
-                                                format!("bar-{}-{idx}", self.anim_epoch),
-                                            ));
+                                            let anim_id = ("bar", self.anim_epoch.wrapping_mul(14) as usize + idx);
                                             div()
                                                 .flex_1()
                                                 .h_full()
@@ -1674,50 +1673,14 @@ impl VoicelessApp {
                     )
                     // Engine breakdown + quick runtime pills
                     .child(
-                        div()
+                        card(p)
                             .flex_1()
                             .min_w(px(250.))
-                            .bg(p.card)
-                            .border_1()
-                            .border_color(p.edge)
-                            .rounded(px(20.))
-                            .p(px(18.))
-                            .flex()
-                            .flex_col()
                             .justify_between()
                             .gap(px(12.))
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .size(px(26.))
-                                                    .rounded(px(9.))
-                                                    .bg(p.card_2)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(Self::render_icon(
-                                                        Assets::CPU,
-                                                        px(14.),
-                                                        p.muted,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child(l.text("引擎", "Engines")),
-                                            ),
-                                    )
+                                column().gap(px(12.))
+                                    .child(Self::heading(Assets::CPU, l.text("引擎", "Engines"), p))
                                     .child({
                                         let slices: Vec<DonutSlice> = s
                                             .providers
@@ -1774,10 +1737,7 @@ impl VoicelessApp {
                                                                                         p.text_2,
                                                                                     )
                                                                                     .child(
-                                                                                        backend_label(
-                                                                                            k,
-                                                                                        )
-                                                                                        .to_owned(),
+                                                                                        l.t(backend_label(k)).to_owned(),
                                                                                     ),
                                                                             ),
                                                                     )
@@ -1805,7 +1765,7 @@ impl VoicelessApp {
                                     .gap(px(6.))
                                     .child(Self::meta_pill(
                                         Assets::CPU,
-                                        backend_label(&self.config.streaming_backend).to_owned(),
+                                        l.t(backend_label(&self.config.streaming_backend)).to_owned(),
                                         p,
                                     ))
                                     .child(Self::meta_pill(
@@ -1818,49 +1778,11 @@ impl VoicelessApp {
             )
             // Row 4: Recent dictations (bounded truncation so text never overflows)
             .child(
-                div()
+                card(p)
                     .w_full()
-                    .min_w_0()
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.edge)
-                    .rounded(px(20.))
-                    .p(px(18.))
-                    .flex()
-                    .flex_col()
                     .gap(px(10.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .size(px(26.))
-                                            .rounded(px(9.))
-                                            .bg(p.card_2)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(Self::render_icon(
-                                                Assets::CLOCK,
-                                                px(14.),
-                                                p.muted,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(14.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(l.text("最近", "Recent")),
-                                    ),
-                            )
+                        Self::heading(Assets::CLOCK, l.text("最近", "Recent"), p)
                             .child(
                                 div()
                                     .id("link-all-history")
@@ -1890,7 +1812,8 @@ impl VoicelessApp {
                             .gap(px(4.))
                             .children(s.recent.iter().take(6).map(|rec| {
                                 let rec_id = rec.id.clone();
-                                let rec_text = rec.final_text.clone();
+                                let text = SharedString::new(rec.final_text.clone());
+                                let preview = recent_line(&text);
                                 let copied = self.copied_id.as_deref() == Some(&rec.id);
                                 div()
                                     .w_full()
@@ -1911,15 +1834,9 @@ impl VoicelessApp {
                                             .flex()
                                             .flex_col()
                                             .gap(px(3.))
-                                            .child(truncated_line(
-                                                rec.final_text.clone(),
-                                                p.text,
-                                            ))
+                                            .child(truncated_line(preview, p.text).debug_selector(|| "recent-preview".into()))
                                             .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(8.))
+                                                actions()
                                                     .font_family(MONO_FONT)
                                                     .text_size(px(11.5))
                                                     .text_color(p.muted)
@@ -1935,33 +1852,23 @@ impl VoicelessApp {
                                                             .text_color(p.accent)
                                                             .font_family(UI_FONT)
                                                             .text_size(px(11.))
+                                                            .flex_shrink_0()
+                                                            .whitespace_nowrap()
+                                                            .debug_selector(|| "recent-backend".into())
                                                             .child(
-                                                                backend_label(&rec.asr_provider)
-                                                                    .to_owned(),
+                                                                l.t(backend_label(&rec.asr_provider)).to_owned(),
                                                             ),
                                                     ),
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!("cp-{}", rec.id)))
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .size(px(30.))
-                                            .rounded_full()
-                                            .hover(|s| s.bg(p.card_hover))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
+                                        Self::icon_button(SharedString::from(format!("cp-{}", rec.id)), p)
+                                            .debug_selector(|| "recent-copy".into())
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |app, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    app.copy_text(
-                                                        rec_id.clone(),
-                                                        rec_text.clone(),
-                                                        cx,
-                                                    );
+                                                    app.copy_text(rec_id.clone(), text.to_string(), cx);
                                                 }),
                                             )
                                             .child(Self::render_icon(
@@ -1994,19 +1901,17 @@ impl VoicelessApp {
             )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_toggle_row(
-        &self,
         id: &'static str,
         label: &'static str,
-        section: &'static str,
-        key: &'static str,
+        path: &'static str,
         checked: bool,
         p: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
+            .debug_selector(|| id.into())
             .tab_index(0)
             .cursor_pointer()
             .px(px(14.))
@@ -2018,7 +1923,7 @@ impl VoicelessApp {
             .items_center()
             .justify_between()
             .on_click(cx.listener(move |app, _, window, cx| {
-                app.edit_setting(&format!("{section}.{key}"), (!checked).into(), window, cx);
+                app.edit_setting(path, (!checked).into(), window, cx);
             }))
             .child(
                 div()
@@ -2060,210 +1965,87 @@ impl VoicelessApp {
             ("wtype", "wtype"),
         ];
 
-        div()
+        let picker = |prefix,
+                      icon,
+                      label,
+                      path: &'static str,
+                      options: [(&'static str, &'static str); 4]| {
+            Self::heading(icon, label, p).child(Self::choices(
+                p,
+                prefix,
+                options,
+                |value| field(path) == value,
+                cx,
+                move |app, value, window, cx| app.edit_setting(path, value.into(), window, cx),
+            ))
+        };
+        let toggles = [
+            (
+                "tg-hist",
+                l.text("保存识别记录", "Save dictation history"),
+                "history.enabled",
+            ),
+            (
+                "tg-audio",
+                l.text("保留录音文件", "Keep recordings"),
+                "history.save_audio",
+            ),
+            (
+                "tg-fillers",
+                l.text("清理语气词", "Remove filler words"),
+                "text.remove_fillers",
+            ),
+            (
+                "tg-period",
+                l.text("去掉句末句号", "Remove trailing periods"),
+                "text.strip_trailing_period",
+            ),
+            (
+                "tg-media",
+                l.text("录音时暂停播放", "Pause playback while recording"),
+                "audio.pause_media",
+            ),
+            (
+                "tg-cues",
+                l.text("开始/结束提示音", "Start and stop sounds"),
+                "audio.cues",
+            ),
+        ];
+        column()
             .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
             .gap(px(16.))
             .child(crate::ui::page_heading(l.text("设置", "Settings"), p))
-            // Engine & Inject pill selectors
             .child(
-                div()
-                    .w_full()
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.edge)
-                    .rounded(px(20.))
-                    .p(px(18.))
-                    .flex()
-                    .flex_col()
+                card(p)
                     .gap(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(Self::render_icon(Assets::CPU, px(15.), p.muted))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(l.text("识别引擎", "Recognition engine")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p(px(3.))
-                                    .rounded_full()
-                                    .bg(p.sidebar)
-                                    .border_1()
-                                    .border_color(p.edge)
-                                    .flex()
-                                    .gap(px(2.))
-                                    .children(backends.into_iter().map(|(val, lbl)| {
-                                        let active = field("asr.streaming_backend") == val;
-                                        div()
-                                            .id(SharedString::from(format!("be-{val}")))
-                                            .cursor_pointer()
-                                            .px(px(11.))
-                                            .py(px(5.))
-                                            .rounded_full()
-                                            .when(active, |d| d.bg(p.card))
-                                            .text_size(px(12.))
-                                            .text_color(if active { p.text } else { p.muted })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |app, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    app.edit_setting(
-                                                        "asr.streaming_backend",
-                                                        val.into(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(lbl)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(Self::render_icon(Assets::KEYBOARD, px(15.), p.muted))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(l.text("上屏方式", "Text delivery")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p(px(3.))
-                                    .rounded_full()
-                                    .bg(p.sidebar)
-                                    .border_1()
-                                    .border_color(p.edge)
-                                    .flex()
-                                    .gap(px(2.))
-                                    .children(injects.into_iter().map(|(val, lbl)| {
-                                        let active = field("inject.prefer") == val;
-                                        div()
-                                            .id(SharedString::from(format!("inj-{val}")))
-                                            .cursor_pointer()
-                                            .px(px(11.))
-                                            .py(px(5.))
-                                            .rounded_full()
-                                            .when(active, |d| d.bg(p.card))
-                                            .text_size(px(12.))
-                                            .text_color(if active { p.text } else { p.muted })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |app, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    app.edit_setting(
-                                                        "inject.prefer",
-                                                        val.into(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(lbl)
-                                    })),
-                            ),
-                    ),
+                    .child(picker(
+                        "be",
+                        Assets::CPU,
+                        l.text("识别引擎", "Recognition engine"),
+                        "asr.streaming_backend",
+                        backends,
+                    ))
+                    .child(picker(
+                        "inj",
+                        Assets::KEYBOARD,
+                        l.text("上屏方式", "Text delivery"),
+                        "inject.prefer",
+                        injects,
+                    )),
             )
-            // Bento toggles
             .child(
-                div()
-                    .w_full()
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.edge)
-                    .rounded(px(20.))
-                    .p(px(18.))
-                    .flex()
-                    .flex_col()
+                card(p)
                     .gap(px(10.))
-                    .child(self.render_toggle_row(
-                        "tg-hist",
-                        l.text("保存识别记录", "Save dictation history"),
-                        "history",
-                        "enabled",
-                        field("history.enabled").as_bool().unwrap_or_default(),
-                        p,
-                        cx,
-                    ))
-                    .child(self.render_toggle_row(
-                        "tg-audio",
-                        l.text("保留录音文件", "Keep recordings"),
-                        "history",
-                        "save_audio",
-                        field("history.save_audio").as_bool().unwrap_or_default(),
-                        p,
-                        cx,
-                    ))
-                    .child(self.render_toggle_row(
-                        "tg-fillers",
-                        l.text("清理语气词", "Remove filler words"),
-                        "text",
-                        "remove_fillers",
-                        field("text.remove_fillers").as_bool().unwrap_or_default(),
-                        p,
-                        cx,
-                    ))
-                    .child(
-                        self.render_toggle_row(
-                            "tg-period",
-                            l.text("去掉句末句号", "Remove trailing periods"),
-                            "text",
-                            "strip_trailing_period",
-                            field("text.strip_trailing_period")
-                                .as_bool()
-                                .unwrap_or_default(),
+                    .children(toggles.into_iter().map(|(id, label, path)| {
+                        Self::render_toggle_row(
+                            id,
+                            label,
+                            path,
+                            field(path).as_bool().unwrap_or_default(),
                             p,
                             cx,
-                        ),
-                    )
-                    .child(self.render_toggle_row(
-                        "tg-media",
-                        l.text("录音时暂停播放", "Pause playback while recording"),
-                        "audio",
-                        "pause_media",
-                        field("audio.pause_media").as_bool().unwrap_or_default(),
-                        p,
-                        cx,
-                    ))
-                    .child(self.render_toggle_row(
-                        "tg-cues",
-                        l.text("开始/结束提示音", "Start and stop sounds"),
-                        "audio",
-                        "cues",
-                        field("audio.cues").as_bool().unwrap_or_default(),
-                        p,
-                        cx,
-                    )),
+                        )
+                    })),
             )
             .child(self.render_settings_status(draft, p, cx))
             .into_any_element()
@@ -2273,11 +2055,14 @@ impl VoicelessApp {
 impl Render for VoicelessApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_mode(self.theme);
-        let compact = window.viewport_size().width < px(680.);
+        let width = window.viewport_size().width;
+        let compact = width < px(680.);
+        let padding = px(if compact { 10. } else { 26. });
+        let available = width - padding * 2. - if compact { px(0.) } else { SIDEBAR_WIDTH };
 
         let content = match self.tab {
             Tab::Overview => self
-                .render_overview(p, window.viewport_size().width, compact, cx)
+                .render_overview(p, width, compact, cx)
                 .into_any_element(),
             Tab::Live => self.render_live(p, cx).into_any_element(),
             Tab::Settings => self.render_settings(p, cx).into_any_element(),
@@ -2314,22 +2099,11 @@ impl Render for VoicelessApp {
                             .min_w_0()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .px(px(if compact { 10. } else { 26. }))
+                            .px(padding)
                             .py(px(22.))
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .debug_selector(|| "page-column".into())
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .max_w(px(1080.))
-                                    .mx_auto()
-                                    .child(content),
-                            ),
+                            .child(crate::ui::page_column(available).child(content)),
                     ),
             )
             .children(self.render_navigation_overlay(p, cx))
@@ -2384,8 +2158,8 @@ fn open_dashboard(
     cx: &mut App,
     initial_tab: Tab,
     initial_theme: ThemeMode,
-    daemon_state: String,
     tray: TrayBridge,
+    bus: tokio::sync::watch::Sender<bool>,
 ) -> Option<gpui::WindowHandle<VoicelessApp>> {
     let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
     cx.open_window(
@@ -2399,8 +2173,7 @@ fn open_dashboard(
             ..Default::default()
         },
         |window, cx| {
-            let entity =
-                cx.new(|cx| VoicelessApp::new(initial_tab, initial_theme, daemon_state, tray, cx));
+            let entity = cx.new(|cx| VoicelessApp::new(initial_tab, initial_theme, tray, bus, cx));
             let handle = entity.read(cx).focus_handle.clone();
             window.focus(&handle);
             entity
@@ -2415,12 +2188,12 @@ pub(crate) fn run() {
         std::process::exit(control::run_cli(&args[pos + 1..]));
     }
     if args.iter().any(|a| a == "--summary-json") {
-        let client = api::client::connect().ok().flatten();
-        let (stats, source) = stats::load_stats(client.as_ref(), 182, 15);
         let cfg = load_config();
+        let client = api::client::connect_with_config(&cfg).ok().flatten();
+        let (stats, source) = stats::load_stats(client.as_ref(), 182, 15);
         let status = client
             .as_ref()
-            .and_then(|client| client.get("/api/status").ok());
+            .and_then(|client| client.get::<serde_json::Value>("/api/status").ok());
         let state = status
             .as_ref()
             .and_then(|status| status["state"].as_str())
@@ -2481,19 +2254,10 @@ pub(crate) fn run() {
     let start_in_tray = std::env::args().any(|a| a == "--tray");
     let initial_tab = parse_cli_tab();
     let initial_theme = parse_cli_theme();
-    let init_stats = load_stats(182, 6);
-    let init_cfg = load_config();
-    let init_state = data::query_initial_daemon_state();
-    let (tray_bridge, tray_rx) = spawn_tray(TrayState::from_snapshot(
-        init_state.clone(),
-        init_cfg.streaming_backend.clone(),
-        None,
-        &init_stats,
-    ));
-
-    let (bg_ev_tx, bg_ev_rx) = mpsc::channel::<DaemonEvent>();
+    let wake = Arc::new(Notify::new());
+    let (tray_bridge, tray_rx) = spawn_tray(&wake);
+    let (bg_ev_tx, bg_ev_rx) = inbox::channel(&wake);
     let watcher = spawn_daemon_bridge(bg_ev_tx);
-    let shared_state = Rc::new(RefCell::new(init_state));
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let portal_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -2506,63 +2270,90 @@ pub(crate) fn run() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             crate::ui::input::register_keybindings(cx);
-            let active_window: Rc<RefCell<Option<gpui::WindowHandle<VoicelessApp>>>> =
-                Rc::new(RefCell::new(None));
-
-            if !start_in_tray {
-                let win = open_dashboard(
-                    cx,
-                    initial_tab,
-                    initial_theme,
-                    shared_state.borrow().clone(),
-                    tray_bridge.clone(),
-                );
-                *active_window.borrow_mut() = win;
-            }
-
-            let win_ref = active_window.clone();
-            let state_ref = shared_state.clone();
-            let tray_ref = tray_bridge.clone();
-
+            let open = {
+                let tray = tray_bridge.clone();
+                move |cx: &mut App, tab| {
+                    open_dashboard(cx, tab, initial_theme, tray.clone(), watcher.clone())
+                }
+            };
+            let window = if start_in_tray {
+                None
+            } else {
+                open(cx, initial_tab)
+            };
+            let win_ref = Rc::new(RefCell::new(window));
             cx.spawn(async move |cx| {
-                let _watcher = watcher;
-                let mut paused = None;
+                let mut refresh = StatsRefresh {
+                    pending: window.is_none(),
+                    running: false,
+                };
+                let (loaded_tx, loaded_rx) = inbox::channel::<(StatsSnapshot, String)>(&wake);
+                wake.notify_one();
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(60))
-                        .await;
+                    wake.notified().await;
 
-                    let mut refresh_tray = false;
-                    while let Ok(ev) = bg_ev_rx.try_recv() {
-                        match ev {
-                            DaemonEvent::Connected(s) | DaemonEvent::State { state: s, .. } => {
-                                *state_ref.borrow_mut() = s;
-                                refresh_tray = true;
+                    // One D-Bus subscription serves the open window or the tray alone.
+                    let mut events = bg_ev_rx.try_iter().peekable();
+                    let current = *win_ref.borrow();
+                    if events.peek().is_some()
+                        && let Some(window) = current
+                    {
+                        let delivered = window.update(cx, |app, _, cx| {
+                            if app.runtime.borrow().status.is_some() {
+                                // Discard signals queued before the console snapshot arrived.
+                                events.by_ref().for_each(drop);
+                                return;
                             }
-                            DaemonEvent::Disconnected => {
-                                *state_ref.borrow_mut() = "down".to_owned();
-                                paused = None;
-                                refresh_tray = true;
+                            for event in events.by_ref() {
+                                app.handle_daemon_event(event);
                             }
-                            DaemonEvent::Paused(next) => {
-                                paused = Some(next);
-                                refresh_tray = true;
+                            cx.notify();
+                        });
+                        if delivered.is_err() {
+                            *win_ref.borrow_mut() = None;
+                            refresh.pending = true;
+                        }
+                    }
+                    for event in events {
+                        refresh.pending |= matches!(event, DaemonEvent::Connected(_));
+                        match event {
+                            DaemonEvent::Connected(state) | DaemonEvent::State { state, .. } => {
+                                tray_bridge.send_modify(|tray| tray.daemon_state = state);
                             }
-                            DaemonEvent::SessionDone => {
-                                refresh_tray = true;
-                            }
+                            DaemonEvent::Disconnected => tray_bridge.send_modify(|tray| {
+                                tray.daemon_state = "down".to_owned();
+                                tray.paused = None;
+                            }),
+                            DaemonEvent::Paused { paused } => tray_bridge.send_modify(|tray| {
+                                tray.paused = Some(paused);
+                            }),
+                            DaemonEvent::SessionDone {} => refresh.pending = true,
                             _ => {}
                         }
                     }
-                    if refresh_tray {
-                        let stats = load_stats(182, 6);
-                        let cfg = load_config();
-                        tray_ref.update(TrayState::from_snapshot(
-                            state_ref.borrow().clone(),
-                            cfg.streaming_backend,
-                            paused,
-                            &stats,
-                        ));
+                    if let Ok((stats, backend)) = loaded_rx.try_recv()
+                        && refresh.finish()
+                        && win_ref.borrow().is_none()
+                    {
+                        tray_bridge.send_modify(|tray| {
+                            *tray = TrayState::from_snapshot(
+                                tray.daemon_state.clone(),
+                                backend,
+                                tray.paused,
+                                &stats,
+                            );
+                        });
+                    }
+                    if win_ref.borrow().is_none() && refresh.begin() {
+                        let tx = loaded_tx.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = tx.send((
+                                    data::load_tray_stats(),
+                                    load_config().streaming_backend,
+                                ));
+                            })
+                            .detach();
                     }
 
                     while let Ok(action) = tray_rx.try_recv() {
@@ -2607,14 +2398,7 @@ pub(crate) fn run() {
                                         return;
                                     }
                                 }
-                                let win = open_dashboard(
-                                    cx,
-                                    Tab::Overview,
-                                    initial_theme,
-                                    state_ref.borrow().clone(),
-                                    tray_ref.clone(),
-                                );
-                                *win_ref.borrow_mut() = win;
+                                *win_ref.borrow_mut() = open(cx, Tab::Overview);
                             }
                             TrayAction::OpenOverview
                             | TrayAction::OpenLive
@@ -2636,14 +2420,7 @@ pub(crate) fn run() {
                                         return;
                                     }
                                 }
-                                let win = open_dashboard(
-                                    cx,
-                                    target,
-                                    initial_theme,
-                                    state_ref.borrow().clone(),
-                                    tray_ref.clone(),
-                                );
-                                *win_ref.borrow_mut() = win;
+                                *win_ref.borrow_mut() = open(cx, target);
                             }
                         });
                     }
@@ -2656,14 +2433,14 @@ pub(crate) fn run() {
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+    use crate::data::DailyBucket;
     use gpui::{
         Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext,
         point,
     };
 
     pub(super) fn test_app(cx: &mut Context<VoicelessApp>) -> VoicelessApp {
-        let (tray_tx, _tray_rx) = mpsc::channel::<TrayState>();
-        let tray = TrayBridge::for_test(tray_tx);
+        let (tray, _) = tokio::sync::watch::channel(TrayState::default());
         let stats = StatsSnapshot {
             total_records: 42,
             total_chars: 12_345,
@@ -2703,7 +2480,7 @@ mod e2e_tests {
                 id: "rec-1".to_owned(),
                 created_at: "2026-12-06T00:15:00Z".to_owned(),
                 duration_seconds: 12.0,
-                final_text: "这是一条用于端到端回归测试的语音转写记录".to_owned(),
+                final_text: "这是一条用于端到端回归测试的语音转写记录".into(),
                 character_count: 20,
                 processing_mode: "quick".to_owned(),
                 asr_provider: "cloud-realtime".to_owned(),
@@ -2713,6 +2490,7 @@ mod e2e_tests {
             focus_handle: cx.focus_handle(),
             tab: Tab::Overview,
             theme: ThemeMode::Dark,
+            activity: Activity::new(&stats, 182, OffsetDateTime::now_utc().date()),
             stats,
             language: Language::Chinese,
             reduced_motion: false,
@@ -2722,25 +2500,18 @@ mod e2e_tests {
             hotkeys: hotkey::HotkeyPage::new(cx),
             config: ConfigSnapshot {
                 streaming_backend: "cloud-realtime".to_owned(),
-                local_model: "qwen3-asr-1.7b-gguf".to_owned(),
                 hotkey: "SCROLLLOCK".to_owned(),
-                inject_prefer: "fcitx5".to_owned(),
-                save_history: true,
-                save_audio: false,
-                remove_fillers: true,
-                strip_trailing_period: false,
-                pause_media: false,
-                cues: true,
+                ..Default::default()
             },
             window_days: 182,
-            stats_source: StatsSource::History,
-            stats_requested: 0,
-            refresh_stats: false,
+            stats_source: Some(StatsSource::History),
+            refresh: StatsRefresh::default(),
+            wake: Arc::default(),
             console: None,
             selected_date: None,
             daemon_state: "idle".to_owned(),
             daemon_mode: "quick".to_owned(),
-            runtime: runtime::RuntimeState::default(),
+            runtime: Default::default(),
             bus_paused: None,
             live_details: live::LiveDetails::default(),
             settings: settings::Settings {
@@ -2749,14 +2520,439 @@ mod e2e_tests {
             },
             level: 0.0,
             level_bars: [0.0; 16],
-            confirmed_text: String::new(),
-            partial_text: String::new(),
+            transcript: Default::default(),
             live_note: String::new(),
             copied_id: None,
             toast: None,
             anim_epoch: 1,
             tray,
         }
+    }
+
+    #[test]
+    fn activity_aligns_sparse_days_and_excludes_out_of_range_counts() {
+        let today = time::Date::from_calendar_date(2026, time::Month::January, 1).unwrap();
+        let bucket = |ago, characters| DailyBucket {
+            date: format_ymd(today - TimeDuration::days(ago)),
+            records: 1,
+            characters,
+            duration_seconds: 1.,
+            manual_chars: 0,
+            manual_ime_chars: 0,
+            manual_direct_chars: 0,
+        };
+        let stats = StatsSnapshot {
+            daily: vec![
+                bucket(0, 100),
+                bucket(90, 200),
+                bucket(89, 25),
+                bucket(2, 53),
+            ],
+            ..Default::default()
+        };
+        let activity = Activity::new(&stats, 90, today);
+        assert_eq!((activity.chars, activity.records), (178, 3));
+        assert_eq!(activity.level(0), 1);
+        assert_eq!(activity.level(87), 3);
+        assert_eq!(activity.level(88), 0);
+        assert_eq!(activity.level(89), 4);
+    }
+
+    #[gpui::test]
+    async fn range_changes_coalesce_and_discard_the_old_snapshot(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| test_app(cx));
+        view.update(cx, |app, _| {
+            use futures_util::FutureExt;
+            app.reload_data();
+            assert!(app.wake.notified().now_or_never().is_some());
+            assert!(app.refresh.begin());
+            // The first response has the right period again but predates the latest request.
+            for days in [90, 365, 182] {
+                app.window_days = days;
+                app.reload_data();
+                assert!(!app.refresh.begin());
+            }
+            assert!(app.wake.notified().now_or_never().is_some());
+            let response = |total_chars| StatsSnapshot {
+                total_chars,
+                ..Default::default()
+            };
+            app.accept_stats(
+                response(10),
+                StatsSource::History,
+                ConfigSnapshot::default(),
+            );
+            assert_eq!(app.stats.total_chars, 12_345);
+            assert_eq!(app.config.streaming_backend, "cloud-realtime");
+            assert!(app.wake.notified().now_or_never().is_some());
+            assert!(app.refresh.begin());
+            app.accept_stats(
+                response(20),
+                StatsSource::Runtime,
+                ConfigSnapshot::default(),
+            );
+            assert_eq!(app.stats.total_chars, 20);
+            assert_eq!(app.tray.borrow().total_chars, 20);
+            assert!(!app.refresh.begin());
+        });
+    }
+
+    pub(super) fn connected_page(
+        tab: Tab,
+        cx: &mut Context<VoicelessApp>,
+        fake: Arc<api::fake::FakeConsole>,
+    ) -> VoicelessApp {
+        let mut app = test_app(cx);
+        app.tab = tab;
+        app.console = Some(ConsoleClient::new(
+            api::client::Endpoint {
+                base: "http://127.0.0.1:8790".into(),
+                token: "test".into(),
+            },
+            fake,
+        ));
+        app.handle_runtime_message(practice_snapshot("old", true), cx);
+        app.handle_runtime_message(practice_level("old", 2, 0.6), cx);
+        app
+    }
+
+    fn practice_snapshot(id: &str, recording: bool) -> FeedMsg {
+        FeedMsg::Line(serde_json::json!({"type":"snapshot", "status": {
+            "runtime_id":id,"event_sequence":1,"mode":"quick","paused":false,"configured":true,
+            "state": if recording {"recording"} else {"idle"}, "backend":"local-offline",
+            "session_id":recording.then_some(4),"session":recording.then(||serde_json::json!({"id":4,"practice":true,"phase":"recording"})),
+            "engine":{"loaded":true},"hotkey":{},"config_apply":{"state":"applied","active_revision":"first"},"last_session":null
+        }}))
+    }
+
+    fn practice_level(id: &str, sequence: u64, rms: f32) -> FeedMsg {
+        FeedMsg::Line(
+            serde_json::json!({"type":"level", "runtime_id":id,"session_id":4,"event_sequence":sequence,"rms":rms}),
+        )
+    }
+
+    #[gpui::test]
+    fn settings_follow_the_window_console_and_isolate_edits(cx: &mut TestAppContext) {
+        use api::fake::{Answer, FakeConsole};
+        use serde_json::json;
+        let fake = Arc::new(FakeConsole::new(
+            [
+                (
+                    "GET http://127.0.0.1:8790/api/config",
+                    Answer::Json(
+                        200,
+                        json!({"revision":"r1","history":{"enabled":false},"text":{"hotwords":["Voiceless"]}}),
+                    ),
+                ),
+                (
+                    "PUT http://127.0.0.1:8790/api/config",
+                    Answer::Json(
+                        200,
+                        json!({"ok":true,"revision":"r2","restart_engine":false,"config":{"history":{"enabled":true}}}),
+                    ),
+                ),
+                (
+                    "GET http://127.0.0.1:8791/api/config",
+                    Answer::Json(
+                        200,
+                        json!({"revision":"r1","history":{"enabled":true},"text":{"hotwords":["Changed"]}}),
+                    ),
+                ),
+            ],
+            [],
+        ));
+        let (app, cx) = cx.add_window_view(|_, cx| {
+            let mut app = connected_page(Tab::Overview, cx, fake.clone());
+            app.settings = Default::default();
+            app.language = Language::English;
+            app
+        });
+        cx.simulate_resize(size(px(1180.), px(1060.)));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, id| {
+            let bounds = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx, "nav-label-Settings");
+        let first = app.update(cx, |app, cx| {
+            let first = app
+                .settings
+                .draft
+                .take()
+                .expect("load settings from window console");
+            app.load_settings(cx);
+            first
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            let second = app.settings.draft.as_ref().unwrap();
+            assert!(
+                std::ptr::eq(
+                    first.value("text.hotwords").unwrap(),
+                    second.value("text.hotwords").unwrap()
+                ),
+                "retained duplicate vocabulary"
+            );
+        });
+        click(cx, "tg-hist");
+        click(cx, "settings-save");
+        app.update(cx, |app, cx| {
+            let saved = app.settings.draft.as_ref().unwrap();
+            assert_eq!(saved.revision(), "r2");
+            assert_eq!(saved.value("history.enabled"), Some(&json!(true)));
+            app.console
+                .as_ref()
+                .unwrap()
+                .set_endpoint(Some(Arc::new(api::client::Endpoint {
+                    base: "http://127.0.0.1:8791".into(),
+                    token: "test".into(),
+                })));
+            app.load_settings(cx);
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.settings.draft.as_ref().unwrap().value("text.hotwords"),
+                Some(&json!(["Changed"]))
+            )
+        });
+        assert_eq!(first.value("history.enabled"), Some(&json!(false)));
+        assert_eq!(first.value("text.hotwords"), Some(&json!(["Voiceless"])));
+    }
+
+    #[gpui::test]
+    fn media_refresh_follows_the_selected_tab(cx: &mut TestAppContext) {
+        let fake = Arc::new(api::fake::FakeConsole::new(
+            [
+                (
+                    "GET http://127.0.0.1:8790/api/meetings",
+                    api::fake::Answer::Json(
+                        200,
+                        serde_json::json!({"runtime_id":"old", "data_location":"meetings", "meetings":[{
+                            "id":"meeting-a", "state":"recording", "started_at":"today", "data_location":"meetings/a", "tracks":[],"actions":[]
+                        }]}),
+                    ),
+                ),
+                (
+                    "GET http://127.0.0.1:8790/api/meetings/review",
+                    api::fake::Answer::Json(
+                        200,
+                        serde_json::json!([{"id":"m1","started_at":"today"}]),
+                    ),
+                ),
+                (
+                    "GET http://127.0.0.1:8790/api/meetings/m1/review",
+                    api::fake::Answer::Json(
+                        200,
+                        serde_json::json!({
+                            "review":{"title":"Saved title","revision":7,"sources":[],"paragraphs":[]},
+                            "jobs":[],"tracks":[{"kind":"microphone","label":"Input","path":"sample.wav"}],"data_location":"meetings/m1"
+                        }),
+                    ),
+                ),
+            ],
+            [],
+        ));
+        let (app, cx) = cx.add_window_view(|_, cx| {
+            let mut app = connected_page(Tab::Jobs, cx, fake.clone());
+            app.language = Language::English;
+            app
+        });
+        cx.simulate_resize(size(px(1180.), px(980.)));
+        cx.run_until_parked();
+        let visit = |cx: &mut VisualTestContext, id, tab| {
+            let bounds = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(app.read_with(cx, |app, _| app.tab), tab);
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(1250));
+            cx.run_until_parked();
+        };
+        let reads = |path: &str| fake.seen().iter().filter(|r| r.url.ends_with(path)).count();
+        assert_eq!(reads("/api/jobs"), 1);
+        wait(cx);
+        assert_eq!(reads("/api/jobs"), 2);
+        visit(cx, "nav-label-Meeting capture", Tab::Meetings);
+        assert_eq!(reads("/api/meetings"), 1);
+        assert!(
+            cx.debug_bounds("meeting-card-meeting-a").is_some(),
+            "discarded the first matching meeting response"
+        );
+        wait(cx);
+        assert_eq!(reads("/api/jobs"), 2, "left File transcription");
+        assert_eq!(reads("/api/meetings"), 2);
+        visit(cx, "nav-label-Meeting review", Tab::Review);
+        wait(cx);
+        assert_eq!(reads("/api/meetings"), 2, "left Meeting capture");
+        wait(cx);
+        wait(cx);
+        assert_eq!(
+            reads("/api/meetings/review"),
+            2,
+            "pending review refreshes while visible"
+        );
+        visit(cx, "nav-label-File transcription", Tab::Jobs);
+        assert_eq!(reads("/api/jobs"), 3, "refresh immediately on return");
+        wait(cx);
+        assert_eq!(reads("/api/jobs"), 4, "only one active timer");
+        visit(cx, "nav-label-Meeting review", Tab::Review);
+        assert_eq!(reads("/api/meetings/review"), 3);
+        visit(cx, "nav-label-Meeting capture", Tab::Meetings);
+        assert_eq!(reads("/api/meetings"), 3);
+        wait(cx);
+        wait(cx);
+        wait(cx);
+        assert_eq!(reads("/api/meetings/review"), 3, "left Meeting review");
+    }
+
+    #[gpui::test]
+    fn first_phrase_opens_with_the_current_level_and_follows_reconnect(cx: &mut TestAppContext) {
+        let (app, cx) = cx.add_window_view(|_, cx| connected_page(Tab::Setup, cx, Arc::default()));
+        cx.simulate_resize(size(px(1180.), px(1040.)));
+        cx.run_until_parked();
+        let level = |cx: &mut VisualTestContext| {
+            let meter = cx.debug_bounds("setup-microphone-level").unwrap();
+            let fill = cx.debug_bounds("setup-microphone-level-fill").unwrap();
+            f32::from(fill.size.width) / f32::from(meter.size.width)
+        };
+        assert!(cx.debug_bounds("setup-stop").is_some());
+        assert!(
+            (level(cx) - 0.6).abs() < 0.01,
+            "first frame was {}",
+            level(cx)
+        );
+        let send = |cx: &mut VisualTestContext, msg| {
+            app.update(cx, |app, cx| {
+                app.handle_runtime_message(msg, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        send(
+            cx,
+            FeedMsg::Disconnected {
+                error: "closed".into(),
+            },
+        );
+        assert_eq!(level(cx), 0.);
+        send(cx, practice_snapshot("next", true));
+        send(cx, practice_level("next", 2, 0.4));
+        send(cx, practice_level("old", 3, 0.9));
+        assert!((level(cx) - 0.4).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    fn opening_engine_with_an_active_revision_fetches_the_catalog_once(cx: &mut TestAppContext) {
+        let fake = Arc::new(api::fake::FakeConsole::default());
+        let (_, cx) = cx.add_window_view(|_, cx| connected_page(Tab::Engine, cx, fake.clone()));
+        cx.run_until_parked();
+        assert_eq!(
+            fake.seen()
+                .iter()
+                .filter(|r| r.url.ends_with("/api/models"))
+                .count(),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn live_transcript_falls_back_to_authoritative_text_and_clears_on_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        use serde_json::json;
+        let (view, cx) = cx.add_window_view(|_, cx| test_app(cx));
+        view.update(cx, |app, cx| {
+            app.handle_runtime_message(practice_snapshot("live", true), cx);
+            for (sequence, transcript, confirmed, partial) in [
+                (2, json!({"authoritative_text":"听写"}), "听写", ""),
+                (3, json!({"confirmed_segments":["听", "写"],"partial_text":"中","authoritative_text":"听写中"}), "听写", "中"),
+                (4, json!({"confirmed_segments":["听写"],"partial_text":"中","is_final":true}), "听写中", ""),
+            ] {
+                app.handle_runtime_message(FeedMsg::Line(json!({
+                    "type":"transcript", "runtime_id":"live", "session_id":4,
+                    "event_sequence":sequence, "transcript":transcript
+                })), cx);
+                assert_eq!(app.transcript.confirmed.as_ref(), confirmed);
+                assert_eq!(app.transcript.partial.as_ref(), partial);
+            }
+            app.handle_runtime_message(FeedMsg::Line(json!({
+                "type":"cancelled", "runtime_id":"live", "session_id":4, "event_sequence":5
+            })), cx);
+            assert!(app.transcript.confirmed.is_empty() && app.transcript.partial.is_empty());
+            let final_text = serde_json::from_value(json!({
+                "confirmed_segments": ["old"], "partial_text":" tail",
+                "authoritative_text":"final", "is_final":true
+            })).unwrap();
+            app.handle_daemon_event(DaemonEvent::Transcript { transcript: final_text });
+            assert_eq!(app.transcript.confirmed.as_ref(), "final");
+            assert!(app.transcript.partial.is_empty());
+            app.handle_daemon_event(DaemonEvent::Cancelled);
+            assert!(app.transcript.confirmed.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn live_notices_follow_the_active_stream_and_session(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| test_app(cx));
+        let notice = |runtime, session, sequence, kind, message| {
+            FeedMsg::Line(serde_json::json!({
+                "runtime_id":runtime, "session_id":session, "event_sequence":sequence,
+                "type":kind, "message":message
+            }))
+        };
+        view.update(cx, |app, cx| {
+            app.handle_runtime_message(practice_snapshot("new", true), cx);
+            app.handle_runtime_message(notice("new", 4, 3, "warning", "Input changed"), cx);
+            assert_eq!(app.live_note, "Input changed");
+            for event in [
+                notice("new", 4, 2, "warning", "stale"),
+                notice("old", 4, 4, "error", "old daemon"),
+                notice("new", 2, 5, "warning", "old session"),
+            ] {
+                app.handle_runtime_message(event, cx);
+                assert_eq!(app.live_note, "Input changed");
+            }
+            app.handle_runtime_message(notice("new", 4, 6, "error", "Input failed"), cx);
+            assert_eq!(app.live_note, "Input failed");
+            app.handle_runtime_message(
+                FeedMsg::Disconnected {
+                    error: "closed".into(),
+                },
+                cx,
+            );
+            assert_eq!(app.live_note, "closed");
+            app.handle_daemon_event(DaemonEvent::Connected("recording".into()));
+            assert_ne!(app.live_note, "closed");
+            app.handle_daemon_event(DaemonEvent::Message {
+                message: "Bus warning".into(),
+            });
+            app.handle_daemon_event(DaemonEvent::Connected("recording".into()));
+            assert_eq!(app.live_note, "Bus warning");
+            app.language = Language::English;
+            for (wire, expected) in [
+                (r#"{"type":"state","state":"recording"}"#, "Listening…"),
+                (
+                    r#"{"type":"transcript","transcript":{"is_final":true}}"#,
+                    "Recognition complete",
+                ),
+                (
+                    r#"{"type":"finalized","injection":{"ok":true,"method":"Clipboard"}}"#,
+                    "Typed · Clipboard",
+                ),
+                (
+                    r#"{"type":"finalized","injection":{"ok":false,"method":"Clipboard"}}"#,
+                    "Typing failed · Clipboard",
+                ),
+            ] {
+                app.handle_daemon_event(serde_json::from_str(wire).unwrap());
+                assert_eq!(app.live_note, expected);
+            }
+            app.handle_runtime_message(practice_snapshot("reconnected", true), cx);
+            assert_eq!(app.live_note, "Listening…");
+        });
     }
 
     #[gpui::test]
@@ -2776,18 +2972,27 @@ mod e2e_tests {
                     }
                 }))
             };
-            app.handle_runtime_message(snapshot("old", 70, "recording", false));
+            app.handle_runtime_message(snapshot("old", 70, "recording", false), cx);
             assert_eq!(app.state_display(), ("聆听中", true));
-            app.handle_runtime_message(api::events::FeedMsg::Disconnected {
-                error: "closed".into(),
-            });
+            app.handle_runtime_message(
+                api::events::FeedMsg::Disconnected {
+                    error: "closed".into(),
+                },
+                cx,
+            );
             assert_eq!(app.state_display(), ("离线", false));
-            app.handle_runtime_message(snapshot("new", 0, "idle", true));
-            app.handle_runtime_message(api::events::FeedMsg::Line(json!({
-                "type": "state", "runtime_id": "old", "event_sequence": 71,
-                "state": "recording", "session_id": 4
-            })));
+            let palette = Palette::for_mode(ThemeMode::Dark);
+            assert_eq!(app.state_color(palette), palette.err);
+            app.handle_runtime_message(snapshot("new", 0, "idle", true), cx);
+            app.handle_runtime_message(
+                api::events::FeedMsg::Line(json!({
+                    "type": "state", "runtime_id": "old", "event_sequence": 71,
+                    "state": "recording", "session_id": 4
+                })),
+                cx,
+            );
             assert_eq!(app.state_display(), ("已暂停", true));
+            assert_eq!(app.state_color(palette), palette.amber);
             cx.notify();
         });
     }
@@ -2797,7 +3002,7 @@ mod e2e_tests {
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut app = test_app(cx);
             app.tab = Tab::Live;
-            app.runtime.status = Some(runtime::Status {
+            app.runtime.borrow_mut().status = Some(runtime::Status {
                 paused: true,
                 ..Default::default()
             });
@@ -2850,9 +3055,46 @@ mod e2e_tests {
     }
 
     #[gpui::test]
+    fn history_export_controls_fit_after_resizing(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let mut app = test_app(cx);
+            app.tab = Tab::History;
+            app.language = Language::English;
+            app.console = Some(ConsoleClient::new(
+                api::client::Endpoint {
+                    base: "http://127.0.0.1:8790".into(),
+                    token: "test".into(),
+                },
+                Arc::new(api::fake::FakeConsole::default()),
+            ));
+            app
+        });
+        cx.simulate_resize(size(px(1180.), px(860.)));
+        cx.run_until_parked();
+        let export = cx.debug_bounds("open-export").unwrap();
+        assert!(
+            export.size.height < px(40.) && export.bottom() <= px(860.),
+            "{export:?}"
+        );
+        cx.simulate_click(export.center(), Modifiers::default());
+        for width in [390., 1180.] {
+            cx.simulate_resize(size(px(width), px(780.)));
+            cx.run_until_parked();
+            let audio = cx.debug_bounds("export-with-audio").unwrap();
+            assert!(
+                audio.size.height < px(40.)
+                    && audio.right() <= px(width)
+                    && audio.bottom() <= px(780.),
+                "{audio:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn overview_fits_a_390_pixel_window_in_english(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let mut app = test_app(cx);
+            app.stats.recent[0].asr_provider = "local-streaming".into();
             app.language = Language::English;
             app.reduced_motion = true;
             window.focus(&app.focus_handle);
@@ -2864,6 +3106,12 @@ mod e2e_tests {
         let card = cx.debug_bounds("kpi-today").unwrap();
         assert!(page.right() <= px(390.));
         assert!(card.left() >= page.left() && card.right() <= page.right());
+        let provider = cx.debug_bounds("recent-backend").unwrap();
+        assert!(
+            provider.size.height <= px(24.),
+            "wrapped backend label {provider:?}"
+        );
+        assert!(provider.left() >= page.left() && provider.right() <= page.right());
         assert!(cx.debug_bounds("nav-label-Overview").is_none());
     }
 
@@ -2872,7 +3120,7 @@ mod e2e_tests {
         let (_, cx) = cx.add_window_view(|_, cx| {
             let mut app = test_app(cx);
             app.tab = Tab::Live;
-            app.runtime.status = Some(runtime::Status {
+            app.runtime.borrow_mut().status = Some(runtime::Status {
                 backend: "local-offline".into(),
                 session: Some(runtime::Session {
                     devices: serde_json::json!({"primary": {"api": "vulkan"}}),
@@ -2969,11 +3217,13 @@ mod e2e_tests {
 
     /// The nesting a recent row uses: a `flex_1` + `min_w_0` column next to a
     /// fixed-size button, with the truncating label inside the column.
-    struct TruncationProbe;
+    struct TruncationProbe(gpui::TextLayout);
 
     impl Render for TruncationProbe {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let palette = Palette::for_mode(ThemeMode::Dark);
+            let text = gpui::StyledText::new("如果只写整数，整体的进程数就可能会大一些；如果填小数，用外层包不就解决了？ A LONG ENGLISH TRANSCRIPT ".repeat(5));
+            self.0 = text.layout().clone();
             div()
                 .size_full()
                 .flex()
@@ -2989,11 +3239,8 @@ mod e2e_tests {
                         .flex_col()
                         .items_start()
                         .child(
-                            truncated_line(
-                                "如果只写整数，整体的进程数就可能会大一些；如果填小数，用外层包不就解决了？".to_owned(),
-                                palette.text,
-                            )
-                            .debug_selector(|| "truncated-probe".into()),
+                            truncated_line(text, palette.text)
+                                .debug_selector(|| "truncated-probe".into()),
                         ),
                 )
                 .child(div().flex_shrink_0().size(px(30.)))
@@ -3004,7 +3251,7 @@ mod e2e_tests {
     async fn truncated_line_lays_out_again_once_the_flex_column_gets_width(
         cx: &mut TestAppContext,
     ) {
-        let (_, cx) = cx.add_window_view(|_, _| TruncationProbe);
+        let (view, cx) = cx.add_window_view(|_, _| TruncationProbe(Default::default()));
         let cx: &mut VisualTestContext = cx;
         cx.simulate_resize(size(px(600.), px(40.)));
         cx.run_until_parked();
@@ -3015,6 +3262,63 @@ mod e2e_tests {
         assert!(
             probe.size.width > px(200.),
             "the label is only {probe:?}: it shows nothing but the ellipsis"
+        );
+        let text = view.read_with(cx, |view, _| {
+            let line = view.0.line_layout_for_index(0).unwrap();
+            assert!(line.unwrapped_layout.width <= probe.size.width);
+            view.0.text()
+        });
+        assert!(text.starts_with("如果") && text.ends_with('…'), "{text}");
+        cx.simulate_resize(size(px(310.), px(40.)));
+        cx.run_until_parked();
+        let narrow = view.read_with(cx, |view, _| view.0.text());
+        assert!(
+            narrow.ends_with('…') && narrow.len() < text.len(),
+            "{narrow}"
+        );
+    }
+
+    #[test]
+    fn recent_lines_skip_leading_breaks_and_keep_complete_graphemes() {
+        let prefix = format!("{}a\u{301}", "文".repeat(239));
+        assert_eq!(
+            recent_line(&"\r\n\nFirst\r\nSecond".into()).as_ref(),
+            "First…"
+        );
+        assert_eq!(recent_line(&"\nFirst".into()).as_ref(), "First");
+        assert_eq!(recent_line(&"\r\n".into()).as_ref(), "…");
+        assert_eq!(recent_line(&"".into()).as_ref(), "");
+        assert_eq!(recent_line(&prefix.clone().into()).as_ref(), prefix);
+        for tail in ["next", "\r\nnext"] {
+            let text = format!("{prefix}{tail}").into();
+            assert_eq!(recent_line(&text).as_ref(), format!("{prefix}…"));
+        }
+    }
+
+    #[gpui::test]
+    async fn copying_a_recent_preview_preserves_the_entire_transcript(cx: &mut TestAppContext) {
+        let original = "\r\n".to_owned() + &"LONG TRANSCRIPT 听写内容 ".repeat(40) + "\n最后一行";
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = test_app(cx);
+            app.stats.recent[0].final_text = original.clone().into();
+            app
+        });
+        cx.simulate_resize(size(px(940.), px(1700.)));
+        cx.run_until_parked();
+        let copy = cx.debug_bounds("recent-copy").unwrap();
+        cx.simulate_click(copy.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard().unwrap().text(), Some(original));
+        let line = cx.debug_bounds("recent-preview").unwrap();
+        assert!(line.right() < copy.left());
+        view.update(cx, |app, cx| {
+            app.stats.recent[0].final_text = "第一行\r\n第二行".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("recent-preview").unwrap().size.height,
+            line.size.height
         );
     }
 
@@ -3171,7 +3475,7 @@ mod e2e_tests {
             id: "rec-1".to_owned(),
             created_at: "2026-12-08T01:00:00Z".to_owned(),
             duration_seconds: 10.0,
-            final_text: "测试语音输入".to_owned(),
+            final_text: "测试语音输入".into(),
             character_count: 6,
             processing_mode: "quick".to_owned(),
             asr_provider: "local-offline".to_owned(),
@@ -3222,13 +3526,8 @@ mod e2e_tests {
             }],
             ..Default::default()
         };
-        data::merge_typing_stats(
-            &mut stats,
-            &parsed,
-            OffsetDateTime::now_utc()
-                .to_offset(local_utc_offset())
-                .date(),
-        );
+        let today = data::parse_ymd(&today_str).unwrap();
+        data::merge_typing_stats(&mut stats, parsed, today, today);
         assert_eq!(stats.manual_today_chars, 1000);
         assert_eq!(stats.manual_today_ime, 800);
         assert_eq!(stats.manual_today_direct, 200);

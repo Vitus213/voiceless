@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{VoicelessApp, config::ConfigDraft};
 use crate::{
-    api::client::{ApiError, ConsoleClient},
+    api::client::ConsoleClient,
     theme::Palette,
     ui::{TextChanged, TextInput, button},
 };
@@ -230,12 +230,7 @@ impl HotkeyPage {
 }
 
 fn load<T: DeserializeOwned>(console: &ConsoleClient, path: &str) -> Result<T, String> {
-    decode(console.get(path))
-}
-
-fn decode<T: DeserializeOwned>(response: Result<Value, ApiError>) -> Result<T, String> {
-    serde_json::from_value(response.map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())
+    console.get(path).map_err(|error| error.to_string())
 }
 
 fn text<'a>(draft: &'a ConfigDraft, path: &str) -> &'a str {
@@ -452,45 +447,8 @@ impl VoicelessApp {
     }
 }
 
-fn control(
-    id: impl Into<gpui::ElementId>,
-    label: impl IntoElement,
-    p: Palette,
-) -> gpui::Stateful<Div> {
-    button(id, label, p)
-        .tab_index(0)
-        .border_1()
-        .border_color(p.edge)
-        .focus(move |style| style.border_color(p.accent))
-}
-
-fn group(title: &'static str, p: Palette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .min_w_0()
-        .w_full()
-        .bg(p.card)
-        .border_1()
-        .border_color(p.edge)
-        .rounded(px(16.))
-        .p(px(14.))
-        .child(div().text_size(px(16.)).child(title))
-}
-
 fn row(label: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(div().child(label))
-}
-
-fn options() -> Div {
-    div().flex().flex_wrap().gap(px(6.))
+    crate::ui::actions().justify_between().child(label)
 }
 
 fn label_choice(selected: bool, label: impl AsRef<str>) -> String {
@@ -533,11 +491,10 @@ impl VoicelessApp {
                     app.capture_hotkey_modifiers(event.modifiers, window, cx);
                 },
             ))
-            .child(
-                div()
-                    .text_size(px(25.))
-                    .child(t("快捷键与上屏", "Shortcuts and text delivery")),
-            )
+            .child(crate::ui::page_heading(
+                t("快捷键与上屏", "Shortcuts and text delivery"),
+                p,
+            ))
             .child(self.render_settings_status(draft, p, cx))
             .child(self.render_hotkey_audio(draft, p, cx))
             .child(self.render_microphone(draft, p, cx))
@@ -555,7 +512,7 @@ impl VoicelessApp {
                 let current = draft.value("audio.overlay").and_then(Value::as_bool);
                 row(t("录音浮层", "Recording overlay"))
                     .child(
-                        options().children(
+                        crate::ui::actions().children(
                             [
                                 ("overlay-default", None, t("跟随桌面", "Desktop default")),
                                 ("overlay-show", Some(true), t("显示", "Show")),
@@ -563,7 +520,7 @@ impl VoicelessApp {
                             ]
                             .into_iter()
                             .map(|(id, value, title)| {
-                                control(id, label_choice(current == value, title), p).on_click(
+                                button(id, label_choice(current == value, title), p).on_click(
                                     cx.listener(move |app, _, window, cx| {
                                         app.edit_setting("audio.overlay", json!(value), window, cx);
                                     }),
@@ -595,7 +552,7 @@ impl VoicelessApp {
                 .child(t("正在检查录音浮层…", "Checking recording overlay…"))
                 .into_any_element(),
         };
-        group(t("声音", "Audio behavior"), p)
+        crate::ui::section(t("声音", "Audio behavior"), p)
             .child(self.hotkey_toggle(
                 "audio.pause_media",
                 t("录音时暂停播放", "Pause media while recording"),
@@ -627,7 +584,7 @@ impl VoicelessApp {
         } else {
             self.language.text("关", "Off")
         };
-        let toggle = control(path, format!("{title} · {state}"), p).on_click(cx.listener(
+        let toggle = button(path, format!("{title} · {state}"), p).on_click(cx.listener(
             move |app, _, window, cx| {
                 if let Some(draft) = &app.settings.draft {
                     app.edit_setting(path, (!toggle_value(draft, path)).into(), window, cx);
@@ -670,9 +627,9 @@ impl VoicelessApp {
         } else {
             selected.to_owned()
         };
-        let mut section = group(t("麦克风", "Microphone"), p).child(
+        let mut section = crate::ui::section(t("麦克风", "Microphone"), p).child(
             row(t("输入设备", "Input device")).child(
-                control("audio-source", selected_label, p)
+                button("audio-source", selected_label, p)
                     .debug_selector(|| "audio-source".to_owned())
                     .on_click(
                         cx.listener(|app, _, _, cx| app.toggle_hotkey_picker(Picker::Input, cx)),
@@ -682,9 +639,9 @@ impl VoicelessApp {
         if self.hotkeys.picker == Some(Picker::Input) {
             section =
                 section.child(
-                    options()
+                    crate::ui::actions()
                         .child(
-                            control(
+                            button(
                                 "audio-select-default",
                                 label_choice(selected.is_empty(), default),
                                 p,
@@ -696,7 +653,7 @@ impl VoicelessApp {
                         )
                         .children(microphones.iter().map(|mic| {
                             let id = mic.id.clone();
-                            control(
+                            button(
                                 SharedString::from(format!("audio-select-{id}")),
                                 label_choice(selected == mic.id, &mic.label),
                                 p,
@@ -746,7 +703,7 @@ impl VoicelessApp {
     fn render_gestures(&self, draft: &ConfigDraft, p: Palette, cx: &mut Context<Self>) -> Div {
         let language = self.language;
         let t = |zh, en| language.text(zh, en);
-        let mut section = group(t("快捷键", "Shortcuts"), p)
+        let mut section = crate::ui::section(t("快捷键", "Shortcuts"), p)
             .children(
                 GESTURES
                     .iter()
@@ -785,9 +742,9 @@ impl VoicelessApp {
         section = section
             .child(
                 row(t("按住阈值", "Hold threshold")).child(
-                    options()
+                    crate::ui::actions()
                         .child(
-                            control("hold-threshold-shorter", t("缩短", "Shorter"), p).on_click(
+                            button("hold-threshold-shorter", t("缩短", "Shorter"), p).on_click(
                                 cx.listener(move |app, _, window, cx| {
                                     if threshold > 100 {
                                         app.edit_setting(
@@ -802,7 +759,7 @@ impl VoicelessApp {
                         )
                         .child(div().px(px(6.)).child(format!("{threshold} ms")))
                         .child(
-                            control("hold-threshold-longer", t("延长", "Longer"), p).on_click(
+                            button("hold-threshold-longer", t("延长", "Longer"), p).on_click(
                                 cx.listener(move |app, _, window, cx| {
                                     if threshold < 1_000 {
                                         app.edit_setting(
@@ -818,7 +775,7 @@ impl VoicelessApp {
                 ),
             )
             .child(
-                control(
+                button(
                     "hotkey-cli",
                     t("快捷键的 CLI 命令", "Shortcut CLI commands"),
                     p,
@@ -868,7 +825,8 @@ impl VoicelessApp {
             .keys
             .as_ref()
             .and_then(|keys| keys.as_ref().ok());
-        let binding_status = self.runtime.status.as_ref().and_then(|status| {
+        let runtime = self.runtime.borrow();
+        let binding_status = runtime.status.as_ref().and_then(|status| {
             status.hotkey["bindings"]
                 .as_array()?
                 .iter()
@@ -879,7 +837,7 @@ impl VoicelessApp {
         } else {
             t("录制", "Record")
         };
-        let mut actions = options()
+        let mut actions = crate::ui::actions()
             .items_center()
             .child(div().text_color(p.muted).child(if recording {
                 t("按键…", "Press a key…").to_owned()
@@ -889,7 +847,7 @@ impl VoicelessApp {
                 key_label(chord, keys)
             }))
             .child(
-                control(binding.record_id, record_title, p)
+                button(binding.record_id, record_title, p)
                     .track_focus(&self.hotkeys.record_focus[index])
                     .debug_selector(move || GESTURES[index].record_id.to_owned())
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -898,7 +856,7 @@ impl VoicelessApp {
             );
         if !chord.is_empty() {
             actions = actions.child(
-                control(binding.clear_id, t("清除", "Clear"), p)
+                button(binding.clear_id, t("清除", "Clear"), p)
                     .debug_selector(move || GESTURES[index].clear_id.to_owned())
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.cancel_hotkey_recording(cx);
@@ -910,7 +868,7 @@ impl VoicelessApp {
         }
         if keys.is_some_and(|keys| !keys.is_empty()) {
             actions = actions.child(
-                control(
+                button(
                     SharedString::from(format!("pick-{}", binding.field)),
                     t("选择按键", "Choose key"),
                     p,
@@ -942,17 +900,19 @@ impl VoicelessApp {
             );
         }
         if self.hotkeys.picker == Some(Picker::Key(index)) {
-            section = section.child(options().children(keys.into_iter().flatten().map(|key| {
-                let evdev = key.evdev.clone();
-                control(
-                    SharedString::from(format!("choose-{evdev}")),
-                    key.code.clone(),
-                    p,
-                )
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.commit_hotkey(index, evdev.clone(), window, cx)
-                }))
-            })));
+            section = section.child(
+                crate::ui::actions().children(keys.into_iter().flatten().map(|key| {
+                    let evdev = key.evdev.clone();
+                    button(
+                        SharedString::from(format!("choose-{evdev}")),
+                        key.code.clone(),
+                        p,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.commit_hotkey(index, evdev.clone(), window, cx)
+                    }))
+                })),
+            );
         }
         section
     }
@@ -963,6 +923,7 @@ impl VoicelessApp {
         let mut listener = div().text_size(px(13.)).text_color(p.muted);
         if let Some(status) = self
             .runtime
+            .borrow()
             .status
             .as_ref()
             .filter(|status| status.hotkey.is_object())
@@ -1037,14 +998,14 @@ impl VoicelessApp {
             .map_or(current, |(_, title)| title);
         let mut section =
             div().flex().flex_col().gap(px(6.)).child(row(label).child(
-                control(path, current_title.to_owned(), p).on_click(
+                button(path, current_title.to_owned(), p).on_click(
                     cx.listener(move |app, _, _, cx| app.toggle_hotkey_picker(picker, cx)),
                 ),
             ));
         if self.hotkeys.picker == Some(picker) {
-            section = section.child(options().children(choices.map(|(id, title)| {
+            section = section.child(crate::ui::actions().children(choices.map(|(id, title)| {
                 let id = id.to_owned();
-                control(
+                button(
                     SharedString::from(format!("{path}-{id}")),
                     label_choice(current == id, title),
                     p,
@@ -1143,13 +1104,13 @@ impl VoicelessApp {
         } else {
             prefer
         };
-        let mut section = group(t("上屏方式", "Text delivery method"), p).child(
-            options().children(
+        let mut section = crate::ui::section(t("上屏方式", "Text delivery method"), p).child(
+            crate::ui::actions().children(
                 METHODS
                     .into_iter()
                     .filter(|(id, _, _)| linux || matches!(*id, "clipboard" | "copy"))
                     .map(|(id, zh, en)| {
-                        control(id, label_choice(effective == id, t(zh, en)), p).on_click(
+                        button(id, label_choice(effective == id, t(zh, en)), p).on_click(
                             cx.listener(move |app, _, window, cx| {
                                 let selected = app
                                     .settings
@@ -1187,7 +1148,7 @@ impl VoicelessApp {
                 cx,
             ))
             .child(
-                control("injection-commands", t("上屏命令", "Delivery commands"), p).on_click(
+                button("injection-commands", t("上屏命令", "Delivery commands"), p).on_click(
                     cx.listener(|app, _, _, cx| {
                         app.hotkeys.commands_open = !app.hotkeys.commands_open;
                         cx.notify();
@@ -1213,10 +1174,10 @@ impl VoicelessApp {
                 .unwrap_or(10.0);
             section = section.child(
                 row(t("上屏超时", "Delivery timeout")).child(
-                    options()
+                    crate::ui::actions()
                         .items_center()
                         .child(
-                            control("inject-timeout-shorter", t("缩短", "Shorter"), p).on_click(
+                            button("inject-timeout-shorter", t("缩短", "Shorter"), p).on_click(
                                 cx.listener(move |app, _, window, cx| {
                                     if timeout > 0.5 {
                                         app.edit_setting(
@@ -1231,7 +1192,7 @@ impl VoicelessApp {
                         )
                         .child(div().child(format!("{timeout} s")))
                         .child(
-                            control("inject-timeout-longer", t("延长", "Longer"), p).on_click(
+                            button("inject-timeout-longer", t("延长", "Longer"), p).on_click(
                                 cx.listener(move |app, _, window, cx| {
                                     if timeout < 60.0 {
                                         app.edit_setting(
@@ -1253,7 +1214,7 @@ impl VoicelessApp {
     fn render_injection_test(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let language = self.language;
         let t = |zh, en| language.text(zh, en);
-        let section = group(t("上屏测试", "Delivery test"), p)
+        let section = crate::ui::section(t("上屏测试", "Delivery test"), p)
             .child(div().text_size(px(13.)).text_color(p.muted).child(t(
                 "测试使用已保存的设置。开始后，切换到目标输入框。",
                 "The test uses saved settings. After starting it, switch to the target input.",
@@ -1271,7 +1232,7 @@ impl VoicelessApp {
             return section.child(div().text_color(p.accent).child(message));
         }
         let section = section.child(
-            control("run-injection-test", t("开始测试", "Start test"), p)
+            button("run-injection-test", t("开始测试", "Start test"), p)
                 .on_click(cx.listener(|app, _, _, cx| app.start_injection_test(cx))),
         );
         match &self.hotkeys.injection_test {
@@ -1340,7 +1301,7 @@ impl VoicelessApp {
         cx.notify();
         let request = cx.background_spawn(async move {
             let mut response = console
-                .post_long("/api/inject/test", Some(&payload))
+                .post_long::<Value>("/api/inject/test", Some(&payload))
                 .map_err(|error| error.to_string())?;
             serde_json::from_value(response["injection"].take()).map_err(|error| error.to_string())
         });
@@ -1574,13 +1535,7 @@ mod tests {
         cx.simulate_click(clear, Modifiers::none());
         view.update(cx, |app, _| {
             let save = app.settings.draft.as_mut().unwrap().begin_save().unwrap();
-            assert_eq!(
-                save.fields,
-                json!({"hotkey.hold_key": null})
-                    .as_object()
-                    .unwrap()
-                    .clone()
-            );
+            assert_eq!(json!(&*save.fields), json!({"hotkey.hold_key": null}));
         });
     }
 

@@ -1,36 +1,22 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, Div, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
+    AppContext as _, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::api::TextExport;
 use crate::api::client::{ApiError, ConsoleClient, encode_component as component};
-use crate::platform::{pick_files, save_file};
+use crate::api::models::{Model, cloud_model, installed_models};
+use crate::platform::pick_files;
 use crate::theme::Palette;
 use crate::ui::{Language, button};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const EXPORT_FORMATS: [&str; 4] = ["txt", "json", "srt", "vtt"];
-
-pub(super) fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
-    serde_json::from_value(value).map_err(|error| ApiError {
-        status: Some(200),
-        message: format!("Unexpected console response: {error}"),
-        body: Value::Null,
-    })
-}
-
-#[derive(Deserialize)]
-pub(super) struct TextExport {
-    pub name: String,
-    pub text: String,
-}
 
 fn job_path(id: &str) -> String {
     format!("/api/jobs/{}", component(id))
@@ -41,7 +27,7 @@ fn reselection_path(id: &str) -> String {
 }
 
 fn export_job(console: &ConsoleClient, id: &str, format: &str) -> Result<TextExport, ApiError> {
-    decode(console.get(&format!("{}/export/{format}", job_path(id)))?)
+    console.get(&format!("{}/export/{format}", job_path(id)))
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -226,21 +212,12 @@ struct JobList {
 struct Segment {
     start: u64,
     end: u64,
-    text: String,
+    text: std::sync::Arc<str>,
 }
 
 #[derive(Deserialize)]
 struct JobResult {
     segments: Vec<Segment>,
-}
-
-#[derive(Deserialize)]
-struct Model {
-    id: String,
-    name: String,
-    installed: bool,
-    kind: String,
-    languages: Vec<String>,
 }
 
 fn file_name(path: &Path) -> String {
@@ -295,6 +272,7 @@ pub struct JobsPage {
     operation_errors: Vec<String>,
     selected: Option<String>,
     result: Option<JobResult>,
+    result_offset: usize,
     result_error: Option<String>,
     result_generation: u64,
     refreshing: bool,
@@ -325,6 +303,7 @@ impl JobsPage {
             operation_errors: Vec::new(),
             selected: None,
             result: None,
+            result_offset: 0,
             result_error: None,
             result_generation: 0,
             refreshing: false,
@@ -335,31 +314,17 @@ impl JobsPage {
         };
         page.refresh(cx);
         page.load_catalog(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
-                if this
-                    .update(cx, |page, cx| {
-                        if !page.refreshing {
-                            page.refresh(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
-        self.palette = palette;
-        cx.notify();
+    pub fn poll(&mut self, cx: &mut Context<Self>) {
+        if !self.refreshing {
+            self.refresh(cx);
+        }
     }
 
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
+        self.palette = palette;
         self.language = language;
         cx.notify();
     }
@@ -379,10 +344,10 @@ impl JobsPage {
         }
         self.refreshing = true;
         let console = self.console.clone();
-        let task = cx.background_spawn(async move { decode::<JobList>(console.get("/api/jobs")?) });
-        cx.spawn(async move |this, cx| {
-            let reply = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.get::<JobList>("/api/jobs"),
+            move |page, reply, cx| {
                 page.refreshing = false;
                 match reply {
                     Ok(list) => {
@@ -407,10 +372,8 @@ impl JobsPage {
                 if std::mem::take(&mut page.refresh_again) {
                     page.refresh(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn load_catalog(&mut self, cx: &mut Context<Self>) {
@@ -420,11 +383,8 @@ impl JobsPage {
         self.catalog_loading = true;
         let console = self.console.clone();
         let models_console = console.clone();
-        let models =
-            cx.background_spawn(
-                async move { decode::<Vec<Model>>(models_console.get("/api/models")?) },
-            );
-        let config = cx.background_spawn(async move { console.get("/api/config") });
+        let models = cx.background_spawn(async move { installed_models(&models_console) });
+        let config = cx.background_spawn(async move { cloud_model(&console) });
         cx.spawn(async move |this, cx| {
             let models = models.await;
             let config = config.await;
@@ -433,12 +393,7 @@ impl JobsPage {
                 let mut errors = Vec::new();
                 match models {
                     Ok(models) => {
-                        page.models = models
-                            .into_iter()
-                            .filter(|model| {
-                                model.installed && matches!(model.kind.as_str(), "gguf" | "sherpa")
-                            })
-                            .collect();
+                        page.models = models;
                         if !page.models.iter().any(|model| model.id == page.model) {
                             page.model = page
                                 .models
@@ -450,10 +405,9 @@ impl JobsPage {
                     Err(error) => errors.push(error.to_string()),
                 }
                 match config {
-                    Ok(config) => {
-                        let model = config["cloud"]["model"].as_str().unwrap_or_default();
+                    Ok(model) => {
                         if page.cloud_model != model {
-                            page.cloud_model = model.into();
+                            page.cloud_model = model;
                             page.consent = false;
                         }
                     }
@@ -649,25 +603,24 @@ impl JobsPage {
         self.confirm_remove = None;
         self.clear_operation();
         let console = self.console.clone();
-        let task = cx.background_spawn(async move { command.send(&console, &id) });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || command.send(&console, &id),
+            move |page, result, cx| {
                 page.busy = false;
                 if let Err(error) = result {
                     page.operation_errors.push(error.to_string());
                 }
                 page.refresh(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn clear_result(&mut self) {
         self.selected = None;
         self.result = None;
+        self.result_offset = 0;
         self.result_error = None;
         self.result_generation += 1;
     }
@@ -680,12 +633,11 @@ impl JobsPage {
         self.result_generation += 1;
         let generation = self.result_generation;
         let console = self.console.clone();
-        let task =
-            cx.background_spawn(async move { decode::<JobResult>(console.get(&job_path(&id))?) });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.get::<JobResult>(&job_path(&id)),
+            move |page, result, _| {
                 if page.result_generation != generation {
                     return;
                 }
@@ -696,10 +648,8 @@ impl JobsPage {
                     }
                     Err(error) => page.result_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn export(&mut self, id: String, format: &'static str, cx: &mut Context<Self>) {
@@ -709,36 +659,30 @@ impl JobsPage {
         self.busy = true;
         self.clear_operation();
         let console = self.console.clone();
-        let task = cx.background_spawn(async move { export_job(&console, &id, format) });
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = match task.await {
-                Ok(output) => match this.update(cx, |_, cx| {
-                    save_file(cx, &output.name, output.text.into_bytes())
-                }) {
-                    Ok(save) => save.await.map_err(|error| error.to_string()),
-                    Err(_) => return,
-                },
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::files::export(
+            cx,
+            move || {
+                export_job(&console, &id, format)
+                    .map(TextExport::into_reader)
+                    .map_err(|e| e.to_string())
+            },
+            |page, result, _| {
                 page.busy = false;
                 match result {
                     Ok(Some(path)) => page.operation_message = Some(path.display().to_string()),
                     Ok(None) => {}
                     Err(error) => page.operation_errors.push(error),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn render_inputs(&self, cx: &mut Context<Self>) -> Div {
         let l = self.language;
         let p = self.palette;
         let choice = |id: String, label: String, selected: bool| {
-            let control = button(SharedString::from(id), label, p);
+            let id = SharedString::from(id);
+            let control = button(id.clone(), label, p).debug_selector(move || id.to_string());
             if selected {
                 control.bg(p.accent_dim).text_color(p.accent)
             } else {
@@ -748,7 +692,7 @@ impl JobsPage {
         let mut configuration = div().flex().flex_col().gap(px(8.));
         if !self.busy {
             configuration = configuration.child(
-                div().flex().flex_wrap().gap(px(6.)).children(
+                crate::ui::actions().children(
                     [("local", Destination::Local), ("cloud", Destination::Cloud)]
                         .into_iter()
                         .map(|(id, destination)| {
@@ -777,37 +721,35 @@ impl JobsPage {
             Destination::Local => {
                 configuration = configuration.child(l.text("本地模型", "Local model"));
                 if self.models.is_empty() {
-                    configuration = configuration.child(
-                        div()
-                            .text_color(p.muted)
-                            .child(l.text("请先安装本地模型", "Install a local model first")),
-                    );
+                    configuration = configuration.child(div().text_color(p.muted).child(l.text(
+                        "请先安装当前版本支持的本地模型",
+                        "Install a local model supported by this build",
+                    )));
                 } else if self.busy {
                     configuration = configuration.children(
                         self.models
                             .iter()
                             .find(|model| model.id == self.model)
-                            .map(|model| model.name.clone()),
+                            .map(|model| model.label().to_owned()),
                     );
                 } else {
-                    configuration =
-                        configuration.child(div().flex().flex_wrap().gap(px(6.)).children(
-                            self.models.iter().map(|model| {
-                                let id = model.id.clone();
-                                choice(
-                                    format!("jobs-model-{id}"),
-                                    model.name.clone(),
-                                    self.model == id,
-                                )
-                                .on_click(cx.listener(
-                                    move |page, _, _, cx| {
-                                        page.model.clone_from(&id);
-                                        page.recognition_language = "auto".into();
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                        ));
+                    configuration = configuration.child(crate::ui::actions().children(
+                        self.models.iter().map(|model| {
+                            let id = model.id.clone();
+                            choice(
+                                format!("jobs-model-{id}"),
+                                model.label().to_owned(),
+                                self.model == id,
+                            )
+                            .on_click(cx.listener(
+                                move |page, _, _, cx| {
+                                    page.model.clone_from(&id);
+                                    page.recognition_language = "auto".into();
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ));
                 }
             }
             Destination::Cloud => {
@@ -840,7 +782,7 @@ impl JobsPage {
             });
         } else {
             configuration = configuration.child(
-                div().flex().flex_wrap().gap(px(6.)).children(
+                crate::ui::actions().children(
                     std::iter::once(("auto", auto))
                         .chain(
                             languages
@@ -873,9 +815,7 @@ impl JobsPage {
                 Destination::Cloud => !self.cloud_model.is_empty() && self.consent,
             };
         if !self.busy {
-            let mut actions = div()
-                .flex()
-                .flex_wrap()
+            let mut actions = crate::ui::actions()
                 .gap(px(6.))
                 .child(
                     button(
@@ -930,14 +870,7 @@ impl JobsPage {
         let id = &job.id;
         let progress = &job.progress;
         let fraction = progress.fraction.map(|fraction| fraction.clamp(0., 1.));
-        let mut card = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .rounded(px(10.))
-            .p(px(12.))
-            .bg(p.card)
+        let mut card = crate::ui::card(p)
             .child(div().text_color(p.text).child(job.input.name.clone()))
             .child(div().text_color(p.muted).child(format!(
                 "{} · {} · {} · {}",
@@ -998,9 +931,7 @@ impl JobsPage {
                 (self.selected.as_ref() == Some(id)).then(|| self.render_result(id, cx)),
             );
         }
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
+        let mut actions = crate::ui::actions()
             .gap(px(6.))
             .children(job.commands().iter().map(|&command| {
                 let id = id.clone();
@@ -1054,18 +985,14 @@ impl JobsPage {
         if self.confirm_remove.as_ref() == Some(id) {
             let id = id.clone();
             card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
+                crate::ui::column()
                     .gap(px(6.))
                     .child(l.text(
                         "移除此任务及其导入的副本？",
                         "Remove this job and its imported copy?",
                     ))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
+                        crate::ui::actions()
                             .gap(px(6.))
                             .child(
                                 button("jobs-confirm-remove", l.text("移除", "Remove"), p)
@@ -1086,23 +1013,23 @@ impl JobsPage {
         card.children((self.selected.as_ref() == Some(id)).then(|| self.render_result(id, cx)))
     }
 
+    fn result_page(&self) -> Option<(crate::ui::PageRange, &[Segment])> {
+        let segments = &self.result.as_ref()?.segments;
+        let page = crate::ui::PageRange::new(segments.len(), self.result_offset, 24);
+        let visible = &segments[page.indices.clone()];
+        Some((page, visible))
+    }
+
     fn render_result(&self, id: &str, cx: &mut Context<Self>) -> Div {
         let (l, p) = (self.language, self.palette);
-        let mut details = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap(px(8.))
-            .rounded(px(10.))
-            .p(px(8.))
-            .bg(p.card_2);
+        let mut details = crate::ui::column().rounded(px(10.)).p(px(8.)).bg(p.card_2);
         if let Some(error) = &self.result_error {
             details = details.child(div().text_color(p.err).child(error.clone()));
         }
-        if let Some(result) = &self.result {
+        if let Some((range, segments)) = self.result_page() {
             if !self.busy && self.list_error.is_none() {
-                details = details.child(div().flex().flex_wrap().gap(px(6.)).children(
-                    EXPORT_FORMATS.map(|format| {
+                details =
+                    details.child(crate::ui::actions().children(EXPORT_FORMATS.map(|format| {
                         let id = id.to_owned();
                         button(
                             SharedString::from(format!("jobs-export-{format}")),
@@ -1112,21 +1039,23 @@ impl JobsPage {
                         .on_click(
                             cx.listener(move |page, _, _, cx| page.export(id.clone(), format, cx)),
                         )
-                    }),
-                ));
+                    })));
             }
-            details = details.children(result.segments.iter().map(|segment| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_color(p.muted).child(format!(
-                        "{} – {}",
-                        media_stamp(segment.start),
-                        media_stamp(segment.end)
-                    )))
-                    .child(segment.text.clone())
-            }));
+            details = details
+                .children(range.controls("segments", l, p, cx, |page, offset, cx| {
+                    page.result_offset = offset;
+                    cx.notify();
+                }))
+                .children(segments.iter().map(|segment| {
+                    crate::ui::column()
+                        .gap(px(2.))
+                        .child(div().text_color(p.muted).child(format!(
+                            "{} – {}",
+                            media_stamp(segment.start),
+                            media_stamp(segment.end)
+                        )))
+                        .child(SharedString::new(segment.text.clone()))
+                }));
         } else if self.result_error.is_none() {
             details = details.child(l.text("正在读取分段…", "Loading transcript segments…"));
         }
@@ -1138,28 +1067,16 @@ impl Render for JobsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.language;
         let p = self.palette;
-        let mut page = div()
+        let mut page = crate::ui::column()
             .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
             .gap(px(12.))
             .text_color(p.text)
+            .child(crate::ui::page_heading(
+                l.text("文件转写", "File transcription"),
+                p,
+            ))
             .child(
-                div()
-                    .text_size(px(22.))
-                    .child(l.text("文件转写", "File transcription")),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .rounded(px(12.))
-                    .p(px(12.))
-                    .bg(p.card)
-                    .child(l.text("导入音视频", "Import audio or video"))
+                crate::ui::section(l.text("导入音视频", "Import audio or video"), p)
                     .child(self.render_inputs(cx))
                     .children(self.transfer.iter().map(|name| {
                         div()
@@ -1204,6 +1121,143 @@ mod tests {
     use crate::api::fake::{Answer, FakeConsole};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[gpui::test]
+    fn transcript_keeps_its_page_on_refresh_and_resets_when_closed(cx: &mut gpui::TestAppContext) {
+        let segments: Vec<_> = (0..65)
+            .map(|i| json!({"start":i*16000,"end":(i+1)*16000,"text":format!("Line{i}")}))
+            .collect();
+        let list = json!({"native_formats":"wav","max_upload_bytes":4096,"jobs":[{
+            "id":"j1","input":{"name":"talk.wav"},"status":"completed","model":"cpu","language":"auto",
+            "transport":"local","progress":{"position_seconds":65,"segments":65}
+        }]});
+        let fake = Arc::new(FakeConsole::new(
+            [
+                ("GET http://localhost/api/jobs", Answer::Json(200, list)),
+                (
+                    "GET http://localhost/api/jobs/j1",
+                    Answer::Json(200, json!({"segments":segments})),
+                ),
+            ],
+            [],
+        ));
+        let console = ConsoleClient::new(
+            Endpoint {
+                base: "http://localhost".into(),
+                token: "test".into(),
+            },
+            fake,
+        );
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            JobsPage::new(
+                console,
+                Palette::for_mode(crate::theme::ThemeMode::Dark),
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(2400.)));
+        cx.run_until_parked();
+        page.update(cx, |page, cx| page.show_result("j1".into(), cx));
+        cx.run_until_parked();
+        let last = cx.debug_bounds("segments-last").unwrap();
+        cx.simulate_click(last.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        // GPUI keeps old debug bounds after navigation. Check the displayed slice.
+        let visible = |cx: &mut gpui::VisualTestContext| {
+            page.read_with(cx, |page, _| {
+                page.result_page()
+                    .unwrap()
+                    .1
+                    .iter()
+                    .map(|s| s.text.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let last_page: Vec<_> = (48..65).map(|i| format!("Line{i}")).collect();
+        assert_eq!(visible(cx), last_page);
+        page.update(cx, |page, cx| page.show_result("j1".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(visible(cx), last_page);
+        page.update(cx, |page, cx| {
+            page.clear_result();
+            page.show_result("j1".into(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            visible(cx),
+            (0..24).map(|i| format!("Line{i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[gpui::test]
+    fn file_choices_skip_unsupported_models_and_keep_legacy_choices(cx: &mut gpui::TestAppContext) {
+        let console = ConsoleClient::new(
+            Endpoint {
+                base: "http://localhost".into(),
+                token: "test".into(),
+            },
+            Arc::new(FakeConsole::new(
+                [
+                    (
+                        "GET http://localhost/api/models",
+                        Answer::Json(
+                            200,
+                            json!([
+                                {"id":"unsupported", "name":"Unavailable", "kind":"gguf", "installed":true, "languages":[], "devices":[]},
+                                {"id":"cpu", "name":"CPU", "kind":"sherpa", "installed":true, "languages":[], "devices":["cpu"]},
+                                {"id":"legacy", "name":"", "kind":"gguf", "installed":true, "languages":[]},
+                                {"id":"vad", "name":"VAD", "kind":"vad", "installed":true, "languages":[], "devices":["cpu"]},
+                                {"id":"missing", "name":"Missing", "kind":"sherpa", "installed":false, "languages":[], "devices":["cpu"]}
+                            ]),
+                        ),
+                    ),
+                    (
+                        "GET http://localhost/api/config?cloud_model_only=true",
+                        Answer::Json(
+                            200,
+                            json!({"cloud":{"model":"updated"},"text":{"hotwords":["one"]}}),
+                        ),
+                    ),
+                    (
+                        "GET http://localhost/api/jobs",
+                        Answer::Json(
+                            200,
+                            json!({"jobs":[],"native_formats":"wav","max_upload_bytes":4096}),
+                        ),
+                    ),
+                ],
+                [],
+            )),
+        );
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            let mut page = JobsPage::new(
+                console,
+                Palette::for_mode(crate::theme::ThemeMode::Dark),
+                cx,
+            );
+            page.cloud_model = "old".into();
+            page.consent = true;
+            page
+        });
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.cloud_model, "updated");
+            assert!(!page.consent);
+            assert_eq!(page.model, "cpu");
+            assert_eq!(
+                page.models
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["cpu", "legacy"]
+            );
+        });
+        assert!(cx.debug_bounds("jobs-model-unsupported").is_none());
+        let legacy = cx.debug_bounds("jobs-model-legacy").unwrap();
+        cx.simulate_click(legacy.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| assert_eq!(page.model, "legacy"));
+    }
 
     #[test]
     fn submission_encodes_filename_and_model_and_requires_cloud_consent() {
@@ -1347,7 +1401,7 @@ mod tests {
     #[test]
     fn exposes_actions_for_running_paused_completed_and_failed_jobs() {
         let job = |status, error| {
-            decode::<Job>(json!({
+            serde_json::from_value::<Job>(json!({
                 "id":"job", "status":status, "input":{"name":"video.mkv"},
                 "progress":{"position_seconds":5.0,"fraction":0.5,"segments":1},
                 "model":"sense-voice-int8", "language":"auto", "transport":"local", "error":error

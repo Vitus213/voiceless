@@ -14,8 +14,8 @@ impl VoicelessApp {
     pub(super) fn render_live(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let is_rec = self.daemon_state == "recording";
         let is_down = self.daemon_state == "down";
-        let (state_text, _) = self.state_display();
-        let transcript_empty = self.confirmed_text.is_empty() && self.partial_text.is_empty();
+        let transcript_empty =
+            self.transcript.confirmed.is_empty() && self.transcript.partial.is_empty();
 
         div()
             .w_full()
@@ -30,32 +30,7 @@ impl VoicelessApp {
                     .items_center()
                     .justify_between()
                     .child(crate::ui::page_heading(self.language.text("实时", "Live"), p))
-                    .child(
-                        div()
-                            .px(px(12.))
-                            .py(px(5.))
-                            .rounded_full()
-                            .bg(if is_rec { p.rec_dim } else { p.card })
-                            .border_1()
-                            .border_color(if is_rec { p.rec } else { p.edge })
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(div().size(px(8.)).rounded_full().bg(if is_rec {
-                                p.rec
-                            } else if is_down {
-                                p.err
-                            } else {
-                                p.accent
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_rec { p.rec } else { p.text_2 })
-                                    .child(state_text),
-                            ),
-                    ),
+                    .child(self.state_badge(p)),
             )
             // Main recording stage card
             .child(
@@ -106,8 +81,8 @@ impl VoicelessApp {
                                     .text_size(px(20.))
                                     .line_height(px(32.))
                                     .text_color(p.text)
-                                    .child(self.confirmed_text.clone())
-                                    .child(div().text_color(p.muted).child(self.partial_text.clone()))
+                                    .child(self.transcript.confirmed.clone())
+                                    .child(div().text_color(p.muted).child(self.transcript.partial.clone()))
                             })
                             .when(!self.live_note.is_empty(), |d| {
                                 d.child(
@@ -171,8 +146,8 @@ impl VoicelessApp {
         let request = self.live_details.request;
         let logs_open = self.live_details.logs_open;
         let fetch = cx.background_executor().spawn(async move {
-            let status = console.get("/api/status");
-            let logs = logs_open.then(|| console.get("/api/logs"));
+            let status = console.get::<Value>("/api/status");
+            let logs = logs_open.then(|| console.get::<Value>("/api/logs"));
             (status, logs)
         });
         cx.spawn(async move |this, cx| {
@@ -186,6 +161,7 @@ impl VoicelessApp {
                     Ok(mut status) => {
                         if app
                             .runtime
+                            .borrow()
                             .status
                             .as_ref()
                             .is_some_and(|current| status["runtime_id"] == current.runtime_id)
@@ -218,7 +194,7 @@ impl VoicelessApp {
             .flex_col()
             .gap(px(6.))
             .text_size(px(12.));
-        if let Some(status) = &self.runtime.status {
+        if let Some(status) = &self.runtime.borrow().status {
             let session = status.session.as_ref();
             let selection = session
                 .map(|session| &session.backend_selection)

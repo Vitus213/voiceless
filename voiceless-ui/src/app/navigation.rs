@@ -89,7 +89,6 @@ impl VoicelessApp {
         if let Err(error) = prefs.save() {
             self.set_toast(error.to_string(), cx);
         }
-        self.update_page_style(cx);
         cx.notify();
     }
 
@@ -210,6 +209,7 @@ impl VoicelessApp {
                             Language::Chinese => Language::English,
                             Language::English => Language::Chinese,
                         };
+                        app.update_page_style(cx);
                         app.remember_display(cx);
                     })),
                 )

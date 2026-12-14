@@ -28,7 +28,7 @@ pub enum TrayAction {
     CancelAndQuit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TrayState {
     pub daemon_state: String,
     /// Pause state reported by the connected daemon.
@@ -63,7 +63,7 @@ impl TrayState {
 
 struct VoicelessTray {
     state: TrayState,
-    action_tx: mpsc::Sender<TrayAction>,
+    action_tx: crate::inbox::Sender<TrayAction>,
     icon_idle: Icon,
     icon_recording: Icon,
     icon_down: Icon,
@@ -212,29 +212,16 @@ impl Tray for VoicelessTray {
     }
 }
 
-/// Handle returned to GPUI so state/stats updates immediately refresh the
-/// top-bar icon and hover tooltip.
-#[derive(Clone)]
-pub struct TrayBridge {
-    update_tx: mpsc::Sender<TrayState>,
-}
-
-impl TrayBridge {
-    pub fn update(&self, next: TrayState) {
-        let _ = self.update_tx.send(next);
-    }
-
-    #[cfg(test)]
-    pub fn for_test(update_tx: mpsc::Sender<TrayState>) -> Self {
-        Self { update_tx }
-    }
-}
+/// Retain only the latest state, including while the tray service starts.
+pub type TrayBridge = tokio::sync::watch::Sender<TrayState>;
 
 /// Spawn the StatusNotifierItem service on a dedicated lightweight Tokio
 /// runtime. Returns `(TrayBridge, Receiver<TrayAction>)`.
-pub fn spawn_tray(initial: TrayState) -> (TrayBridge, mpsc::Receiver<TrayAction>) {
-    let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
-    let (update_tx, update_rx) = mpsc::channel::<TrayState>();
+pub fn spawn_tray(
+    wake: &std::sync::Arc<tokio::sync::Notify>,
+) -> (TrayBridge, mpsc::Receiver<TrayAction>) {
+    let (action_tx, action_rx) = crate::inbox::channel(wake);
+    let (update_tx, mut update_rx) = tokio::sync::watch::channel(TrayState::default());
 
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -243,7 +230,7 @@ pub fn spawn_tray(initial: TrayState) -> (TrayBridge, mpsc::Receiver<TrayAction>
             .expect("tray tokio rt");
         rt.block_on(async move {
             let tray = VoicelessTray {
-                state: initial,
+                state: update_rx.borrow_and_update().clone(),
                 action_tx,
                 // Emerald (idle), Coral Red (recording), Muted Slate (offline)
                 icon_idle: render_wave_icon((0x11, 0x18, 0x22), (0x34, 0xD3, 0x99)),
@@ -255,29 +242,14 @@ pub fn spawn_tray(initial: TrayState) -> (TrayBridge, mpsc::Receiver<TrayAction>
                 return;
             };
 
-            // Bridge blocking mpsc updates into async ksni Handle::update calls.
-            loop {
-                match update_rx.try_recv() {
-                    Ok(mut latest) => {
-                        while let Ok(newer) = update_rx.try_recv() {
-                            latest = newer;
-                        }
-                        let _ = handle
-                            .update(move |t| {
-                                t.state = latest;
-                            })
-                            .await;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                }
+            while update_rx.changed().await.is_ok() {
+                let latest = update_rx.borrow_and_update().clone();
+                let _ = handle.update(move |tray| tray.state = latest).await;
             }
         });
     });
 
-    (TrayBridge { update_tx }, action_rx)
+    (update_tx, action_rx)
 }
 
 /// Render a crisp 32x32 ARGB32 rounded squircle with a 5-bar voice waveform
@@ -347,7 +319,7 @@ mod tests {
         daemon_state: &str,
         paused: Option<bool>,
     ) -> (VoicelessTray, mpsc::Receiver<TrayAction>) {
-        let (action_tx, action_rx) = mpsc::channel();
+        let (action_tx, action_rx) = crate::inbox::channel(&Default::default());
         let icon = render_wave_icon((0, 0, 0), (0, 0, 0));
         let tray = VoicelessTray {
             state: TrayState::from_snapshot(

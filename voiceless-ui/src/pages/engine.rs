@@ -1,22 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px, relative,
+    AppContext as _, Context, Div, Entity, IntoElement, ParentElement as _, Render, Stateful,
+    Styled as _, Subscription, Window, div, px,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::recognition::apply_message;
 use crate::api::client::{ApiError, ConsoleClient, encode_component};
-use crate::app::config::{ApplyState, ConfigDraft, ConflictResolution, SaveOutcome};
-use crate::app::runtime::RuntimeState;
-use crate::platform::{pick_files, save_file};
+use crate::api::models::{Model, install_model, list_models};
+use crate::app::config::{ApplyState, ConfigDraft, ConflictResolution};
+use crate::app::runtime::Runtime;
 use crate::theme::Palette;
-use crate::ui::{Language, TextChanged, TextInput, button};
+use crate::ui::{Language, PageActions, TextChanged, TextInput, actions, section};
 
 const DEFAULT_DEVICE: &str = "";
 const BACKENDS: [(&str, &str, &str); 4] = [
@@ -25,233 +24,6 @@ const BACKENDS: [(&str, &str, &str); 4] = [
     ("doubao-realtime", "豆包流式", "Doubao streaming"),
     ("local-streaming", "本地流式", "Local streaming"),
 ];
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(super) struct Model {
-    pub id: String,
-    name: String,
-    kind: String,
-    pub devices: Vec<String>,
-    languages: Vec<String>,
-    version: String,
-    size_bytes: u64,
-    license_status: String,
-    pub installed: bool,
-    pub installing: bool,
-    progress: Option<f64>,
-    pub error: Option<String>,
-    imported: bool,
-    in_use: bool,
-}
-
-impl Model {
-    pub(super) fn label(&self) -> &str {
-        if self.name.is_empty() {
-            &self.id
-        } else {
-            &self.name
-        }
-    }
-
-    pub(super) fn offline(&self) -> bool {
-        matches!(self.kind.as_str(), "gguf" | "sherpa")
-    }
-
-    pub(super) fn runnable_offline(&self) -> bool {
-        self.offline() && !self.devices.is_empty()
-    }
-
-    pub(super) fn choose(&self, draft: &mut ConfigDraft, setup: bool) {
-        if !setup && config_text(draft, "local.model") == self.id {
-            return;
-        }
-        draft.edit("local.model", json!(self.id));
-        if let Some(device) = self.provider_edit(draft, setup) {
-            draft.edit("local.provider", device);
-        }
-    }
-
-    pub(super) fn provider_edit(&self, draft: &ConfigDraft, setup: bool) -> Option<Value> {
-        let device = config_text(draft, "local.provider");
-        if setup && self.kind == "sherpa" && device != "cpu" {
-            Some(json!("cpu"))
-        } else if !device.is_empty() && !self.devices.iter().any(|supported| supported == device) {
-            Some(Value::Null)
-        } else {
-            None
-        }
-    }
-
-    fn has_gpu(&self) -> bool {
-        self.devices
-            .iter()
-            .any(|device| !matches!(device.as_str(), "cpu" | "auto"))
-    }
-
-    pub(super) fn progress_percent(&self) -> Option<u8> {
-        self.progress
-            .map(|ratio| (ratio.clamp(0., 1.) * 100.).round() as u8)
-    }
-
-    pub(super) fn status(&self, language: Language) -> String {
-        let t = |zh, en| language.text(zh, en);
-        if self.installing {
-            self.progress_percent().map_or_else(
-                || t("校验中", "Verifying").to_owned(),
-                |percent| format!("{percent}%"),
-            )
-        } else if let Some(error) = &self.error {
-            format!("{} · {error}", t("下载失败", "Download failed"))
-        } else if self.in_use {
-            t("使用中", "In use").into()
-        } else if self.offline() && self.devices.is_empty() {
-            t("当前构建不可用", "Unavailable in this build").into()
-        } else if self.imported && self.installed {
-            t("已导入", "Imported").into()
-        } else if self.installed {
-            t("已下载", "Downloaded").into()
-        } else {
-            t("未下载", "Not downloaded").into()
-        }
-    }
-}
-
-pub(super) fn list_models(console: &ConsoleClient) -> Result<Vec<Model>, ApiError> {
-    serde_json::from_value(console.get("/api/models")?)
-        .map_err(|error| ApiError::not_connected(format!("Invalid model catalog: {error}")))
-}
-
-pub(super) fn install_model(console: &ConsoleClient, id: &str) -> Result<Value, ApiError> {
-    console.post(
-        &format!("/api/models/{}/install", encode_component(id)),
-        None,
-    )
-}
-
-pub(super) fn config_text<'a>(draft: &'a ConfigDraft, path: &str) -> &'a str {
-    draft
-        .value(path)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-}
-
-pub(super) fn section(title: &str, palette: Palette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(14.))
-        .rounded_lg()
-        .bg(palette.card)
-        .child(
-            div()
-                .text_size(px(16.))
-                .text_color(palette.text)
-                .child(title.to_owned()),
-        )
-}
-
-pub(super) fn actions() -> Div {
-    div().flex().flex_wrap().gap(px(8.))
-}
-
-pub(super) fn action(
-    id: impl Into<SharedString>,
-    label: impl IntoElement,
-    enabled: bool,
-    palette: Palette,
-) -> Stateful<Div> {
-    let id = id.into();
-    let selector = id.clone();
-    if enabled {
-        button(id, label, palette)
-            .tab_index(0)
-            .focus(move |style| style.bg(palette.card_hover).shadow_sm())
-    } else {
-        div()
-            .id(id)
-            .px(px(12.))
-            .py(px(6.))
-            .rounded_full()
-            .text_size(px(13.))
-            .text_color(palette.muted)
-            .bg(palette.card_2)
-            .child(label)
-    }
-    .debug_selector(move || selector.to_string())
-}
-
-pub(super) fn meter(id: impl Into<SharedString>, level: f32, palette: Palette) -> Stateful<Div> {
-    let id = id.into();
-    let selector = id.clone();
-    div()
-        .id(id)
-        .h(px(6.))
-        .w_full()
-        .rounded_full()
-        .bg(palette.card_2)
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(relative(level.clamp(0., 1.)))
-                .bg(palette.accent),
-        )
-        .debug_selector(move || selector.to_string())
-}
-
-pub(super) fn apply_message(state: ApplyState<'_>, language: Language) -> String {
-    let t = |zh, en| language.text(zh, en);
-    match state {
-        ApplyState::Unknown => t("等待运行时状态", "Waiting for runtime status").into(),
-        ApplyState::Pending => t("已保存，待生效", "Saved, waiting to apply").into(),
-        ApplyState::Queued => t(
-            "等待当前会话结束后生效",
-            "Apply queued until the current session ends",
-        )
-        .into(),
-        ApplyState::Loading => t("正在验证设置", "Validating settings").into(),
-        ApplyState::Applied => t("已生效", "Settings applied").into(),
-        ApplyState::Failed(error) => match error {
-            Some(error) => format!("{} · {error}", t("应用失败", "Apply failed")),
-            None => t("应用失败", "Apply failed").into(),
-        },
-    }
-}
-
-pub(super) fn conflict_details(
-    draft: &ConfigDraft,
-    language: Language,
-    palette: Palette,
-) -> Option<Div> {
-    let conflict = draft.conflict()?;
-    let t = |zh, en| language.text(zh, en);
-    let display = |value: Option<&Value>, secret| match secret {
-        Some(true) => t("已设置", "Set").to_owned(),
-        Some(false) => t("未设置", "Unset").to_owned(),
-        None => value
-            .map(Value::to_string)
-            .unwrap_or_else(|| t("默认", "Default").to_owned()),
-    };
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .text_color(palette.amber)
-            .child(t("设置已在其他入口修改", "Settings changed elsewhere"))
-            .children(conflict.fields.iter().map(|key| {
-                let current = display(conflict.value(key), conflict.secret_is_set(key));
-                let edit = display(draft.value(key), draft.secret_is_set(key));
-                div().child(format!(
-                    "{key} · {} {current} · {} {edit}",
-                    t("当前", "Current"),
-                    t("草稿", "Draft")
-                ))
-            })),
-    )
-}
 
 #[derive(Clone, Copy)]
 enum FieldKind {
@@ -402,7 +174,7 @@ pub struct EnginePage {
     console: ConsoleClient,
     palette: Palette,
     language: Language,
-    runtime: RuntimeState,
+    runtime: Runtime,
     report_version: u64,
     apply_report: Value,
     draft: Option<ConfigDraft>,
@@ -415,6 +187,7 @@ pub struct EnginePage {
     confirm_restore: bool,
     models: Vec<Model>,
     loading_models: bool,
+    refresh_after_load: bool,
     poll: Option<gpui::Task<()>>,
     model_action: Option<String>,
     confirm_remove: Option<String>,
@@ -430,15 +203,32 @@ pub struct EnginePage {
     export_message: Option<String>,
 }
 
+impl crate::app::ConfigEditor for EnginePage {
+    fn config_mut(&mut self) -> Option<&mut ConfigDraft> {
+        self.draft.as_mut()
+    }
+}
+
 impl EnginePage {
-    pub fn new(console: ConsoleClient, palette: Palette, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        console: ConsoleClient,
+        palette: Palette,
+        runtime: Runtime,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let apply_report = runtime
+            .borrow()
+            .status
+            .as_ref()
+            .map(|s| s.config_apply.clone())
+            .unwrap_or_default();
         let mut page = Self {
             console,
             palette,
             language: Language::Chinese,
-            runtime: RuntimeState::default(),
+            apply_report,
+            runtime,
             report_version: 0,
-            apply_report: Value::Null,
             draft: None,
             inputs: BTreeMap::new(),
             subscriptions: Vec::new(),
@@ -449,6 +239,7 @@ impl EnginePage {
             confirm_restore: false,
             models: Vec::new(),
             loading_models: false,
+            refresh_after_load: false,
             poll: None,
             model_action: None,
             confirm_remove: None,
@@ -493,15 +284,11 @@ impl EnginePage {
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
         self.palette = palette;
         for input in self.inputs.values() {
             input.update(cx, |input, cx| input.set_palette(palette, cx));
         }
-        cx.notify();
-    }
-
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
         cx.notify();
     }
@@ -515,26 +302,26 @@ impl EnginePage {
         self.load_models(cx);
     }
 
-    pub fn on_event(&mut self, event: &Value, cx: &mut Context<Self>) {
-        if event.is_null() {
-            self.runtime.disconnect();
-            self.update_apply(Value::Null);
-        } else if matches!(
-            event["type"].as_str(),
-            Some("snapshot" | "config-apply" | "engine")
-        ) && self.runtime.apply(event.clone())
+    pub fn on_runtime(&mut self, kind: Option<&str>, cx: &mut Context<Self>) {
+        let report = self
+            .runtime
+            .borrow()
+            .status
+            .as_ref()
+            .map(|s| s.config_apply.clone())
+            .unwrap_or_default();
+        if kind == Some("engine")
+            || (kind == Some("snapshot")
+                && report["active_revision"] != self.apply_report["active_revision"])
         {
-            let report = self
-                .runtime
-                .status
-                .as_ref()
-                .map(|status| status.config_apply.clone())
-                .unwrap_or_default();
-            if report != self.apply_report {
-                self.update_apply(report);
+            if self.loading_models {
+                self.refresh_after_load = true;
+            } else {
+                self.load_models(cx);
             }
-        } else {
-            return;
+        }
+        if report != self.apply_report || kind.is_none() {
+            self.update_apply(report);
         }
         cx.notify();
     }
@@ -554,40 +341,21 @@ impl EnginePage {
         self.loading_config = true;
         self.config_error = None;
         let console = self.console.clone();
-        let request = cx.background_spawn(async move { console.get("/api/config") });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || ConfigDraft::load(&console),
+            move |page, result, cx| {
                 page.loading_config = false;
                 match result {
-                    Ok(value) => {
-                        if let Some(mut draft) = ConfigDraft::from_config(value) {
-                            draft.update_apply(&page.apply_report);
-                            if page
-                                .draft
-                                .as_ref()
-                                .is_none_or(|old| old.revision() != draft.revision())
-                            {
-                                page.draft = Some(draft);
-                                page.sync_inputs(true, cx);
-                            }
-                        } else {
-                            page.config_error = Some(
-                                page.language
-                                    .text(
-                                        "配置缺少修订标识",
-                                        "Configuration response has no revision",
-                                    )
-                                    .into(),
-                            );
+                    Ok(draft) => {
+                        if draft.replace_if_changed(&mut page.draft, &page.apply_report) {
+                            page.sync_inputs(true, cx);
                         }
                     }
                     Err(error) => page.config_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -647,6 +415,11 @@ impl EnginePage {
                 .find(|model| model.id == id && model.installed && model.runnable_offline())
         {
             model.choose(draft, false);
+            const LIMIT: &str = "local.max_segment_seconds";
+            if !self.invalid.contains(LIMIT) {
+                let value = NullableDecimal.display(draft, LIMIT);
+                self.inputs[LIMIT].update(cx, |input, cx| input.set_text(value, cx));
+            }
             self.config_message = None;
             cx.notify();
         }
@@ -659,37 +432,19 @@ impl EnginePage {
         let Some(request) = self.draft.as_mut().and_then(ConfigDraft::begin_save) else {
             return;
         };
-        let console = self.console.clone();
-        let id = request.id;
-        let job = cx.background_spawn(async move {
-            console.put_config_fields(&request.revision, request.fields)
-        });
         self.config_error = None;
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
-                if let Some(draft) = &mut page.draft {
-                    match draft.finish_save(id, result) {
-                        SaveOutcome::Saved => {
-                            page.config_message =
-                                Some(page.language.text("设置已保存", "Settings saved").into());
-                            page.sync_inputs(true, cx);
-                        }
-                        SaveOutcome::InvalidResponse => {
-                            page.config_error = Some(
-                                page.language
-                                    .text("保存响应无效", "Invalid save response")
-                                    .into(),
-                            );
-                        }
-                        _ => {}
-                    }
+        request.submit(
+            self.console.clone(),
+            self.language,
+            cx,
+            |page, saved, cx| {
+                if saved {
+                    page.config_message =
+                        Some(page.language.text("设置已保存", "Settings saved").into());
+                    page.sync_inputs(true, cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     fn resolve(&mut self, resolution: ConflictResolution, cx: &mut Context<Self>) {
@@ -733,27 +488,20 @@ impl EnginePage {
         self.config_error = None;
         let console = self.console.clone();
         let report_version = self.report_version;
-        let job = cx.background_spawn(async move {
-            console.post("/api/engine/reload", Some(&json!({"revision": revision})))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.apply_config(&revision),
+            move |page, result, _| {
                 page.applying = false;
                 match result {
-                    Ok(mut reply)
-                        if page.report_version == report_version
-                            && reply["config_apply"].is_object() =>
-                    {
-                        page.update_apply(reply["config_apply"].take());
+                    Ok(Some(report)) if page.report_version == report_version => {
+                        page.update_apply(report);
                     }
                     Ok(_) => {}
                     Err(error) => page.config_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -771,43 +519,33 @@ impl EnginePage {
         self.config_error = None;
         let revision = draft.revision().to_owned();
         let console = self.console.clone();
-        let job = cx.background_spawn(async move {
-            console.post("/api/config/restore", Some(&json!({"revision": revision})))?;
-            console.get("/api/config")
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || {
+                console.post::<serde::de::IgnoredAny>(
+                    "/api/config/restore",
+                    Some(&json!({"revision": revision})),
+                )?;
+                ConfigDraft::load(&console)
+            },
+            move |page, result, cx| {
                 page.restoring = false;
                 match result {
-                    Ok(value) => {
-                        if let Some(mut draft) = ConfigDraft::from_config(value) {
-                            draft.update_apply(&page.apply_report);
-                            page.draft = Some(draft);
-                            page.invalid.clear();
-                            page.sync_inputs(true, cx);
-                            page.config_message = Some(
-                                page.language
-                                    .text("已恢复运行中的设置", "Restored running settings")
-                                    .into(),
-                            );
-                        } else {
-                            page.config_error = Some(
-                                page.language
-                                    .text(
-                                        "配置缺少修订标识",
-                                        "Configuration response has no revision",
-                                    )
-                                    .into(),
-                            );
-                        }
+                    Ok(mut draft) => {
+                        draft.update_apply(&page.apply_report);
+                        page.draft = Some(draft);
+                        page.invalid.clear();
+                        page.sync_inputs(true, cx);
+                        page.config_message = Some(
+                            page.language
+                                .text("已恢复运行中的设置", "Restored running settings")
+                                .into(),
+                        );
                     }
                     Err(error) => page.config_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -818,15 +556,18 @@ impl EnginePage {
         self.poll = None;
         self.loading_models = true;
         let console = self.console.clone();
-        let job = cx.background_spawn(async move { list_models(&console) });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || list_models(&console),
+            move |page, result, cx| {
                 page.loading_models = false;
-                page.accept_models(result, cx);
-            });
-        })
-        .detach();
+                if std::mem::take(&mut page.refresh_after_load) {
+                    page.load_models(cx);
+                } else {
+                    page.accept_models(result, cx);
+                }
+            },
+        );
         cx.notify();
     }
 
@@ -873,16 +614,16 @@ impl EnginePage {
         self.models_error = None;
         self.models_message = None;
         let console = self.console.clone();
-        let job = cx.background_spawn(async move {
-            if remove {
-                console.delete(&format!("/api/models/{}", encode_component(&id)))
-            } else {
-                install_model(&console, &id)
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || {
+                if remove {
+                    console.delete(&format!("/api/models/{}", encode_component(&id)))
+                } else {
+                    install_model(&console, &id)
+                }
+            },
+            move |page, result, cx| {
                 page.model_action = None;
                 match result {
                     Ok(_) => {
@@ -898,9 +639,8 @@ impl EnginePage {
                     Err(error) => page.models_error = Some(error.to_string()),
                 }
                 page.load_models(cx);
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -915,40 +655,30 @@ impl EnginePage {
         self.importing = true;
         self.models_error = None;
         self.models_message = None;
-        let pick = pick_files(cx, false);
         let console = self.console.clone();
-        cx.spawn(async move |this, cx| {
-            let result = match pick.await {
-                Ok(Some(paths)) => {
-                    let executor = cx.background_executor().clone();
-                    executor
-                        .spawn(async move {
-                            let path = &paths[0];
-                            let name = path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .ok_or_else(|| "The model requires a UTF-8 filename".to_owned())?;
-                            if !Path::new(name)
-                                .extension()
-                                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
-                            {
-                                return Err("Select a .gguf model file".into());
-                            }
-                            let file = File::open(path).map_err(|error| error.to_string())?;
-                            let reply = console
-                                .upload_file("/api/models/import", name, file)
-                                .map_err(|error| error.to_string())?;
-                            reply["id"]
-                                .as_str()
-                                .map(|id| Some(id.to_owned()))
-                                .ok_or_else(|| "Import response has no model ID".into())
-                        })
-                        .await
+        crate::ui::files::import(
+            cx,
+            move |path| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| "The model requires a UTF-8 filename".to_owned())?;
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                {
+                    return Err("Select a .gguf model file".into());
                 }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = this.update(cx, |page, cx| {
+                let file = File::open(path).map_err(|e| e.to_string())?;
+                let reply = console
+                    .upload_file("/api/models/import", name, file)
+                    .map_err(|e| e.to_string())?;
+                reply["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Import response has no model ID".into())
+            },
+            |page, result, cx| {
                 page.importing = false;
                 match result {
                     Ok(Some(id)) => {
@@ -967,17 +697,14 @@ impl EnginePage {
                 {
                     page.load_models(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     fn supports_gguf(&self) -> bool {
         self.models
             .iter()
-            .any(|model| model.kind == "gguf" && !model.devices.is_empty())
+            .any(|model| model.kind == "gguf" && !model.devices().is_empty())
     }
 
     fn export(&mut self, cx: &mut Context<Self>) {
@@ -987,28 +714,22 @@ impl EnginePage {
         self.exporting = true;
         self.export_message = None;
         let console = self.console.clone();
-        let job = cx.background_spawn(async move {
-            let reply = console
-                .get("/api/config/template")
-                .map_err(|error| error.to_string())?;
-            reply["toml"]
-                .as_str()
-                .map(|toml| toml.as_bytes().to_vec())
-                .ok_or_else(|| "Invalid configuration template response".to_owned())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = match job.await {
-                Ok(toml) => {
-                    let Ok(dialog) =
-                        this.update(cx, |_, cx| save_file(cx, "voiceless-config.toml", toml))
-                    else {
-                        return;
-                    };
-                    dialog.await.map_err(|error| error.to_string())
+        crate::ui::files::export(
+            cx,
+            move || {
+                #[derive(Deserialize)]
+                struct Template {
+                    toml: String,
                 }
-                Err(error) => Err(error),
-            };
-            let _ = this.update(cx, |page, cx| {
+                let template: Template = console
+                    .get("/api/config/template")
+                    .map_err(|e| e.to_string())?;
+                Ok((
+                    "voiceless-config.toml",
+                    std::io::Cursor::new(template.toml.into_bytes()),
+                ))
+            },
+            |page, result, _| {
                 page.exporting = false;
                 page.export_message = match result {
                     Ok(Some(path)) => Some(format!(
@@ -1019,11 +740,8 @@ impl EnginePage {
                     Ok(None) => None,
                     Err(error) => Some(error),
                 };
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 }
 
@@ -1038,9 +756,12 @@ impl EnginePage {
         let selected = self
             .draft
             .as_ref()
-            .map(|draft| config_text(draft, key))
+            .map(|draft| draft.text(key))
             .unwrap_or_default();
-        let palette = self.palette;
+        let buttons = PageActions {
+            palette: self.palette,
+            cx,
+        };
         div()
             .flex()
             .flex_col()
@@ -1048,26 +769,22 @@ impl EnginePage {
             .child(title)
             .child(
                 actions().children(options.into_iter().map(|(value, label)| {
-                    let enabled = self.editable() && selected != value;
-                    let label = if selected == value {
-                        format!("✓ {label}")
-                    } else {
-                        label.to_owned()
-                    };
-                    action(format!("engine-{key}-{value}"), label, enabled, palette).on_click(
-                        cx.listener(move |page, _, _, cx| {
-                            if enabled {
-                                page.edit(
-                                    key,
-                                    if value.is_empty() {
-                                        Value::Null
-                                    } else {
-                                        json!(value)
-                                    },
-                                    cx,
-                                );
-                            }
-                        }),
+                    buttons.choice(
+                        format!("engine-{key}-{value}"),
+                        label,
+                        selected == value,
+                        self.editable(),
+                        move |page, cx| {
+                            page.edit(
+                                key,
+                                if value.is_empty() {
+                                    Value::Null
+                                } else {
+                                    json!(value)
+                                },
+                                cx,
+                            )
+                        },
                     )
                 })),
             )
@@ -1076,6 +793,7 @@ impl EnginePage {
     fn text_fields(&self, fields: &[Field], cx: &Context<Self>) -> Div {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         div()
             .flex()
             .flex_col()
@@ -1102,31 +820,26 @@ impl EnginePage {
                             } else {
                                 t("未设置", "Unset")
                             }))
-                            .child(
-                                action(
-                                    format!("engine-secret-{key}"),
-                                    if present {
-                                        t("清除", "Clear")
-                                    } else {
-                                        t("撤销清除", "Undo clear")
-                                    },
-                                    self.editable(),
-                                    palette,
-                                )
-                                .on_click(cx.listener(
-                                    move |page, _, _, cx| {
-                                        if page.editable() {
-                                            page.inputs[key]
-                                                .update(cx, |input, cx| input.set_text("", cx));
-                                            page.edit(
-                                                key,
-                                                if present { Value::Null } else { json!("") },
-                                                cx,
-                                            );
-                                        }
-                                    },
-                                )),
-                            ),
+                            .child(buttons.button(
+                                format!("engine-secret-{key}"),
+                                if present {
+                                    t("清除", "Clear")
+                                } else {
+                                    t("撤销清除", "Undo clear")
+                                },
+                                self.editable(),
+                                move |page, cx| {
+                                    if page.editable() {
+                                        page.inputs[key]
+                                            .update(cx, |input, cx| input.set_text("", cx));
+                                        page.edit(
+                                            key,
+                                            if present { Value::Null } else { json!("") },
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )),
                     );
                     if !self.editable() || (!present && !typed) {
                         row = row.child(
@@ -1154,6 +867,10 @@ impl EnginePage {
     }
 
     fn toggle(&self, key: &'static str, label: &'static str, cx: &Context<Self>) -> Stateful<Div> {
+        let buttons = PageActions {
+            palette: self.palette,
+            cx,
+        };
         let t = |zh, en| self.language.text(zh, en);
         let on = self
             .draft
@@ -1161,23 +878,22 @@ impl EnginePage {
             .and_then(|draft| draft.value(key))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        action(
+        buttons.button(
             format!("engine-{key}"),
             format!(
                 "{label} · {}",
                 if on { t("开", "On") } else { t("关", "Off") }
             ),
             self.editable(),
-            self.palette,
+            move |page, cx| page.edit(key, json!(!on), cx),
         )
-        .on_click(cx.listener(move |page, _, _, cx| page.edit(key, json!(!on), cx)))
     }
 
     fn settings_form(&self, draft: &ConfigDraft, cx: &Context<Self>) -> Div {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
         let backend_options = BACKENDS.map(|(value, zh, en)| (value, t(zh, en)));
-        let current = config_text(draft, "local.model");
+        let current = draft.text("local.model");
         let available = self.models.iter().find(|model| model.id == current);
         let devices = [
             (DEFAULT_DEVICE, t("默认", "Default")),
@@ -1188,9 +904,10 @@ impl EnginePage {
         ];
         let options = devices.into_iter().filter(|(value, _)| {
             value.is_empty()
-                || available.is_some_and(|model| model.devices.iter().any(|device| device == value))
+                || available
+                    .is_some_and(|model| model.devices().iter().any(|device| device == value))
         });
-        let provider = config_text(draft, "local.provider");
+        let provider = draft.text("local.provider");
         let stale_provider =
             !provider.is_empty() && !options.clone().any(|(value, _)| value == provider);
         div()
@@ -1286,8 +1003,9 @@ impl EnginePage {
     fn settings_actions(&self, cx: &Context<Self>) -> Div {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         let mut panel = section(t("设置状态", "Settings status"), palette);
-        if let Some(status) = &self.runtime.status {
+        if let Some(status) = &self.runtime.borrow().status {
             let engine = &status.engine;
             let recognized = BACKENDS
                 .iter()
@@ -1333,34 +1051,17 @@ impl EnginePage {
                 draft
                     .save_error()
                     .map(|error| div().text_color(palette.err).child(error.to_owned())),
-            )
-            .children(conflict_details(draft, self.language, palette));
-        if draft.conflict().is_some() {
-            return panel.child(
-                actions()
-                    .child(
-                        action(
-                            "engine-use-current",
-                            t("采用当前值", "Use current values"),
-                            true,
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.resolve(ConflictResolution::UseCurrent, cx)
-                        })),
-                    )
-                    .child(
-                        action(
-                            "engine-overwrite",
-                            t("确认覆盖", "Confirm overwrite"),
-                            true,
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.resolve(ConflictResolution::Overwrite, cx)
-                        })),
-                    ),
             );
+        if let Some(conflict) = crate::ui::config_conflict(
+            draft,
+            self.language,
+            palette,
+            ["engine-use-current", "engine-overwrite"],
+            true,
+            cx,
+            Self::resolve,
+        ) {
+            return panel.child(conflict);
         }
         let can_save = self.editable() && draft.is_dirty() && self.invalid.is_empty();
         let can_apply = !self.applying
@@ -1379,43 +1080,36 @@ impl EnginePage {
         panel
             .child(
                 actions()
-                    .child(
-                        action(
-                            "engine-save",
-                            if draft.is_saving() {
-                                t("正在保存", "Saving")
-                            } else {
-                                t("保存设置", "Save settings")
-                            },
-                            can_save,
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| page.save(cx))),
-                    )
-                    .child(
-                        action(
-                            "engine-apply",
-                            if self.applying {
-                                t("正在提交", "Submitting")
-                            } else {
-                                t("应用已保存设置", "Apply saved settings")
-                            },
-                            can_apply,
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| page.apply(cx))),
-                    )
+                    .child(buttons.button(
+                        "engine-save",
+                        if draft.is_saving() {
+                            t("正在保存", "Saving")
+                        } else {
+                            t("保存设置", "Save settings")
+                        },
+                        can_save,
+                        Self::save,
+                    ))
+                    .child(buttons.button(
+                        "engine-apply",
+                        if self.applying {
+                            t("正在提交", "Submitting")
+                        } else {
+                            t("应用已保存设置", "Apply saved settings")
+                        },
+                        can_apply,
+                        Self::apply,
+                    ))
                     .children(can_restore.then(|| {
-                        action(
+                        buttons.button(
                             "engine-restore",
                             t("恢复运行中的设置", "Restore running settings"),
                             true,
-                            palette,
+                            |page, cx| {
+                                page.confirm_restore = true;
+                                cx.notify();
+                            },
                         )
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            page.confirm_restore = true;
-                            cx.notify();
-                        }))
                     })),
             )
             .children((self.confirm_restore && can_restore).then(|| {
@@ -1429,22 +1123,21 @@ impl EnginePage {
                     ))
                     .child(
                         actions()
-                            .child(
-                                action(
-                                    "engine-confirm-restore",
-                                    t("确认恢复", "Confirm restore"),
-                                    true,
-                                    palette,
-                                )
-                                .on_click(cx.listener(|page, _, _, cx| page.restore(cx))),
-                            )
-                            .child(
-                                action("engine-cancel-restore", t("取消", "Cancel"), true, palette)
-                                    .on_click(cx.listener(|page, _, _, cx| {
-                                        page.confirm_restore = false;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(buttons.button(
+                                "engine-confirm-restore",
+                                t("确认恢复", "Confirm restore"),
+                                true,
+                                Self::restore,
+                            ))
+                            .child(buttons.button(
+                                "engine-cancel-restore",
+                                t("取消", "Cancel"),
+                                true,
+                                |page, cx| {
+                                    page.confirm_restore = false;
+                                    cx.notify();
+                                },
+                            )),
                     )
             }))
     }
@@ -1452,89 +1145,72 @@ impl EnginePage {
     fn model_row(&self, model: &Model, cx: &Context<Self>) -> Div {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         let busy = self.loading_models || self.model_action.is_some() || self.importing;
         let selected = self
             .draft
             .as_ref()
-            .is_some_and(|draft| config_text(draft, "local.model") == model.id);
+            .is_some_and(|draft| draft.text("local.model") == model.id);
         let confirm_remove = self.confirm_remove.as_deref() == Some(&model.id);
         let mut controls = actions();
         if model.installed && model.offline() {
             let id = model.id.clone();
             let enabled =
                 self.draft.is_some() && self.editable() && model.runnable_offline() && !selected;
-            controls = controls.child(
-                action(
-                    format!("model-select-{id}"),
-                    if selected {
-                        t("已选用", "Selected")
-                    } else {
-                        t("选用", "Select")
-                    },
-                    enabled,
-                    palette,
-                )
-                .on_click(cx.listener(move |page, _, _, cx| page.select_model(&id, cx))),
-            );
+            controls = controls.child(buttons.button(
+                format!("model-select-{id}"),
+                if selected {
+                    t("已选用", "Selected")
+                } else {
+                    t("选用", "Select")
+                },
+                enabled,
+                move |page, cx| page.select_model(&id, cx),
+            ));
         }
         if !model.installed && !model.installing && !model.imported {
             let id = model.id.clone();
-            controls =
-                controls.child(
-                    action(
-                        format!("model-install-{id}"),
-                        if model.error.is_some() {
-                            t("重试", "Retry")
-                        } else {
-                            t("下载", "Download")
-                        },
-                        !busy,
-                        palette,
-                    )
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.change_model_store(id.clone(), false, cx)
-                    })),
-                );
+            controls = controls.child(buttons.button(
+                format!("model-install-{id}"),
+                if model.error.is_some() {
+                    t("重试", "Retry")
+                } else {
+                    t("下载", "Download")
+                },
+                !busy,
+                move |page, cx| page.change_model_store(id.clone(), false, cx),
+            ));
         } else if model.installed && !confirm_remove {
             let id = model.id.clone();
             let enabled = !busy && !model.in_use;
-            controls = controls.child(
-                action(
-                    format!("model-remove-{id}"),
-                    t("移除", "Remove"),
-                    enabled,
-                    palette,
-                )
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    if enabled {
-                        page.confirm_remove = Some(id.clone());
-                        cx.notify();
-                    }
-                })),
-            );
+            controls = controls.child(buttons.button(
+                format!("model-remove-{id}"),
+                t("移除", "Remove"),
+                enabled,
+                move |page, cx| {
+                    page.confirm_remove = Some(id.clone());
+                    cx.notify();
+                },
+            ));
         }
         if confirm_remove {
             let id = model.id.clone();
             controls = controls
-                .child(
-                    action(
-                        format!("model-confirm-remove-{id}"),
-                        t("确认移除", "Confirm removal"),
-                        !busy && !model.in_use,
-                        palette,
-                    )
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.change_model_store(id.clone(), true, cx)
-                    })),
-                )
-                .child(
-                    action("model-cancel-remove", t("取消", "Cancel"), true, palette).on_click(
-                        cx.listener(|page, _, _, cx| {
-                            page.confirm_remove = None;
-                            cx.notify();
-                        }),
-                    ),
-                );
+                .child(buttons.button(
+                    format!("model-confirm-remove-{id}"),
+                    t("确认移除", "Confirm removal"),
+                    !busy && !model.in_use,
+                    move |page, cx| page.change_model_store(id.clone(), true, cx),
+                ))
+                .child(buttons.button(
+                    "model-cancel-remove",
+                    t("取消", "Cancel"),
+                    true,
+                    |page, cx| {
+                        page.confirm_remove = None;
+                        cx.notify();
+                    },
+                ));
         }
         div()
             .flex()
@@ -1554,7 +1230,7 @@ impl EnginePage {
                     .child(model.status(self.language)),
             )
             .children(
-                (model.name != model.id && !model.name.is_empty())
+                (model.label() != model.id)
                     .then(|| div().text_color(palette.muted).child(model.id.clone())),
             )
             .child(div().text_color(palette.muted).child(model_details(model)))
@@ -1563,24 +1239,14 @@ impl EnginePage {
                     .text_color(palette.muted)
                     .child(model.license_status.clone())
             }))
-            .children(
-                model
-                    .progress_percent()
-                    .filter(|_| model.installing)
-                    .map(|percent| {
-                        meter(
-                            format!("model-progress-{}", model.id),
-                            f32::from(percent) / 100.,
-                            palette,
-                        )
-                    }),
-            )
+            .children(model.installation_meter("model-progress", palette))
             .child(controls)
     }
 
     fn catalog(&self, cx: &Context<Self>) -> Div {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         let busy = self.loading_models || self.model_action.is_some() || self.importing;
         let filtered = self.models.iter().filter(|model| {
             self.language_filter
@@ -1588,35 +1254,29 @@ impl EnginePage {
                 .is_none_or(|language| model.languages.contains(language))
                 && match self.device_filter {
                     Some("gpu") => model.has_gpu(),
-                    Some("cpu") => model.devices.iter().any(|device| device == "cpu"),
+                    Some("cpu") => model.devices().iter().any(|device| device == "cpu"),
                     _ => true,
                 }
         });
         let mut catalog = section(t("模型目录", "Model catalog"), palette)
             .child(
                 actions()
-                    .child(
-                        action(
-                            "engine-import",
-                            if self.importing {
-                                t("正在上传并校验…", "Uploading and verifying…")
-                            } else {
-                                t("导入 GGUF", "Import GGUF")
-                            },
-                            !busy && self.supports_gguf(),
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| page.import(cx))),
-                    )
-                    .child(
-                        action(
-                            "engine-refresh-models",
-                            t("刷新模型", "Refresh models"),
-                            !busy,
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| page.load_models(cx))),
-                    ),
+                    .child(buttons.button(
+                        "engine-import",
+                        if self.importing {
+                            t("正在上传并校验…", "Uploading and verifying…")
+                        } else {
+                            t("导入 GGUF", "Import GGUF")
+                        },
+                        !busy && self.supports_gguf(),
+                        Self::import,
+                    ))
+                    .child(buttons.button(
+                        "engine-refresh-models",
+                        t("刷新模型", "Refresh models"),
+                        !busy,
+                        Self::load_models,
+                    )),
             )
             .children(
                 self.models_message
@@ -1644,30 +1304,26 @@ impl EnginePage {
         if !languages.is_empty() {
             catalog = catalog.child(t("语言", "Language")).child(
                 actions()
-                    .child(
-                        action(
-                            "model-language-all",
-                            t("全部", "All"),
-                            self.language_filter.is_some(),
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| {
+                    .child(buttons.button(
+                        "model-language-all",
+                        t("全部", "All"),
+                        self.language_filter.is_some(),
+                        |page, cx| {
                             page.language_filter = None;
                             cx.notify();
-                        })),
-                    )
+                        },
+                    ))
                     .children(languages.into_iter().map(|language| {
                         let language = language.clone();
-                        action(
+                        buttons.button(
                             format!("model-language-{language}"),
                             language.clone(),
                             self.language_filter.as_ref() != Some(&language),
-                            palette,
+                            move |page, cx| {
+                                page.language_filter = Some(language.clone());
+                                cx.notify();
+                            },
                         )
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.language_filter = Some(language.clone());
-                            cx.notify();
-                        }))
                     })),
             );
         }
@@ -1681,16 +1337,15 @@ impl EnginePage {
                         (Some("gpu"), "GPU"),
                     ]
                     .map(|(value, label)| {
-                        action(
+                        buttons.button(
                             format!("model-device-{}", value.unwrap_or("all")),
                             label,
                             self.device_filter != value,
-                            palette,
+                            move |page, cx| {
+                                page.device_filter = value;
+                                cx.notify();
+                            },
                         )
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.device_filter = value;
-                            cx.notify();
-                        }))
                     }),
                 ),
             )
@@ -1714,7 +1369,7 @@ fn model_details(model: &Model) -> String {
         String::new()
     };
     let languages = model.languages.join(", ");
-    let devices = model.devices.join(", ");
+    let devices = model.devices().join(", ");
     [
         model.kind.as_str(),
         &model.version,
@@ -1732,6 +1387,7 @@ impl Render for EnginePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         div()
             .flex()
             .flex_col()
@@ -1740,31 +1396,24 @@ impl Render for EnginePage {
             .min_w(px(0.))
             .text_size(px(13.))
             .text_color(palette.text)
-            .child(
-                div()
-                    .text_size(px(24.))
-                    .child(t("识别引擎", "Recognition engine")),
-            )
+            .child(crate::ui::page_heading(
+                t("识别引擎", "Recognition engine"),
+                palette,
+            ))
             .child(
                 actions()
-                    .child(
-                        action(
-                            "engine-export",
-                            t("导出设置模板", "Export settings template"),
-                            !self.exporting,
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| page.export(cx))),
-                    )
-                    .child(
-                        action(
-                            "engine-refresh",
-                            t("刷新设置", "Refresh settings"),
-                            !self.loading_config && !self.has_unsaved_changes(),
-                            palette,
-                        )
-                        .on_click(cx.listener(|page, _, _, cx| page.load_config(cx))),
-                    ),
+                    .child(buttons.button(
+                        "engine-export",
+                        t("导出设置模板", "Export settings template"),
+                        !self.exporting,
+                        Self::export,
+                    ))
+                    .child(buttons.button(
+                        "engine-refresh",
+                        t("刷新设置", "Refresh settings"),
+                        !self.loading_config && !self.has_unsaved_changes(),
+                        Self::load_config,
+                    )),
             )
             .children(
                 self.export_message
@@ -1785,7 +1434,10 @@ impl Render for EnginePage {
 mod tests {
     use std::sync::Arc;
 
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use gpui::{
+        InteractiveElement as _, Modifiers, StatefulInteractiveElement as _, TestAppContext,
+        VisualTestContext, size,
+    };
 
     use super::*;
     use crate::api::{
@@ -1793,6 +1445,84 @@ mod tests {
         fake::{Answer, FakeConsole},
     };
     use crate::theme::ThemeMode;
+
+    #[gpui::test]
+    fn narrow_catalog_wraps_between_filter_buttons(cx: &mut TestAppContext) {
+        let models = json!([
+            {"id":"multi", "kind":"gguf", "installed":true, "devices":["cpu", "vulkan"],
+             "languages":["zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk"]},
+            {"id":"other", "kind":"sherpa", "installed":true, "devices":["cpu"], "languages":["en"]}
+        ]);
+        let client = ConsoleClient::new(
+            Endpoint {
+                base: "http://127.0.0.1:17853".into(),
+                token: "test".into(),
+            },
+            Arc::new(FakeConsole::new(
+                [(
+                    "GET http://127.0.0.1:17853/api/models",
+                    Answer::Json(200, models),
+                )],
+                [],
+            )),
+        );
+        struct ScrollPage(Entity<EnginePage>);
+        impl Render for ScrollPage {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(
+                    div()
+                        .id("scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            crate::ui::page_column(window.viewport_size().width)
+                                .child(self.0.clone()),
+                        ),
+                )
+            }
+        }
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            ScrollPage(cx.new(|cx| {
+                EnginePage::new(
+                    client,
+                    Palette::for_mode(ThemeMode::Dark),
+                    Default::default(),
+                    cx,
+                )
+            }))
+        });
+        let page = shell.read_with(cx, |shell, _| shell.0.clone());
+        cx.simulate_resize(size(px(540.), px(720.)));
+        cx.run_until_parked();
+        let zh = cx.debug_bounds("model-language-zh").unwrap();
+        let cpu = cx.debug_bounds("model-device-cpu").unwrap();
+        assert!(
+            zh.size.width >= px(36.) && cpu.size.width >= px(44.),
+            "{zh:?} {cpu:?}"
+        );
+        assert!(
+            zh.size.height < px(40.) && cpu.size.height < px(40.),
+            "{zh:?} {cpu:?}"
+        );
+        assert!(zh.origin.y > cx.debug_bounds("model-language-ar").unwrap().origin.y);
+        let other = cx.debug_bounds("model-select-other").unwrap();
+        click(cx, "model-language-zh");
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.language_filter.as_deref(), Some("zh"))
+        });
+        assert!(cx.debug_bounds("model-select-multi").is_some());
+        click(cx, "model-device-cpu");
+        page.read_with(cx, |page, _| assert_eq!(page.device_filter, Some("cpu")));
+        click(cx, "model-language-all");
+        page.read_with(cx, |page, _| assert!(page.language_filter.is_none()));
+        assert_eq!(
+            cx.debug_bounds("model-select-other").unwrap().origin.y,
+            other.origin.y
+        );
+    }
 
     #[gpui::test]
     fn model_progress_selection_save_and_apply_use_the_console(cx: &mut TestAppContext) {
@@ -1803,7 +1533,7 @@ mod tests {
                     Answer::Json(
                         200,
                         json!({
-                            "revision": "r1", "local": {"model": "previous", "provider": "vulkan"},
+                            "revision": "r1", "local": {"model": "previous", "provider": "vulkan", "max_segment_seconds": 45},
                         }),
                     ),
                 ),
@@ -1827,7 +1557,7 @@ mod tests {
                     Answer::Json(
                         200,
                         json!({
-                            "ok": true, "revision": "r2", "restart_engine": true, "config": {"local": {"model": "next"}},
+                            "ok": true, "revision": "r2", "restart_engine": true, "config": {"local": {"model": "next", "max_segment_seconds": 25}},
                         }),
                     ),
                 ),
@@ -1851,7 +1581,12 @@ mod tests {
             fake.clone(),
         );
         let (page, cx) = cx.add_window_view(|_, cx| {
-            EnginePage::new(client, Palette::for_mode(ThemeMode::Dark), cx)
+            EnginePage::new(
+                client,
+                Palette::for_mode(ThemeMode::Dark),
+                Default::default(),
+                cx,
+            )
         });
         cx.simulate_resize(size(px(720.), px(1080.)));
         cx.run_until_parked();
@@ -1862,7 +1597,18 @@ mod tests {
 
         click(cx, "model-install-retry");
         click(cx, "model-select-next");
+        page.read_with(cx, |page, cx| {
+            assert_eq!(
+                page.inputs["local.max_segment_seconds"].read(cx).text(),
+                "25"
+            );
+        });
         click(cx, "engine-save");
+        click(cx, "model-select-next");
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.config_message.as_deref(), Some("设置已保存"));
+            assert!(!page.has_unsaved_changes());
+        });
         click(cx, "engine-apply");
 
         let requests = fake.seen();
@@ -1880,7 +1626,7 @@ mod tests {
         };
         assert_eq!(
             body("/api/config"),
-            json!({"revision": "r1", "fields": {"local.model": "next", "local.provider": null}})
+            json!({"revision": "r1", "fields": {"local.model": "next", "local.provider": null, "local.max_segment_seconds": 25}})
         );
         assert_eq!(body("/api/engine/reload"), json!({"revision": "r2"}));
         page.read_with(cx, |page, _| {

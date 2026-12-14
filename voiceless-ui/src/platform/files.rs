@@ -31,6 +31,14 @@ pub fn save_file(
     suggested_name: &str,
     contents: Vec<u8>,
 ) -> impl Future<Output = io::Result<Option<PathBuf>>> + use<> {
+    save_reader(cx, suggested_name, io::Cursor::new(contents))
+}
+
+pub fn save_reader<R: io::Read + Send + 'static>(
+    cx: &App,
+    suggested_name: &str,
+    mut contents: R,
+) -> impl Future<Output = io::Result<Option<PathBuf>>> + use<R> {
     let prompt = (|| {
         validate_suggested_name(suggested_name)?;
         require_portal_runtime("Save file")?;
@@ -47,7 +55,8 @@ pub fn save_file(
         };
         executor
             .spawn(async move {
-                std::fs::write(&path, contents)
+                std::fs::File::create(&path)
+                    .and_then(|mut file| io::copy(&mut contents, &mut file))
                     .map_err(|error| operation_error("Write export", error.kind(), error))?;
                 Ok(Some(path))
             })

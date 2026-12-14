@@ -19,7 +19,7 @@ impl Language {
         }
     }
 
-    pub fn t(self, text: &'static str) -> &'static str {
+    pub fn t(self, text: &str) -> &str {
         static STRINGS: LazyLock<serde_json::Value> = LazyLock::new(|| {
             serde_json::from_str(include_str!("../../../frontend/src/strings.en.json"))
                 .expect("the console language dictionary is valid JSON")

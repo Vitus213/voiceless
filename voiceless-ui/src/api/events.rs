@@ -21,48 +21,32 @@ const STOP_SLICE: Duration = Duration::from_millis(200);
 const CLOSED: &str = "the event stream closed";
 const WRONG_TOKEN: &str = "missing or wrong console token";
 
-/// A `text/event-stream` cut into the `data` payloads of the messages
-/// completed so far. Comment lines (the console's keep-alive) and fields
-/// other than `data` are dropped.
-#[derive(Debug, Default)]
-pub struct SseParser {
-    partial: String,
-    data: Vec<String>,
-}
-
-impl SseParser {
-    /// Feeds a chunk of the stream; returns the `data` payload of every
-    /// message it completed, multi-line data joined with newlines.
-    pub fn feed(&mut self, chunk: &str) -> Vec<String> {
-        self.partial.push_str(chunk);
-        // A trailing `\r` may be half of a `\r\n`: wait for what follows.
-        if self.partial.ends_with('\r') {
-            return Vec::new();
+/// Reuse both buffers across events. Only a blank line commits a message.
+fn read_events(mut reader: impl std::io::BufRead, stop: &AtomicBool, mut emit: impl FnMut(&str)) {
+    let mut line = String::new();
+    let mut data = String::new();
+    loop {
+        line.clear();
+        if !matches!(reader.read_line(&mut line), Ok(1..)) || stop.load(Ordering::Relaxed) {
+            return;
         }
-        let text = std::mem::take(&mut self.partial)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        // What follows the last newline is an unfinished line.
-        self.partial = lines.pop().unwrap_or_default().to_owned();
-        lines
-            .into_iter()
-            .filter_map(|line| self.line(line))
-            .collect()
-    }
-
-    /// One whole line; `Some` at the blank line that ends a message.
-    fn line(&mut self, line: &str) -> Option<String> {
-        if !line.is_empty() {
-            if let Some(data) = line.strip_prefix("data:") {
-                self.data
-                    .push(data.strip_prefix(' ').unwrap_or(data).to_owned());
+        let row = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(&line);
+        for field in row.split('\r') {
+            if field.is_empty() {
+                if data.pop().is_some() && !data.is_empty() {
+                    emit(&data);
+                }
+                data.clear();
+            } else if let Some(value) = field.strip_prefix("data:") {
+                data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                data.push('\n');
+            } else if field == "data" {
+                data.push('\n');
             }
-            return None;
         }
-        let joined = self.data.join("\n");
-        self.data.clear();
-        (!joined.is_empty()).then_some(joined)
     }
 }
 
@@ -102,7 +86,7 @@ type Wait = Box<dyn FnMut(Duration) + Send>;
 pub struct EventFeed {
     client: ConsoleClient,
     backoff: Backoff,
-    tx: mpsc::Sender<FeedMsg>,
+    tx: crate::inbox::Sender<FeedMsg>,
     stop: Arc<AtomicBool>,
     wait: Wait,
 }
@@ -134,7 +118,11 @@ impl EventFeed {
     /// `stop` ends the feed: between two streams within a fifth of a second,
     /// during a stream at its next line (the console keeps it alive every
     /// 15 s).
-    fn new(client: ConsoleClient, tx: mpsc::Sender<FeedMsg>, stop: Arc<AtomicBool>) -> Self {
+    fn new(
+        client: ConsoleClient,
+        tx: crate::inbox::Sender<FeedMsg>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             client,
             backoff: Backoff::default(),
@@ -200,17 +188,11 @@ impl EventFeed {
     }
 
     fn drain(&mut self, stream: Stream) {
-        let mut parser = SseParser::default();
-        for line in stream.lines {
-            if self.stopped() {
-                return;
+        read_events(stream.reader, &self.stop, |payload| {
+            if let Ok(value) = serde_json::from_str(payload) {
+                let _ = self.tx.send(FeedMsg::Line(value));
             }
-            for payload in parser.feed(&format!("{line}\n")) {
-                if let Ok(value) = serde_json::from_str(&payload) {
-                    let _ = self.tx.send(FeedMsg::Line(value));
-                }
-            }
-        }
+        });
     }
 }
 
@@ -224,8 +206,11 @@ fn refusal(status: u16) -> String {
 
 /// Starts the feed on its own thread. It ends once the returned handle is
 /// dropped; the channel closes with it.
-pub fn spawn_feed(client: ConsoleClient) -> (mpsc::Receiver<FeedMsg>, FeedStop) {
-    let (tx, rx) = mpsc::channel();
+pub fn spawn_feed(
+    client: ConsoleClient,
+    wake: &Arc<tokio::sync::Notify>,
+) -> (mpsc::Receiver<FeedMsg>, FeedStop) {
+    let (tx, rx) = crate::inbox::channel(wake);
     let stop = FeedStop(Arc::new(AtomicBool::new(false)));
     let feed = EventFeed::new(client, tx, Arc::clone(&stop.0));
     thread::Builder::new()
@@ -278,7 +263,7 @@ mod tests {
         Arc<Mutex<Vec<Duration>>>,
         mpsc::Receiver<FeedMsg>,
     ) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crate::inbox::channel(&Default::default());
         let waits = Arc::new(Mutex::new(Vec::new()));
         let mut feed = EventFeed::new(client(fake), tx, Arc::new(AtomicBool::new(false)));
         feed.wait = Box::new({
@@ -305,13 +290,18 @@ mod tests {
 
     #[test]
     fn sse_parser_joins_data_lines_and_ignores_comments() {
-        let mut parser = SseParser::default();
-        assert!(parser.feed("data: {\"type\":\"snap").is_empty());
-        assert_eq!(
-            parser.feed("shot\"}\r\n\r\n: keep-alive\r\ndata: a\r\ndata: b\r\n\r\n"),
-            vec![r#"{"type":"snapshot"}"#.to_owned(), "a\nb".to_owned()]
-        );
-        assert!(parser.feed("id: 7\ndata: pending\n").is_empty());
+        let input = b"data: {\"type\":\"snapshot\"}\r\n\r\n: keep-alive\r\ndata: a\r\ndata: b\r\n\r\nid: 7\ndata: pending\ndata\ndata: end\n\ndata: incomplete\n";
+        for size in [1, 18, input.len()] {
+            let mut messages = Vec::new();
+            let reader = std::io::BufReader::with_capacity(size, input.as_slice());
+            read_events(reader, &AtomicBool::new(false), |text| {
+                messages.push(text.to_owned())
+            });
+            assert_eq!(
+                messages,
+                [r#"{"type":"snapshot"}"#, "a\nb", "pending\n\nend"]
+            );
+        }
     }
 
     #[test]
@@ -328,6 +318,10 @@ mod tests {
                 String::new(),
                 "data: not json".to_owned(),
                 String::new(),
+                "data: {\"type\":\"level\",".to_owned(),
+                ": keep-alive".to_owned(),
+                "data: \"rms\":0.25}".to_owned(),
+                String::new(),
             ])],
         ));
         let (mut feed, waits, rx) = feed(fake);
@@ -342,6 +336,7 @@ mod tests {
                     "runtime_id": "rt-1",
                     "event_sequence": 7,
                 })),
+                FeedMsg::Line(json!({"type":"level", "rms":0.25})),
                 closed(),
             ]
         );
@@ -462,7 +457,7 @@ mod tests {
             [],
             [Script::Lines(vec![SNAPSHOT_LINE.to_owned(), String::new()])],
         ));
-        let (rx, stop) = spawn_feed(client(fake));
+        let (rx, stop) = spawn_feed(client(fake), &Default::default());
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), snapshot());
         drop(stop);
         // The channel closes when the thread has ended.

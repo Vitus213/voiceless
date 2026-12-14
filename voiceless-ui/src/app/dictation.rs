@@ -14,6 +14,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Dictation {
     modes: Vec<Mode>,
+    mode_generation: u64,
     selected_mode: Option<String>,
     selecting_mode: bool,
     busy: bool,
@@ -27,35 +28,42 @@ struct Mode {
     sort_order: i64,
 }
 
+impl Dictation {
+    fn accept_modes(&mut self, generation: u64, modes: Vec<Mode>) {
+        if self.mode_generation != generation {
+            return;
+        }
+        if self
+            .selected_mode
+            .as_ref()
+            .is_some_and(|id| !modes.iter().any(|mode| &mode.id == id))
+        {
+            self.selected_mode = None;
+        }
+        self.modes = modes;
+    }
+}
+
 impl VoicelessApp {
-    pub(super) fn refresh_modes(&self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_modes(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.console.clone() else {
             return;
         };
-        let load = cx.background_executor().spawn(async move {
-            client
-                .get("/api/modes")
-                .ok()
-                .and_then(|value| serde_json::from_value::<Vec<Mode>>(value).ok())
-        });
-        cx.spawn(async move |this, cx| {
-            if let Some(mut modes) = load.await {
+        self.dictation.mode_generation = self.dictation.mode_generation.wrapping_add(1);
+        let generation = self.dictation.mode_generation;
+        crate::ui::request(
+            cx,
+            move || {
+                let mut modes = client.get::<Vec<Mode>>("/api/modes").ok()?;
                 modes.sort_by_key(|mode| mode.sort_order);
-                let _ = this.update(cx, |app, cx| {
-                    if app
-                        .dictation
-                        .selected_mode
-                        .as_ref()
-                        .is_some_and(|id| !modes.iter().any(|mode| &mode.id == id))
-                    {
-                        app.dictation.selected_mode = None;
-                    }
-                    app.dictation.modes = modes;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+                Some(modes)
+            },
+            move |app, modes, _| {
+                if let Some(modes) = modes {
+                    app.dictation.accept_modes(generation, modes);
+                }
+            },
+        );
     }
 
     pub(super) fn begin_dictation(&mut self, cx: &mut Context<Self>) {
@@ -73,39 +81,39 @@ impl VoicelessApp {
         let client = self.console.clone();
         let runtime_id = self
             .runtime
+            .borrow()
             .status
             .as_ref()
             .map(|status| status.runtime_id.clone());
         let session_id = if matches!(action, Action::Stop | Action::Cancel) {
             self.runtime
+                .borrow()
                 .status
                 .as_ref()
                 .and_then(|status| status.session_id)
         } else {
             None
         };
-        let work = cx.background_executor().spawn(async move {
-            control::execute(
-                client.as_ref(),
-                action,
-                Scope {
-                    runtime_id: runtime_id.as_deref(),
-                    session_id,
-                },
-            )
-        });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |app, cx| {
+        crate::ui::request(
+            cx,
+            move || {
+                control::execute(
+                    client.as_ref(),
+                    action,
+                    Scope {
+                        runtime_id: runtime_id.as_deref(),
+                        session_id,
+                    },
+                )
+            },
+            |app, result, cx| {
                 app.dictation.busy = false;
                 if let Err(error) = result {
                     app.set_toast(error.to_string(), cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(super) fn render_dictation_bar(
@@ -171,11 +179,7 @@ impl VoicelessApp {
                     })),
             );
         }
-        let phase_color = if self.daemon_state == "recording" {
-            p.rec
-        } else {
-            p.accent
-        };
+        let phase_color = self.state_color(p);
         let mut bar = div()
             .id("dictation-bar")
             .w_full()
@@ -255,7 +259,7 @@ impl VoicelessApp {
             }
             bar = bar.child(choices);
         }
-        if (!self.confirmed_text.is_empty() || !self.partial_text.is_empty())
+        if (!self.transcript.confirmed.is_empty() || !self.transcript.partial.is_empty())
             && self.tab != super::Tab::Live
         {
             bar = bar.child(
@@ -264,11 +268,15 @@ impl VoicelessApp {
                     .text_size(px(13.))
                     .max_h(px(56.))
                     .overflow_y_scroll()
-                    .child(self.confirmed_text.clone())
-                    .child(div().text_color(p.muted).child(self.partial_text.clone())),
+                    .child(self.transcript.confirmed.clone())
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .child(self.transcript.partial.clone()),
+                    ),
             );
         }
-        if let Some(status) = &self.runtime.status {
+        if let Some(status) = &self.runtime.borrow().status {
             let last = &status.last_session;
             if let (Some(chars), Some(seconds), Some(ms)) = (
                 last["chars"].as_u64(),
@@ -292,6 +300,19 @@ mod tests {
 
     use super::*;
     use crate::app::e2e_tests::test_app;
+
+    #[test]
+    fn outdated_mode_list_cannot_clear_a_new_selection() {
+        let mut state = Dictation {
+            selected_mode: Some("meeting".into()),
+            mode_generation: 2,
+            ..Default::default()
+        };
+        state.accept_modes(1, Vec::new());
+        assert_eq!(state.selected_mode.as_deref(), Some("meeting"));
+        state.accept_modes(2, Vec::new());
+        assert!(state.selected_mode.is_none());
+    }
 
     #[gpui::test]
     fn picks_a_dictation_mode_and_restores_the_default(cx: &mut TestAppContext) {

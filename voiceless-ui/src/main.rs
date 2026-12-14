@@ -3,6 +3,7 @@ mod app;
 mod assets;
 mod chart;
 mod data;
+mod inbox;
 mod pages;
 mod platform;
 mod theme;

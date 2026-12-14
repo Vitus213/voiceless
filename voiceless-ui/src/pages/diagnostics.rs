@@ -1,16 +1,15 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Stateful,
+    AppContext as _, ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, ScrollHandle, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::client::{ApiError, ConsoleClient};
-use crate::platform;
 use crate::theme::Palette;
-use crate::ui::{Language, TextInput, button};
+use crate::ui::{Language, TextInput, actions, card, column, page_action, section_title};
 
 const REPORT_NAME: &str = "voiceless-diagnostics.json";
 
@@ -111,14 +110,10 @@ impl DiagnosticsPage {
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
         self.palette = palette;
         self.limit
             .update(cx, |input, cx| input.set_palette(palette, cx));
-        cx.notify();
-    }
-
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
         cx.notify();
     }
@@ -130,7 +125,7 @@ impl DiagnosticsPage {
         self.checks = Load::Pending;
         self.load(
             cx,
-            |console| decode(console.get("/api/doctor")),
+            |console| console.get("/api/doctor"),
             |page, result, _| page.checks = result.into(),
         );
     }
@@ -162,7 +157,7 @@ impl DiagnosticsPage {
         self.logs_copied = false;
         self.load(
             cx,
-            |console| decode(console.get("/api/logs")),
+            |console| console.get("/api/logs"),
             |page, result, _| {
                 if result.is_ok() {
                     page.log_scroll.scroll_to_bottom();
@@ -197,9 +192,7 @@ impl DiagnosticsPage {
         self.benchmark = Load::Pending;
         self.load(
             cx,
-            move |console| {
-                decode(console.post_long("/api/benchmark", Some(&json!({ "limit": limit }))))
-            },
+            move |console| console.post_long("/api/benchmark", Some(&json!({ "limit": limit }))),
             |page, result, _| page.benchmark = result.into(),
         );
     }
@@ -211,15 +204,7 @@ impl DiagnosticsPage {
         apply: impl FnOnce(&mut Self, Result<T, ApiError>, &mut Context<Self>) + 'static,
     ) {
         let console = self.console.clone();
-        let request = cx.background_spawn(async move { request(console) });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |page, cx| {
-                apply(page, result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        crate::ui::request(cx, move || request(console), apply);
         cx.notify();
     }
 
@@ -231,29 +216,19 @@ impl DiagnosticsPage {
             return;
         };
         self.export_result = None;
-        let bytes = match serde_json::to_vec_pretty(&redacted_report(status)) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.export_result = Some(Err(error.to_string()));
-                cx.notify();
-                return;
-            }
-        };
+        let report = redacted_report(status);
         self.saving = true;
-        let save = platform::save_file(cx, REPORT_NAME, bytes);
-        cx.spawn(async move |this, cx| {
-            let result = save
-                .await
-                .map(|path| path.map(|_| ()))
-                .map_err(|error| error.to_string());
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::files::export(
+            cx,
+            move || {
+                let bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
+                Ok((REPORT_NAME, std::io::Cursor::new(bytes)))
+            },
+            |page, result, _| {
                 page.saving = false;
-                page.export_result = result.transpose();
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                page.export_result = result.map(|path| path.map(|_| ())).transpose();
+            },
+        );
     }
 
     fn action(
@@ -264,18 +239,10 @@ impl DiagnosticsPage {
         run: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let p = self.palette;
-        button(id, label, p)
-            .debug_selector(move || id.into())
-            .when(enabled, |button| {
-                button
-                    .tab_index(0)
-                    .focus(move |style| style.border_color(p.accent))
-                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| run(page, cx)))
-            })
-            .border_1()
-            .border_color(p.edge)
-            .opacity(if enabled { 1. } else { 0.5 })
+        page_action(self.palette, id, label, enabled, cx, move |page, _, cx| {
+            run(page, cx)
+        })
+        .debug_selector(move || id.into())
     }
 
     fn render_checks(&self) -> Div {
@@ -616,12 +583,7 @@ impl Render for DiagnosticsPage {
             .child(
                 actions()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(25.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(lang.text("诊断", "Diagnostics")),
-                    )
+                    .child(crate::ui::page_heading(lang.text("诊断", "Diagnostics"), p))
                     .child(export),
             )
             .when_some(self.export_result.as_ref(), |page, result| {
@@ -672,48 +634,15 @@ impl Render for DiagnosticsPage {
     }
 }
 
-fn column() -> Div {
-    div().w_full().min_w_0().flex().flex_col().gap(px(8.))
-}
-
-fn actions() -> Div {
-    div()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.))
-}
-
 fn section(title: &'static str, p: Palette, controls: Div, content: Div) -> Div {
-    column()
-        .bg(p.card)
-        .border_1()
-        .border_color(p.edge)
-        .rounded(px(14.))
-        .p(px(14.))
+    card(p)
         .child(
             actions()
                 .justify_between()
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
+                .child(section_title(title, p))
                 .child(controls),
         )
         .child(content)
-}
-
-fn decode<T: serde::de::DeserializeOwned>(
-    response: Result<Value, ApiError>,
-) -> Result<T, ApiError> {
-    serde_json::from_value(response?).map_err(|error| ApiError {
-        status: Some(200),
-        message: format!("Invalid console response ({error})"),
-        body: Value::Null,
-    })
 }
 
 fn percent(value: f64) -> String {

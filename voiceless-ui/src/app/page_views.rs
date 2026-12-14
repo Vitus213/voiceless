@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, AppContext as _, Context, Entity, IntoElement as _, ParentElement as _,
     Styled as _, Window, div, px,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Tab, VoicelessApp};
 use crate::{
@@ -27,12 +27,54 @@ pub(super) struct PageViews {
     diagnostics: Option<Entity<DiagnosticsPage>>,
     engine: Option<Entity<EnginePage>>,
     history: Option<Entity<HistoryPage>>,
+    media_poll: Option<gpui::Task<()>>,
     jobs: Option<Entity<JobsPage>>,
     meetings: Option<Entity<MeetingsPage>>,
     modes: Option<Entity<ModesPage>>,
     review: Option<Entity<ReviewPage>>,
     setup: Option<Entity<SetupPage>>,
     vocabulary: Option<Entity<VocabularyPage>>,
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn mounting_a_page_leaves_hidden_editors_idle(cx: &mut gpui::TestAppContext) {
+    use super::{Language, e2e_tests::connected_page};
+    use std::{cell::Cell, rc::Rc};
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = connected_page(Tab::Annotation, cx, Default::default());
+        app.language = Language::English;
+        window.focus(&app.focus_handle);
+        app
+    });
+    cx.simulate_resize(gpui::size(px(1180.), px(980.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("1");
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |app, _| app.tab), Tab::Overview);
+    let notifications = Rc::new(Cell::new(0));
+    app.update(cx, |app, cx| {
+        let count = notifications.clone();
+        cx.observe(app.pages.annotation.as_ref().unwrap(), move |_, _, _| {
+            count.set(count.get() + 1);
+        })
+        .detach();
+    });
+    cx.simulate_keystrokes("3");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.tab, Tab::History);
+        assert!(app.pages.history.is_some());
+    });
+    assert_eq!(notifications.get(), 0, "unrelated page mount");
+    cx.simulate_keystrokes("t");
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |app, _| app.theme),
+        crate::theme::ThemeMode::Light
+    );
+    assert_eq!(notifications.get(), 1, "theme change");
 }
 
 impl VoicelessApp {
@@ -42,15 +84,21 @@ impl VoicelessApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Retained pages already have the window style. Mount only the new page.
+        macro_rules! page {
+            ($slot:ident, $ty:ident $(, $arg:expr)*) => {{
+                let view = self.pages.$slot.get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        let mut view = $ty::new($($arg,)* cx);
+                        view.set_style(p, self.language, cx);
+                        view
+                    })
+                });
+                view.clone().into_any_element()
+            }};
+        }
         if self.tab == Tab::Annotation {
-            let view = self.pages.annotation.get_or_insert_with(|| {
-                cx.new(|cx| {
-                    let mut view = AnnotationPage::new(p, cx);
-                    view.set_language(self.language, cx);
-                    view
-                })
-            });
-            return view.clone().into_any_element();
+            return page!(annotation, AnnotationPage, p);
         }
         if self.tab == Tab::Hotkeys {
             return self.render_hotkeys(p, window, cx).into_any_element();
@@ -60,50 +108,46 @@ impl VoicelessApp {
                 .child(self.language.text("无法连接控制台。若控制台已关闭，请在 config.toml 中设置 [console] enabled = true。", "The console is unavailable. If it is disabled, set [console] enabled = true in config.toml."))
                 .into_any_element();
         };
-        // Mount each page on first visit. Its draft and selection live with
-        // the window across navigation, including a daemon token rotation.
-        let snapshot = || {
-            self.runtime.status.as_ref().map(|status| {
-            json!({"type": "snapshot", "status": status, "default_mode": self.runtime.default_mode})
-        }).unwrap_or_default()
-        };
-        let language = self.language;
-        macro_rules! page {
-            ($slot:ident, $ty:ident $(, $configure:expr)?) => {{
-                if let Some(view) = &self.pages.$slot {
-                    view.clone().into_any_element()
-                } else {
-                    let view = cx.new(|cx| {
-                        let view = $ty::new(console, p, cx);
-                        $(let view = {
-                            let mut view = view;
-                            ($configure)(&mut view, &snapshot(), cx);
-                            view
-                        };)?
-                        view
-                    });
-                    self.pages.$slot = Some(view.clone());
-                    self.update_page_style(cx);
-                    view.into_any_element()
+        if self.pages.media_poll.is_none()
+            && matches!(self.tab, Tab::Jobs | Tab::Meetings | Tab::Review)
+        {
+            // Retained pages refresh on return. New pages load in their constructors.
+            self.refresh_media(true, cx);
+            let interval =
+                std::time::Duration::from_millis(if self.tab == Tab::Review { 3000 } else { 1200 });
+            self.pages.media_poll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(interval).await;
+                    if this
+                        .update(cx, |app, cx| app.refresh_media(false, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }};
+            }));
         }
         match self.tab {
-            Tab::History => page!(history, HistoryPage),
-            Tab::Setup => page!(setup, SetupPage, SetupPage::on_event),
-            Tab::Engine => page!(engine, EnginePage, EnginePage::on_event),
-            Tab::Vocabulary => page!(vocabulary, VocabularyPage),
-            Tab::Jobs => page!(jobs, JobsPage, JobsPage::on_event),
-            Tab::Review => page!(review, ReviewPage, ReviewPage::on_event),
-            Tab::Diagnostics => page!(diagnostics, DiagnosticsPage),
+            Tab::History => page!(history, HistoryPage, console, p),
+            Tab::Setup => page!(setup, SetupPage, console, p, self.runtime.clone()),
+            Tab::Engine => page!(engine, EnginePage, console, p, self.runtime.clone()),
+            Tab::Vocabulary => page!(vocabulary, VocabularyPage, console, p),
+            Tab::Jobs => page!(jobs, JobsPage, console, p),
+            Tab::Review => page!(review, ReviewPage, console, p),
+            Tab::Diagnostics => page!(diagnostics, DiagnosticsPage, console, p),
             Tab::Meetings => {
                 if let Some(view) = &self.pages.meetings {
                     return view.clone().into_any_element();
                 }
                 let view = cx.new(|cx| {
-                    let mut view = MeetingsPage::new(console.clone(), p, cx);
-                    view.set_language(language, cx);
-                    view.on_event(&snapshot(), cx);
+                    let runtime = self
+                        .runtime
+                        .borrow()
+                        .status
+                        .as_ref()
+                        .map(|s| s.runtime_id.clone());
+                    let mut view = MeetingsPage::new(console, p, runtime, cx);
+                    view.set_style(p, self.language, cx);
                     view
                 });
                 cx.subscribe_in(
@@ -119,9 +163,11 @@ impl VoicelessApp {
                                 && let Some(console) = app.console.clone()
                             {
                                 let p = Palette::for_mode(app.theme);
-                                app.pages.review =
-                                    Some(cx.new(|cx| ReviewPage::new(console, p, cx)));
-                                app.update_page_style(cx);
+                                app.pages.review = Some(cx.new(|cx| {
+                                    let mut view = ReviewPage::new(console, p, cx);
+                                    view.set_style(p, app.language, cx);
+                                    view
+                                }));
                             }
                             if let Some(review) = &app.pages.review {
                                 review.update(cx, |view, cx| view.open_meeting(id, cx));
@@ -139,7 +185,7 @@ impl VoicelessApp {
                 }
                 let view = cx.new(|cx| {
                     let mut view = ModesPage::new(console, p, cx);
-                    view.set_language(language);
+                    view.set_style(p, self.language, cx);
                     view
                 });
                 cx.subscribe(&view, |app, _, _: &ModesChanged, cx| {
@@ -162,10 +208,7 @@ impl VoicelessApp {
         macro_rules! theme {
             ($($slot:ident),*) => {$({
                 if let Some(view) = &self.pages.$slot {
-                    view.update(cx, |view, cx| {
-                        view.set_palette(p, cx);
-                        view.set_language(language, cx);
-                    });
+                    view.update(cx, |view, cx| view.set_style(p, language, cx));
                 }
             })*};
         }
@@ -176,26 +219,36 @@ impl VoicelessApp {
             history,
             jobs,
             meetings,
+            modes,
             review,
-            setup
+            setup,
+            vocabulary
         );
-        if let Some(view) = &self.pages.vocabulary {
-            view.update(cx, |view, cx| {
-                view.set_palette(p);
-                view.set_language(language);
-                cx.notify();
-            });
-        }
-        if let Some(view) = &self.pages.modes {
-            view.update(cx, |view, cx| {
-                view.set_palette(p);
-                view.set_language(language);
-                cx.notify();
-            });
+    }
+
+    fn refresh_media(&self, entering: bool, cx: &mut Context<Self>) {
+        match self.tab {
+            Tab::Jobs => {
+                if let Some(view) = &self.pages.jobs {
+                    view.update(cx, JobsPage::poll);
+                }
+            }
+            Tab::Meetings => {
+                if let Some(view) = &self.pages.meetings {
+                    view.update(cx, |page, cx| page.poll(entering, cx));
+                }
+            }
+            Tab::Review => {
+                if let Some(view) = &self.pages.review {
+                    view.update(cx, |page, cx| page.poll(entering, cx));
+                }
+            }
+            _ => {}
         }
     }
 
     pub(super) fn route_leave(&mut self, cx: &mut Context<Self>) {
+        self.pages.media_poll = None;
         match self.tab {
             Tab::Hotkeys => self.deactivate_hotkey_page(cx),
             Tab::History => {
@@ -243,51 +296,69 @@ impl VoicelessApp {
         }
     }
 
-    pub(super) fn uses_page_event(&self, kind: Option<&str>) -> bool {
-        match kind {
-            Some("log" | "output") => false,
-            None | Some("snapshot" | "engine" | "config-apply") => true,
-            Some("meeting") => {
-                self.pages.meetings.is_some()
-                    || self.pages.review.is_some()
-                    || self.pages.jobs.is_some()
-            }
-            Some("state" | "backend-selected" | "devices-loaded" | "error")
-                if self.tab == Tab::Diagnostics =>
-            {
-                true
-            }
-            _ => self.pages.setup.is_some(),
-        }
-    }
-
-    pub(super) fn forward_page_event(&self, event: &Value, cx: &mut Context<Self>) {
-        macro_rules! stream {
-            ($($slot:ident),*) => {$({
-                if let Some(view) = &self.pages.$slot {
-                    view.update(cx, |view, cx| view.on_event(event, cx));
-                }
-            })*};
-        }
-        stream!(jobs, meetings, review, setup, engine);
-        if matches!(
-            event["type"].as_str(),
-            Some("snapshot" | "config-apply" | "engine")
-        ) || event.is_null()
+    pub(super) fn forward_page_event(&self, event: &Value, replaced: bool, cx: &mut Context<Self>) {
+        let kind = event["type"].as_str();
+        let config = matches!(kind, None | Some("snapshot" | "engine" | "config-apply"));
+        if let Some(view) = &self.pages.setup
+            && (config
+                || matches!(
+                    kind,
+                    Some(
+                        "state"
+                            | "ready"
+                            | "paused"
+                            | "hotkey"
+                            | "phase"
+                            | "transcript"
+                            | "level"
+                            | "finalized"
+                            | "cancelled"
+                            | "error"
+                    )
+                ))
         {
-            let report = self
-                .runtime
-                .status
-                .as_ref()
-                .map(|status| &status.config_apply)
-                .unwrap_or(&Value::Null);
+            view.update(cx, |page, cx| page.on_runtime(config, replaced, cx));
+        }
+        if config {
+            if let Some(view) = &self.pages.engine {
+                view.update(cx, |page, cx| page.on_runtime(kind, cx));
+            }
             if let Some(view) = &self.pages.vocabulary {
+                let runtime = self.runtime.borrow();
+                let report = runtime
+                    .status
+                    .as_ref()
+                    .map(|s| &s.config_apply)
+                    .unwrap_or(&Value::Null);
                 view.update(cx, |view, cx| view.update_apply(report, cx));
             }
         }
+        if matches!(
+            kind,
+            Some("meeting" | "snapshot" | "config-apply" | "engine")
+        ) {
+            if let Some(view) = &self.pages.jobs {
+                view.update(cx, |page, cx| page.on_event(event, cx));
+            }
+            if let Some(view) = &self.pages.review {
+                view.update(cx, |page, cx| page.on_event(event, cx));
+            }
+        }
+        if matches!(kind, None | Some("snapshot" | "meeting"))
+            && let Some(view) = &self.pages.meetings
+        {
+            let runtime = self.runtime.borrow();
+            view.update(cx, |page, cx| {
+                page.on_event(
+                    event,
+                    runtime.status.as_ref().map(|s| s.runtime_id.as_str()),
+                    cx,
+                )
+            });
+        }
         if self.tab == Tab::Diagnostics
             && matches!(
-                event["type"].as_str(),
+                kind,
                 Some(
                     "snapshot"
                         | "engine"

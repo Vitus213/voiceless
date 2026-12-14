@@ -118,7 +118,7 @@ fn execute_http(
         Action::Resume => ("/api/session/pause", None, Some(false)),
         Action::Repaste => ("/api/session/repaste", None, None),
         Action::Status => {
-            let mut reply = console.get("/api/status").map_err(ControlError::Console)?;
+            let mut reply: Value = console.get("/api/status").map_err(ControlError::Console)?;
             if !reply["state"].is_string() {
                 return Err(ControlError::Runtime(
                     "the runtime did not report a state".to_owned(),
@@ -142,7 +142,7 @@ fn execute_http(
     if let Some(id) = scope.session_id {
         body.insert("session_id".to_owned(), Value::from(id));
     }
-    let mut reply = console
+    let mut reply: Value = console
         .post(path, Some(&Value::Object(body)))
         .map_err(ControlError::Console)?;
     if reply["ok"] != true {

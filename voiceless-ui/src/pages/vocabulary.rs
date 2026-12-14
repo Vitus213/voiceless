@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use gpui::InteractiveElement as _;
 use gpui::{
     AppContext as _, Context, Div, Entity, ParentElement as _, Render, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
@@ -8,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::api::client::{ApiError, ConsoleClient};
-use crate::app::config::{ApplyState, ConfigDraft, ConflictResolution, SaveOutcome, SaveRequest};
-use crate::platform::{pick_files, save_file};
+use crate::app::config::{ApplyState, ConfigDraft, ConflictResolution, SaveRequest};
 use crate::theme::Palette;
+use crate::ui::files::read_local_file;
 use crate::ui::input::{TextChanged, TextInput};
 use crate::ui::{Language, actions, column, field, page_action, section};
 
-use super::modes::{Mode, compare_setting, decode, load_modes, read_local_file};
+use super::modes::{Mode, load_modes};
 
 const TEXT_KEYS: [&str; 7] = [
     "hotwords",
@@ -54,13 +55,6 @@ struct Scope {
     project: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ScopedTerms {
-    #[serde(flatten)]
-    scope: Scope,
-    terms: Terms,
-}
-
 #[derive(Deserialize)]
 struct Collision {
     kind: String,
@@ -96,12 +90,12 @@ struct MergeRequest {
 
 impl MergeRequest {
     fn fetch(&self, console: &ConsoleClient) -> Result<MergePreview, ApiError> {
-        decode(console.post(
+        console.post(
             "/api/text/vocabulary/merge",
             Some(&json!({
                 "base": self.base, "incoming": self.incoming
             })),
-        )?)
+        )
     }
 }
 
@@ -136,8 +130,43 @@ impl VocabularyDraft {
         )
     }
 
-    fn scopes(&self) -> Vec<ScopedTerms> {
-        Vec::deserialize(self.value("text.scopes")).unwrap_or_default()
+    fn scope_index(&self) -> Option<usize> {
+        self.value("text.scopes")
+            .as_array()?
+            .iter()
+            .position(|item| {
+                item["mode"].as_str() == self.selected.mode.as_deref()
+                    && item["project"].as_str() == self.selected.project.as_deref()
+            })
+    }
+
+    fn rows(&self, list: TermList) -> &[Value] {
+        let value = if self.selected == Scope::default() {
+            self.value(&format!("text.{}", list.key()))
+        } else if let Some(index) = self.scope_index() {
+            &self.value("text.scopes")[index]["terms"][list.key()]
+        } else {
+            return &[];
+        };
+        value.as_array().map_or(&[], Vec::as_slice)
+    }
+
+    fn edit_rows(&mut self, list: TermList, edit: impl FnOnce(&mut Vec<Value>)) {
+        self.import = None;
+        if self.selected == Scope::default() {
+            self.config
+                .edit_array(&format!("text.{}", list.key()), edit);
+        } else if let Some(index) = self.scope_index() {
+            self.config.edit_array("text.scopes", |scopes| {
+                let rows = &mut scopes[index]["terms"][list.key()];
+                if rows.is_null() {
+                    *rows = Value::Array(Vec::new());
+                }
+                if let Some(rows) = rows.as_array_mut() {
+                    edit(rows);
+                }
+            });
+        }
     }
 
     fn terms(&self) -> Terms {
@@ -148,15 +177,8 @@ impl VocabularyDraft {
                 rules: Vec::deserialize(self.value("text.rules")).unwrap_or_default(),
             };
         }
-        self.value("text.scopes")
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|item| {
-                item["mode"].as_str() == self.selected.mode.as_deref()
-                    && item["project"].as_str() == self.selected.project.as_deref()
-            })
-            .and_then(|item| Terms::deserialize(&item["terms"]).ok())
+        self.scope_index()
+            .and_then(|i| Terms::deserialize(&self.value("text.scopes")[i]["terms"]).ok())
             .unwrap_or_default()
     }
 
@@ -167,12 +189,10 @@ impl VocabularyDraft {
             self.config
                 .edit("text.replacements", json!(terms.replacements));
             self.config.edit("text.rules", json!(terms.rules));
-        } else {
-            let mut scopes = self.scopes();
-            if let Some(item) = scopes.iter_mut().find(|item| item.scope == self.selected) {
-                item.terms = terms;
-                self.config.edit("text.scopes", json!(scopes));
-            }
+        } else if let Some(index) = self.scope_index() {
+            self.config.edit_array("text.scopes", |scopes| {
+                scopes[index]["terms"] = json!(terms)
+            });
         }
     }
 
@@ -182,21 +202,21 @@ impl VocabularyDraft {
     }
 
     fn add_scope(&mut self, scope: Scope) {
-        let mut scopes = self.scopes();
-        if scope != Scope::default() && !scopes.iter().any(|item| item.scope == scope) {
-            scopes.push(ScopedTerms {
-                scope: scope.clone(),
-                terms: Terms::default(),
-            });
-            self.config.edit("text.scopes", json!(scopes));
-        }
         self.select(scope);
+        if self.selected != Scope::default() && self.scope_index().is_none() {
+            let mut entry = json!(self.selected);
+            entry["terms"] = json!(Terms::default());
+            self.config
+                .edit_array("text.scopes", |scopes| scopes.push(entry));
+        }
     }
 
     fn remove_scope(&mut self) {
-        let mut scopes = self.scopes();
-        scopes.retain(|item| item.scope != self.selected);
-        self.config.edit("text.scopes", json!(scopes));
+        if let Some(index) = self.scope_index() {
+            self.config.edit_array("text.scopes", |scopes| {
+                scopes.remove(index);
+            });
+        }
         self.select(Scope::default());
     }
 
@@ -232,31 +252,9 @@ impl VocabularyDraft {
     }
 }
 
-#[derive(Clone, Copy)]
-enum TermField {
-    Hotword,
-    From,
-    To,
-    Pattern,
-    Replace,
-}
+const PAGE_SIZE: usize = 6;
 
-impl TermField {
-    fn change(self, terms: &mut Terms, index: usize, text: String) {
-        let value = match self {
-            Self::Hotword => terms.hotwords.get_mut(index),
-            Self::From => terms.replacements.get_mut(index).map(|item| &mut item.from),
-            Self::To => terms.replacements.get_mut(index).map(|item| &mut item.to),
-            Self::Pattern => terms.rules.get_mut(index).map(|item| &mut item.pattern),
-            Self::Replace => terms.rules.get_mut(index).map(|item| &mut item.replace),
-        };
-        if let Some(value) = value {
-            *value = text;
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TermList {
     Hotwords,
     Replacements,
@@ -264,37 +262,28 @@ enum TermList {
 }
 
 impl TermList {
-    fn change(self, terms: &mut Terms, removal: Option<usize>) {
-        fn modify<T: Default>(items: &mut Vec<T>, removal: Option<usize>) {
-            match removal {
-                Some(index) if index < items.len() => {
-                    items.remove(index);
-                }
-                Some(_) => {}
-                None => items.push(T::default()),
-            }
-        }
+    fn key(self) -> &'static str {
         match self {
-            Self::Hotwords => modify(&mut terms.hotwords, removal),
-            Self::Replacements => modify(&mut terms.replacements, removal),
-            Self::Rules => modify(&mut terms.rules, removal),
+            Self::Hotwords => "hotwords",
+            Self::Replacements => "replacements",
+            Self::Rules => "rules",
         }
     }
-}
 
-#[derive(Default)]
-struct TermInputs {
-    hotwords: Vec<Entity<TextInput>>,
-    replacements: Vec<[Entity<TextInput>; 2]>,
-    rules: Vec<[Entity<TextInput>; 2]>,
-}
+    fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Hotwords => &["hotword"],
+            Self::Replacements => &["from", "to"],
+            Self::Rules => &["pattern", "replace"],
+        }
+    }
 
-impl TermInputs {
-    fn iter(&self) -> impl Iterator<Item = &Entity<TextInput>> {
-        self.hotwords
-            .iter()
-            .chain(self.replacements.iter().flatten())
-            .chain(self.rules.iter().flatten())
+    fn empty(self) -> Value {
+        match self {
+            Self::Hotwords => json!(""),
+            Self::Replacements => json!(Replacement::default()),
+            Self::Rules => json!(RegexRule::default()),
+        }
     }
 }
 
@@ -310,7 +299,9 @@ pub struct VocabularyPage {
     saved: bool,
     exported: bool,
     draft: Option<VocabularyDraft>,
-    entries: TermInputs,
+    list: TermList,
+    offset: usize,
+    entries: Vec<Entity<TextInput>>,
     threshold: Entity<TextInput>,
     threshold_invalid: bool,
     project: Entity<TextInput>,
@@ -325,6 +316,12 @@ pub struct VocabularyPage {
     apply_sent: bool,
     apply_report: Value,
     palette_changed: bool,
+}
+
+impl crate::app::ConfigEditor for VocabularyPage {
+    fn config_mut(&mut self) -> Option<&mut ConfigDraft> {
+        Some(&mut self.draft.as_mut()?.config)
+    }
 }
 
 impl VocabularyPage {
@@ -366,7 +363,9 @@ impl VocabularyPage {
             saved: false,
             exported: false,
             draft: None,
-            entries: TermInputs::default(),
+            list: TermList::Hotwords,
+            offset: 0,
+            entries: Vec::new(),
             threshold,
             threshold_invalid: false,
             project,
@@ -386,22 +385,21 @@ impl VocabularyPage {
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
+        self.palette_changed |= self.palette != palette;
         self.palette = palette;
-        self.palette_changed = true;
-    }
-
-    pub fn set_language(&mut self, language: Language) {
         self.language = language;
+        cx.notify();
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
         self.editing_scope
             || self.threshold_invalid
             || self.importing
-            || self.draft.as_ref().is_some_and(|draft| {
-                draft.config.is_dirty() || draft.config.is_saving() || draft.import.is_some()
-            })
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.config.is_dirty() || draft.import.is_some())
     }
 
     pub fn update_apply(&mut self, report: &Value, cx: &mut Context<Self>) {
@@ -428,10 +426,10 @@ impl VocabularyPage {
         }
         self.loading_modes = true;
         let console = self.console.clone();
-        let fetch = cx.background_spawn(async move { load_modes(&console) });
-        cx.spawn(async move |this, cx| {
-            let answer = fetch.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || load_modes(&console),
+            move |page, answer, _| {
                 page.loading_modes = false;
                 match answer {
                     Ok(modes) => {
@@ -440,10 +438,8 @@ impl VocabularyPage {
                     }
                     Err(error) => page.mode_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn load_config(&mut self, cx: &mut Context<Self>) {
@@ -459,38 +455,27 @@ impl VocabularyPage {
         self.loading = true;
         self.error = None;
         let console = self.console.clone();
-        let fetch = cx.background_spawn(async move { console.get("/api/config") });
-        cx.spawn(async move |this, cx| {
-            let answer = fetch.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || ConfigDraft::load(&console),
+            move |page, answer, cx| {
                 page.loading = false;
                 match answer {
-                    Ok(response) => {
-                        if let Some(mut config) = ConfigDraft::from_config(response) {
-                            config.update_apply(&page.apply_report);
-                            let mut draft = VocabularyDraft::new(config);
-                            if let Some(previous) = &page.draft {
-                                draft.selected.clone_from(&previous.selected);
-                            }
-                            page.draft = Some(draft);
-                            page.saved = false;
-                            page.rebuild(cx);
-                        } else {
-                            page.error = Some(page.invalid_response().to_owned());
+                    Ok(mut config) => {
+                        config.update_apply(&page.apply_report);
+                        let mut draft = VocabularyDraft::new(config);
+                        if let Some(previous) = &page.draft {
+                            draft.selected.clone_from(&previous.selected);
                         }
+                        page.draft = Some(draft);
+                        page.saved = false;
+                        page.rebuild(cx);
                     }
                     Err(error) => page.error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
-    }
-
-    fn invalid_response(&self) -> &'static str {
-        self.language
-            .text("设置接口返回无效数据", "Invalid settings response")
     }
 
     fn invalidate_preview(&mut self) {
@@ -499,76 +484,60 @@ impl VocabularyPage {
         self.preview = None;
     }
 
-    fn term_input(
-        &self,
-        label: TermField,
-        index: usize,
-        value: String,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextInput> {
-        let input = cx.new(|cx| TextInput::new(value, "", self.palette, cx));
-        cx.subscribe(&input, move |page, input, _: &TextChanged, cx| {
-            if let Some(draft) = &mut page.draft {
-                let mut terms = draft.terms();
-                label.change(&mut terms, index, input.read(cx).text().to_owned());
-                draft.replace_terms(terms);
-                page.saved = false;
-                page.invalidate_preview();
-                cx.notify();
-            }
-        })
-        .detach();
-        input
+    fn rebuild_entries(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_preview();
+        self.show_entries(0, cx);
     }
 
-    fn rebuild_entries(&mut self, cx: &mut Context<Self>) {
-        let terms = self
-            .draft
-            .as_ref()
-            .map(VocabularyDraft::terms)
-            .unwrap_or_default();
-        self.entries = TermInputs {
-            hotwords: terms
-                .hotwords
-                .into_iter()
-                .enumerate()
-                .map(|(i, text)| self.term_input(TermField::Hotword, i, text, cx))
-                .collect(),
-            replacements: terms
-                .replacements
-                .into_iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    [
-                        self.term_input(TermField::From, i, item.from, cx),
-                        self.term_input(TermField::To, i, item.to, cx),
-                    ]
+    fn show_entries(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let Some(draft) = &self.draft else { return };
+        let list = self.list;
+        let rows = draft.rows(list);
+        let range = crate::ui::PageRange::new(rows.len(), offset, PAGE_SIZE);
+        self.offset = range.indices.start;
+        self.entries.clear();
+        for index in range.indices {
+            let row = &rows[index];
+            for &key in list.fields() {
+                let cell = if list == TermList::Hotwords {
+                    row
+                } else {
+                    &row[key]
+                };
+                let input = cx.new(|cx| {
+                    TextInput::new(
+                        cell.as_str().unwrap_or_default().to_owned(),
+                        "",
+                        self.palette,
+                        cx,
+                    )
+                });
+                cx.subscribe(&input, move |page, input, _: &TextChanged, cx| {
+                    if let Some(draft) = &mut page.draft {
+                        draft.edit_rows(list, |rows| {
+                            let row = &mut rows[index];
+                            let cell = if list == TermList::Hotwords {
+                                row
+                            } else {
+                                &mut row[key]
+                            };
+                            *cell = Value::String(input.read(cx).text().to_owned());
+                        });
+                        page.saved = false;
+                        page.invalidate_preview();
+                        cx.notify();
+                    }
                 })
-                .collect(),
-            rules: terms
-                .rules
-                .into_iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    [
-                        self.term_input(TermField::Pattern, i, item.pattern, cx),
-                        self.term_input(TermField::Replace, i, item.replace, cx),
-                    ]
-                })
-                .collect(),
-        };
-        self.invalidate_preview();
+                .detach();
+                self.entries.push(input);
+            }
+        }
         cx.notify();
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         if let Some(draft) = &mut self.draft {
-            if draft.selected != Scope::default()
-                && !draft
-                    .scopes()
-                    .iter()
-                    .any(|item| item.scope == draft.selected)
-            {
+            if draft.selected != Scope::default() && draft.scope_index().is_none() {
                 draft.select(Scope::default());
             }
             let threshold = draft
@@ -584,26 +553,32 @@ impl VocabularyPage {
 
     fn modify_terms(
         &mut self,
-        list: TermList,
         removal: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(draft) = &mut self.draft else { return };
-        let mut terms = draft.terms();
-        list.change(&mut terms, removal);
-        draft.replace_terms(terms);
-        self.saved = false;
-        self.rebuild_entries(cx);
-        if removal.is_none() {
-            let new = match list {
-                TermList::Hotwords => self.entries.hotwords.last(),
-                TermList::Replacements => self.entries.replacements.last().map(|pair| &pair[0]),
-                TermList::Rules => self.entries.rules.last().map(|pair| &pair[0]),
-            };
-            if let Some(input) = new {
-                input.read(cx).focus(window);
+        let list = self.list;
+        draft.edit_rows(list, |rows| match removal {
+            Some(i) => {
+                rows.remove(i);
             }
+            None => rows.push(list.empty()),
+        });
+        self.saved = false;
+        self.invalidate_preview();
+        self.show_entries(
+            if removal.is_some() {
+                self.offset
+            } else {
+                usize::MAX
+            },
+            cx,
+        );
+        if removal.is_none() {
+            self.entries[self.entries.len() - list.fields().len()]
+                .read(cx)
+                .focus(window);
         }
     }
 
@@ -628,21 +603,16 @@ impl VocabularyPage {
         let generation = self.preview_generation;
         self.preview_pending = true;
         let console = self.console.clone();
-        let fetch =
-            cx.background_spawn(
-                async move { decode(console.post("/api/text/preview", Some(&wire))?) },
-            );
-        cx.spawn(async move |this, cx| {
-            let answer = fetch.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.post("/api/text/preview", Some(&wire)),
+            move |page, answer, _| {
                 if page.preview_generation == generation {
                     page.preview_pending = false;
                     page.preview = Some(answer);
-                    cx.notify();
                 }
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -654,34 +624,19 @@ impl VocabularyPage {
         self.importing = true;
         self.error = None;
         let initial = draft.prepare_import(Value::Null);
-        let picker = pick_files(cx, false);
-        let executor = cx.background_executor().clone();
         let console = self.console.clone();
         let l = self.language;
-        cx.spawn(async move |this, cx| {
-            let result = match picker.await {
-                Ok(Some(paths)) => {
-                    executor
-                        .spawn(async move {
-                            let path = paths.first().ok_or_else(|| {
-                                l.text("未选择词库文件", "No vocabulary file selected")
-                                    .to_owned()
-                            })?;
-                            let incoming = read_vocabulary(path, l)?;
-                            let request = MergeRequest {
-                                incoming,
-                                ..initial
-                            };
-                            let preview =
-                                request.fetch(&console).map_err(|error| error.to_string())?;
-                            Ok(Some((request, preview)))
-                        })
-                        .await
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::files::import(
+            cx,
+            move |path| {
+                let request = MergeRequest {
+                    incoming: read_vocabulary(path, l)?,
+                    ..initial
+                };
+                let preview = request.fetch(&console).map_err(|e| e.to_string())?;
+                Ok((request, preview))
+            },
+            |page, result, _| {
                 page.importing = false;
                 match result {
                     Ok(Some((request, preview))) => {
@@ -701,31 +656,26 @@ impl VocabularyPage {
                     Ok(None) => {}
                     Err(error) => page.error = Some(error),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     fn export(&mut self, cx: &mut Context<Self>) {
         let Some(draft) = &self.draft else { return };
         self.exported = false;
         self.error = None;
-        let bytes =
-            serde_json::to_vec_pretty(&draft.terms()).expect("vocabulary is JSON serializable");
-        let export = save_file(cx, "voiceless-vocabulary.json", bytes);
-        cx.spawn(async move |this, cx| {
-            let result = export.await;
-            let _ = this.update(cx, |page, cx| {
-                match result {
-                    Ok(path) => page.exported = path.is_some(),
-                    Err(error) => page.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let terms = draft.terms();
+        crate::ui::files::export(
+            cx,
+            move || {
+                let bytes = serde_json::to_vec_pretty(&terms).map_err(|e| e.to_string())?;
+                Ok(("voiceless-vocabulary.json", std::io::Cursor::new(bytes)))
+            },
+            |page, result, _| match result {
+                Ok(path) => page.exported = path.is_some(),
+                Err(error) => page.error = Some(error),
+            },
+        );
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -737,34 +687,22 @@ impl VocabularyPage {
         };
         self.error = None;
         self.saved = false;
-        let id = request.id;
-        let console = self.console.clone();
-        let save = cx.background_spawn(async move {
-            console.put_config_fields(&request.revision, request.fields)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = save.await;
-            let _ = this.update(cx, |page, cx| {
-                if let Some(draft) = &mut page.draft {
-                    match draft.config.finish_save(id, result) {
-                        SaveOutcome::Saved => {
-                            page.saved = true;
-                            page.apply_sent = false;
-                            if !draft.config.is_dirty() && !page.threshold_invalid {
-                                page.rebuild(cx);
-                            }
-                        }
-                        SaveOutcome::InvalidResponse => {
-                            page.error = Some(page.invalid_response().to_owned())
-                        }
-                        _ => {}
+        request.submit(
+            self.console.clone(),
+            self.language,
+            cx,
+            |page, saved, cx| {
+                if saved {
+                    page.saved = true;
+                    page.apply_sent = false;
+                    if !page.threshold_invalid
+                        && page.draft.as_ref().is_some_and(|d| !d.config.is_dirty())
+                    {
+                        page.rebuild(cx);
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     fn resolve_conflict(&mut self, resolution: ConflictResolution, cx: &mut Context<Self>) {
@@ -795,26 +733,22 @@ impl VocabularyPage {
         self.applying = true;
         self.error = None;
         let console = self.console.clone();
-        let request = cx.background_spawn(async move {
-            console.post("/api/engine/reload", Some(&json!({"revision": revision})))
-        });
-        cx.spawn(async move |this, cx| {
-            let answer = request.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.apply_config(&revision),
+            move |page, answer, cx| {
                 page.applying = false;
                 match answer {
-                    Ok(body) => {
-                        if let Some(report) = body.get("config_apply") {
-                            page.update_apply(report, cx);
+                    Ok(report) => {
+                        if let Some(report) = report {
+                            page.update_apply(&report, cx);
                         }
                         page.apply_sent = true;
                     }
                     Err(error) => page.error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 }
@@ -843,12 +777,21 @@ impl VocabularyPage {
                 }
                 page.rebuild_entries(cx);
             })
+            .debug_selector(|| "terms-global".into())
             .when(*selected == Scope::default(), |button| {
                 button.bg(p.accent_dim)
             }),
         );
-        for (index, item) in draft.scopes().into_iter().enumerate() {
-            let scope = item.scope;
+        for (index, item) in draft
+            .value("text.scopes")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Ok(scope) = Scope::deserialize(item) else {
+                continue;
+            };
             let name = scope.mode.as_deref().map(|id| {
                 self.mode_list
                     .iter()
@@ -875,6 +818,7 @@ impl VocabularyPage {
                         page.rebuild_entries(cx);
                     },
                 )
+                .debug_selector(move || format!("terms-scope-{index}"))
                 .when(is_selected, |button| button.bg(p.accent_dim)),
             );
         }
@@ -996,124 +940,115 @@ impl VocabularyPage {
     fn render_terms(&self, draft: &VocabularyDraft, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let l = self.language;
-        let remove = |list, id, index, cx: &mut Context<Self>| {
-            page_action(
-                p,
-                (id, index),
-                l.text("移除", "Remove"),
-                true,
-                cx,
-                move |page, window, cx| page.modify_terms(list, Some(index), window, cx),
-            )
-        };
-        let add = |list, id, label, cx: &mut Context<Self>| {
-            page_action(p, id, label, true, cx, move |page, window, cx| {
-                page.modify_terms(list, None, window, cx)
-            })
-        };
-        let hotwords = section(l.text("热词", "Hotwords"), p)
-            .child(div().text_color(p.muted).child(l.text(
-                "至少两个汉字的热词可用于谐音纠正。",
-                "Chinese hotwords with at least two characters can correct sound-alikes.",
-            )))
-            .children(
-                self.entries
-                    .hotwords
-                    .iter()
-                    .enumerate()
-                    .map(|(index, input)| {
-                        column()
-                            .child(field(l.text("热词", "Hotword"), input.clone(), p))
-                            .child(actions().child(remove(
-                                TermList::Hotwords,
-                                "vocabulary-remove-hotword",
-                                index,
-                                cx,
-                            )))
-                    }),
-            );
-        let hotwords = hotwords
-            .child(actions().child(add(
-                TermList::Hotwords,
-                "vocabulary-add-hotword",
-                l.text("添加热词", "Add hotword"),
-                cx,
-            )))
-            .child(field(
-                l.text("读音相似度阈值", "Pronunciation similarity threshold"),
-                self.threshold.clone(),
-                p,
-            ))
-            .when(self.threshold_invalid, |group| {
-                group.child(div().text_color(p.err).child(l.text(
-                    "请输入 0.5 到 1.0 之间的值。",
-                    "Enter a value between 0.5 and 1.0.",
-                )))
-            });
-        let replacements = section(l.text("替换", "Replacements"), p).children(
-            self.entries
-                .replacements
-                .iter()
-                .enumerate()
-                .map(|(index, [from, to])| {
-                    column()
-                        .child(field(l.text("查找文字", "Find text"), from.clone(), p))
-                        .child(field(l.text("替换为", "Replace with"), to.clone(), p))
-                        .child(actions().child(remove(
-                            TermList::Replacements,
-                            "vocabulary-remove-replacement",
-                            index,
-                            cx,
-                        )))
-                }),
+        let list = self.list;
+        let count = draft.rows(list).len();
+        let tabs = actions().children(
+            [
+                (TermList::Hotwords, l.text("热词", "Hotwords")),
+                (TermList::Replacements, l.text("替换", "Replacements")),
+                (TermList::Rules, l.text("正则", "Regular expressions")),
+            ]
+            .into_iter()
+            .map(|(kind, title)| {
+                page_action(p, kind.key(), title, true, cx, move |page, _, cx| {
+                    page.list = kind;
+                    page.show_entries(0, cx);
+                })
+                .when(kind == list, |btn| btn.bg(p.accent_dim))
+                .debug_selector(move || format!("terms-{}", kind.key()))
+            }),
         );
-        let replacements = replacements.child(actions().child(add(
-            TermList::Replacements,
-            "vocabulary-add-replacement",
-            l.text("添加替换", "Add replacement"),
-            cx,
-        )));
-        let pattern_error = self
+        let range = crate::ui::PageRange::new(count, self.offset, PAGE_SIZE);
+        let mut panel =
+            column()
+                .child(tabs)
+                .children(range.controls("terms", l, p, cx, Self::show_entries));
+        let (labels, add) = match list {
+            TermList::Hotwords => (
+                [l.text("热词", "Hotword"), ""],
+                l.text("添加热词", "Add hotword"),
+            ),
+            TermList::Replacements => (
+                [
+                    l.text("查找文字", "Find text"),
+                    l.text("替换为", "Replace with"),
+                ],
+                l.text("添加替换", "Add replacement"),
+            ),
+            TermList::Rules => (
+                [
+                    l.text("正则表达式", "Pattern"),
+                    l.text(
+                        "替换为（支持 $1 等捕获组）",
+                        "Replace with (supports capture groups such as $1)",
+                    ),
+                ],
+                l.text("添加正则", "Add regular expression"),
+            ),
+        };
+        let error = self
             .preview
             .as_ref()
             .and_then(|result| result.as_ref().err());
-        let rules = section(l.text("正则", "Regular expressions"), p).children(
-            self.entries
-                .rules
-                .iter()
-                .enumerate()
-                .map(|(index, [pattern, replacement])| {
-                    let value = pattern.read(cx).text();
-                    let invalid = !value.is_empty()
-                        && pattern_error
-                            .is_some_and(|error| error.message.contains(&format!("{value:?}")));
-                    column()
-                        .when(invalid, |rule| {
-                            rule.border_l_2().border_color(p.err).pl(px(8.))
-                        })
-                        .child(field(l.text("正则表达式", "Pattern"), pattern.clone(), p))
-                        .child(field(
-                            l.text(
-                                "替换为（支持 $1 等捕获组）",
-                                "Replace with (supports capture groups such as $1)",
-                            ),
-                            replacement.clone(),
+        for (i, row) in self.entries.chunks(list.fields().len()).enumerate() {
+            let index = self.offset + i;
+            let value = row[0].read(cx).text();
+            let invalid = list == TermList::Rules
+                && !value.is_empty()
+                && error.is_some_and(|e| e.message.contains(&format!("{value:?}")));
+            let mut group =
+                column().when(invalid, |r| r.border_l_2().border_color(p.err).pl(px(8.)));
+            for (col, input) in row.iter().enumerate() {
+                group = group.child(field(
+                    labels[col],
+                    div()
+                        .child(input.clone())
+                        .debug_selector(move || format!("term-{index}-{col}")),
+                    p,
+                ));
+            }
+            panel = panel.child(
+                group.child(
+                    actions().child(
+                        page_action(
                             p,
-                        ))
-                        .child(actions().child(remove(
-                            TermList::Rules,
-                            "vocabulary-remove-regex",
-                            index,
+                            ("remove-term", index),
+                            l.text("移除", "Remove"),
+                            true,
                             cx,
-                        )))
-                }),
+                            move |page, window, cx| page.modify_terms(Some(index), window, cx),
+                        )
+                        .debug_selector(move || format!("remove-term-{index}")),
+                    ),
+                ),
+            );
+        }
+        panel = panel.child(
+            actions().child(
+                page_action(p, "terms-add", add, true, cx, |page, window, cx| {
+                    page.modify_terms(None, window, cx)
+                })
+                .debug_selector(|| "terms-add".into()),
+            ),
         );
-        let rules = rules.child(actions().child(add(
-            TermList::Rules,
-            "vocabulary-add-regex",
-            l.text("添加正则", "Add regular expression"),
-            cx,
-        )));
+        if list == TermList::Hotwords {
+            panel = panel
+                .child(div().text_color(p.muted).child(l.text(
+                    "至少两个汉字的热词可用于谐音纠正。",
+                    "Chinese hotwords with at least two characters can correct sound-alikes.",
+                )))
+                .child(field(
+                    l.text("读音相似度阈值", "Pronunciation similarity threshold"),
+                    self.threshold.clone(),
+                    p,
+                ))
+                .when(self.threshold_invalid, |group| {
+                    group.child(div().text_color(p.err).child(l.text(
+                        "请输入 0.5 到 1.0 之间的值。",
+                        "Enter a value between 0.5 and 1.0.",
+                    )))
+                });
+        }
         let mut cleanups = actions();
         for (key, title, default) in [
             (
@@ -1141,11 +1076,7 @@ impl VocabularyPage {
                 .when(enabled, |button| button.bg(p.accent_dim)),
             );
         }
-        column()
-            .child(hotwords)
-            .child(section(l.text("清理", "Cleanup"), p).child(cleanups))
-            .child(replacements)
-            .child(rules)
+        panel.child(section(l.text("清理", "Cleanup"), p).child(cleanups))
     }
 
     fn render_import(&self, draft: &VocabularyDraft, cx: &mut Context<Self>) -> Div {
@@ -1321,55 +1252,35 @@ impl VocabularyPage {
         if let Some(error) = config.save_error() {
             group = group.child(div().text_color(p.err).child(error.to_owned()));
         }
-        if let Some(conflict) = config.conflict() {
-            group = group
-                .child(div().text_color(p.err).child(l.text(
-                    "这些设置已被其他入口修改。",
-                    "These settings were changed elsewhere.",
-                )))
-                .children(
-                    conflict
-                        .fields
-                        .iter()
-                        .map(|path| compare_setting(config, path, l, p)),
-                )
-                .child(
-                    actions()
-                        .child(page_action(
-                            p,
-                            "vocabulary-use-current",
-                            l.text("采用当前值", "Use current values"),
-                            true,
-                            cx,
-                            |page, _, cx| page.resolve_conflict(ConflictResolution::UseCurrent, cx),
-                        ))
-                        .child(page_action(
-                            p,
-                            "vocabulary-overwrite",
-                            l.text("确认覆盖", "Confirm overwrite"),
-                            true,
-                            cx,
-                            |page, _, cx| page.resolve_conflict(ConflictResolution::Overwrite, cx),
-                        )),
-                );
-        }
+        group = group.children(crate::ui::config_conflict(
+            config,
+            l,
+            p,
+            ["vocabulary-use-current", "vocabulary-overwrite"],
+            true,
+            cx,
+            Self::resolve_conflict,
+        ));
         let dirty = config.is_dirty() || self.threshold_invalid;
         group = group.child(
             actions()
-                .child(page_action(
-                    p,
-                    "vocabulary-save",
-                    l.text("保存词库", "Save vocabulary"),
-                    dirty
-                        && !self.threshold_invalid
-                        && !config.is_saving()
-                        && config.conflict().is_none()
-                        && !self.importing
-                        && !self.applying
-                        && draft.import.is_none(),
-                    cx,
-                    |page, _, cx| page.save(cx),
-                ))
+                .child(
+                    page_action(
+                        p,
+                        "vocabulary-save",
+                        l.text("保存词库", "Save vocabulary"),
+                        dirty
+                            && !self.threshold_invalid
+                            && !config.is_saving()
+                            && config.conflict().is_none()
+                            && !self.importing
+                            && !self.applying
+                            && draft.import.is_none(),
+                        cx,
+                        |page, _, cx| page.save(cx),
+                    )
+                    .debug_selector(|| "terms-save".into()),
+                )
                 .child(page_action(
                     p,
                     "vocabulary-discard",
@@ -1442,7 +1353,7 @@ impl Render for VocabularyPage {
         let mut page = column()
             .w_full()
             .text_color(p.text)
-            .child(div().text_size(px(22.)).child(l.text("词库", "Vocabulary")));
+            .child(crate::ui::page_heading(l.text("词库", "Vocabulary"), p));
         if let Some(error) = &self.error {
             page = page.child(div().text_color(p.err).child(error.clone()));
         }
@@ -1463,10 +1374,10 @@ impl Render for VocabularyPage {
             return page.child(self.render_save(draft, cx));
         }
         page.child(self.render_scope(draft, cx))
-            .child(self.render_import(draft, cx))
-            .child(self.render_preview(cx))
-            .child(self.render_terms(draft, cx))
             .child(self.render_save(draft, cx))
+            .child(self.render_import(draft, cx))
+            .child(self.render_terms(draft, cx))
+            .child(self.render_preview(cx))
     }
 }
 
@@ -1478,6 +1389,142 @@ mod tests {
     use crate::api::fake::{Answer, FakeConsole};
 
     use super::*;
+
+    #[gpui::test]
+    fn dictionary_edits_survive_navigation_and_save_only_changed_lists(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let words: Vec<_> = (0..12).map(|i| format!("word{i}")).collect();
+        let scope =
+            json!({"project":"src","terms":{"rules":[{"pattern":"raw","replace":"clean"}]}});
+        let config = json!({"revision":"r1","text":{"hotwords":words,"replacements":[{"from":"a","to":"b"}],"rules":[],"scopes":[scope]}});
+        let fake = Arc::new(FakeConsole::new(
+            [
+                (
+                    "GET http://127.0.0.1:8790/api/config",
+                    Answer::Json(200, config),
+                ),
+                (
+                    "GET http://127.0.0.1:8790/api/modes",
+                    Answer::Json(200, json!([])),
+                ),
+                (
+                    "PUT http://127.0.0.1:8790/api/config",
+                    Answer::Json(
+                        409,
+                        json!({
+                            "error":"changed", "revision":"r2", "conflicts":["text.hotwords"],
+                            "config":{"text":{"hotwords":["remote"], "replacements":[], "scopes":[]}}
+                        }),
+                    ),
+                ),
+            ],
+            [],
+        ));
+        let console = ConsoleClient::new(
+            Endpoint {
+                base: "http://127.0.0.1:8790".into(),
+                token: "fixture".into(),
+            },
+            fake.clone(),
+        );
+        cx.update(crate::ui::input::register_keybindings);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            VocabularyPage::new(
+                console,
+                Palette::for_mode(crate::theme::ThemeMode::Dark),
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(2400.)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx, "terms-next");
+        click(cx, "term-6-0");
+        cx.simulate_keystrokes("end x y");
+        click(cx, "terms-add");
+        cx.simulate_keystrokes("n e w");
+        view.read_with(cx, |page, _| {
+            assert_eq!(page.draft.as_ref().unwrap().terms().hotwords[12], "new")
+        });
+        click(cx, "remove-term-12");
+        click(cx, "term-11-0");
+        cx.simulate_keystrokes("end z");
+        click(cx, "terms-first");
+        click(cx, "term-0-0");
+        cx.simulate_keystrokes("end q");
+        click(cx, "terms-replacements");
+        click(cx, "term-0-1");
+        cx.simulate_keystrokes("end w");
+        click(cx, "terms-scope-0");
+        click(cx, "terms-rules");
+        click(cx, "term-0-0");
+        cx.simulate_keystrokes("end p");
+        click(cx, "terms-global");
+        click(cx, "terms-save");
+        let request = fake
+            .seen()
+            .into_iter()
+            .find(|r| r.method == Method::Put)
+            .unwrap();
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let mut expected = words;
+        expected[0].push('q');
+        expected[6].push_str("xy");
+        expected[11].push('z');
+        assert_eq!(
+            body,
+            json!({"revision":"r1","fields":{"text.hotwords":expected,"text.replacements":[{"from":"a","to":"bw"}],"text.scopes":[{"project":"src","terms":{"rules":[{"pattern":"rawp","replace":"clean"}]}}]}})
+        );
+        click(cx, "conflicts-last");
+        click(cx, "vocabulary-overwrite");
+        let retry = fake
+            .seen()
+            .into_iter()
+            .filter(|r| r.method == Method::Put)
+            .nth(1)
+            .unwrap();
+        let retry: Value = serde_json::from_str(retry.body.as_deref().unwrap()).unwrap();
+        assert_eq!(retry["revision"], "r2");
+        assert_eq!(retry["fields"], body["fields"]);
+        click(cx, "conflicts-next");
+        click(cx, "vocabulary-use-current");
+        view.read_with(cx, |page, _| {
+            let draft = page.draft.as_ref().unwrap();
+            assert_eq!(draft.terms().hotwords, ["remote"]);
+            assert_eq!(draft.terms().replacements[0].to, "bw");
+            assert_eq!(draft.value("text.scopes"), &body["fields"]["text.scopes"]);
+        });
+    }
+
+    #[test]
+    fn changing_one_scope_preserves_unrelated_scope_fields_and_reverts_cleanly() {
+        let existing = json!({"project":"a", "terms":{"hotwords":["retained"]}});
+        let mut draft = VocabularyDraft::new(
+            ConfigDraft::from_config(json!({
+                "revision":"r1", "text":{"scopes":[existing]}
+            }))
+            .unwrap(),
+        );
+        draft.add_scope(Scope {
+            project: Some("b".into()),
+            ..Default::default()
+        });
+        draft.replace_terms(Terms {
+            hotwords: vec!["added".into()],
+            ..Default::default()
+        });
+        assert_eq!(draft.value("text.scopes")[0], existing);
+        assert_eq!(draft.terms().hotwords, ["added"]);
+        draft.remove_scope();
+        assert!(draft.begin_save().is_none());
+    }
 
     #[test]
     fn import_previews_before_confirmation_and_only_save_persists_the_merge() {
@@ -1532,7 +1579,7 @@ mod tests {
         assert_eq!(fake.seen().len(), 1);
         let save = draft.begin_save().unwrap();
         client
-            .put_config_fields(&save.revision, save.fields)
+            .put_config_fields(&save.revision, &save.fields)
             .unwrap();
         let requests = fake.seen();
         assert_eq!(requests[1].method, Method::Put);

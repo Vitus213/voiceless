@@ -1,14 +1,18 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
+
+use crate::data::Transcript;
+
+/// One writer on the GPUI thread. Pages borrow only after an event is reduced.
+pub type Runtime = std::rc::Rc<std::cell::RefCell<RuntimeState>>;
 
 #[derive(Default)]
 pub struct RuntimeState {
     pub status: Option<Status>,
-    pub default_mode: String,
     pub level: f32,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 pub struct Status {
     pub runtime_id: String,
     pub event_sequence: u64,
@@ -26,7 +30,7 @@ pub struct Status {
     pub last_session: Value,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Session {
     pub id: u64,
@@ -42,39 +46,13 @@ pub struct Session {
     pub output: Value,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Transcript {
-    pub confirmed_segments: Vec<String>,
-    pub partial_text: String,
-    pub authoritative_text: String,
-    pub is_final: bool,
-}
-
-impl Transcript {
-    pub fn display(&self) -> (String, &str) {
-        if self.is_final {
-            let text = if self.authoritative_text.is_empty() {
-                let mut text = self.confirmed_segments.concat();
-                text.push_str(&self.partial_text);
-                text
-            } else {
-                self.authoritative_text.clone()
-            };
-            (text, "")
-        } else {
-            (self.confirmed_segments.concat(), &self.partial_text)
-        }
-    }
-}
-
 impl RuntimeState {
     pub fn disconnect(&mut self) {
         self.status = None;
         self.level = 0.0;
     }
 
-    pub fn apply(&mut self, mut event: Value) -> bool {
+    pub fn apply(&mut self, event: &mut Value) -> bool {
         if event["type"] == "snapshot" {
             return self.snapshot(event);
         }
@@ -92,7 +70,7 @@ impl RuntimeState {
         status.event_sequence = sequence;
         match event["type"].as_str() {
             Some("state") => {
-                status.apply_state(&mut event);
+                status.apply_state(event);
                 if status.state != "recording" {
                     self.level = 0.0;
                 }
@@ -105,15 +83,15 @@ impl RuntimeState {
             }
             Some("engine") => {
                 status.configured = event["configured"].as_bool().unwrap_or(status.configured);
-                status.backend = take_text(&mut event, "backend").unwrap_or_default();
-                status.fallback_backend = take_text(&mut event, "fallback_backend");
-                status.engine = take(&mut event, "engine");
-                status.hotkey = take(&mut event, "hotkey");
-                status.config_apply = take(&mut event, "config_apply");
+                status.backend = take_text(event, "backend").unwrap_or_default();
+                status.fallback_backend = take_text(event, "fallback_backend");
+                status.engine = take(event, "engine");
+                status.hotkey = take(event, "hotkey");
+                status.config_apply = take(event, "config_apply");
             }
-            Some("config-apply") => status.config_apply = take(&mut event, "config_apply"),
-            Some("hotkey") => status.hotkey = take(&mut event, "hotkey"),
-            Some("session") => status.last_session = event,
+            Some("config-apply") => status.config_apply = take(event, "config_apply"),
+            Some("hotkey") => status.hotkey = take(event, "hotkey"),
+            Some("session") => status.last_session = event.take(),
             Some("level")
                 if status.session_id == event["session_id"].as_u64()
                     && status.state == "recording" =>
@@ -123,13 +101,13 @@ impl RuntimeState {
                 };
                 self.level = level.clamp(0.0, 1.0) as f32;
             }
-            _ => return status.apply_session(&mut event),
+            _ => return status.apply_session(event),
         }
         true
     }
 
-    fn snapshot(&mut self, mut event: Value) -> bool {
-        let Ok(next) = serde_json::from_value::<Status>(take(&mut event, "status")) else {
+    fn snapshot(&mut self, event: &mut Value) -> bool {
+        let Ok(next) = serde_json::from_value::<Status>(take(event, "status")) else {
             return false;
         };
         if self.status.as_ref().is_some_and(|old| {
@@ -137,7 +115,6 @@ impl RuntimeState {
         }) {
             return false;
         }
-        self.default_mode = take_text(&mut event, "default_mode").unwrap_or_default();
         self.status = Some(next);
         self.level = 0.0;
         true
@@ -266,14 +243,14 @@ mod tests {
     #[test]
     fn a_reconnect_replaces_the_old_instance_and_discards_queued_events() {
         let mut state = RuntimeState::default();
-        assert!(state.apply(snapshot("first", 13)));
+        assert!(state.apply(&mut snapshot("first", 13)));
         assert!(state.status.as_ref().unwrap().paused);
-        assert!(!state.apply(event(
+        assert!(!state.apply(&mut event(
             "first",
             13,
             json!({"type": "paused", "paused": false})
         )));
-        assert!(state.apply(event(
+        assert!(state.apply(&mut event(
             "first",
             14,
             json!({
@@ -284,13 +261,13 @@ mod tests {
         assert_eq!(state.status.as_ref().unwrap().session_id, Some(3));
         state.disconnect();
         assert!(state.status.is_none());
-        assert!(!state.apply(event(
+        assert!(!state.apply(&mut event(
             "first",
             15,
             json!({"type": "paused", "paused": false})
         )));
-        assert!(state.apply(snapshot("second", 0)));
-        assert!(!state.apply(event(
+        assert!(state.apply(&mut snapshot("second", 0)));
+        assert!(!state.apply(&mut event(
             "first",
             15,
             json!({"type": "paused", "paused": false})
@@ -305,7 +282,7 @@ mod tests {
     #[test]
     fn session_and_engine_updates_match_the_snapshot_shape() {
         let mut state = RuntimeState::default();
-        state.apply(snapshot("current", 5));
+        state.apply(&mut snapshot("current", 5));
         for (sequence, body) in [
             (6, json!({"type": "paused", "paused": false})),
             (
@@ -351,7 +328,7 @@ mod tests {
                 json!({"type": "config-apply", "config_apply": {"state": "failed", "error": "missing model"}}),
             ),
         ] {
-            assert!(state.apply(event("current", sequence, body)));
+            assert!(state.apply(&mut event("current", sequence, body)));
             if sequence == 9 {
                 assert_eq!(state.level, 0.25);
             }
@@ -367,10 +344,9 @@ mod tests {
         assert_eq!(session.phase, "completed");
         assert_eq!(session.devices["asr"], "vulkan");
         assert_eq!(session.injection["method"], "clipboard");
-        assert_eq!(
-            session.transcript.as_ref().unwrap().confirmed_segments,
-            ["你好"]
-        );
+        let transcript = session.transcript.as_ref().unwrap();
+        assert_eq!(transcript.confirmed.as_ref(), "你好");
+        assert_eq!(transcript.partial.as_ref(), "世界");
         assert_eq!(state.level, 0.0);
     }
 }

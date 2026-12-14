@@ -1,53 +1,16 @@
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::Path;
-
 use gpui::{
     AppContext as _, Context, Div, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::api::client::{ApiError, ConsoleClient, encode_component};
-use crate::app::config::{ConfigDraft, ConflictResolution, SaveOutcome};
-use crate::platform::pick_files;
+use crate::app::config::{ConfigDraft, ConflictResolution};
 use crate::theme::Palette;
+use crate::ui::files::read_local_file;
 use crate::ui::input::{TextChanged, TextInput};
 use crate::ui::{Language, actions, column, field, page_action, section};
-
-pub(super) fn decode<T: DeserializeOwned>(body: Value) -> Result<T, ApiError> {
-    serde_json::from_value(body).map_err(|error| ApiError {
-        status: Some(200),
-        message: error.to_string(),
-        body: Value::Null,
-    })
-}
-
-pub(super) fn compare_setting(config: &ConfigDraft, path: &str, l: Language, p: Palette) -> Div {
-    let Some(conflict) = config.conflict() else {
-        return div();
-    };
-    let unset = l.text("未设置", "Not set");
-    let format_value = |value: Option<&Value>, secret: Option<bool>| match (value, secret) {
-        (_, Some(true)) => l.text("已设置", "Configured").to_owned(),
-        (_, Some(false)) | (None, None) => unset.to_owned(),
-        (Some(Value::String(text)), None) => text.clone(),
-        (Some(value), None) => {
-            serde_json::to_string_pretty(value).expect("settings are JSON serializable")
-        }
-    };
-    let current = format_value(conflict.value(path), conflict.secret_is_set(path));
-    let edited = format_value(config.value(path), config.secret_is_set(path));
-    column()
-        .child(path.to_owned())
-        .child(field(
-            l.text("当前值", "Current value"),
-            div().child(current),
-            p,
-        ))
-        .child(field(l.text("修改值", "Your edit"), div().child(edited), p))
-}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -86,7 +49,7 @@ impl Mode {
 }
 
 pub(super) fn load_modes(console: &ConsoleClient) -> Result<Vec<Mode>, ApiError> {
-    let mut modes = decode::<Vec<Mode>>(console.get("/api/modes")?)?;
+    let mut modes = console.get::<Vec<Mode>>("/api/modes")?;
     modes.sort_by_key(|mode| mode.sort_order);
     Ok(modes)
 }
@@ -145,12 +108,12 @@ enum ModeChange {
 impl ModeRequest {
     fn send(self, console: &ConsoleClient) -> Result<ModeChange, ApiError> {
         match self {
-            Self::Create(fields) => {
-                decode(console.post("/api/modes", Some(&json!(fields)))?).map(ModeChange::Upsert)
-            }
-            Self::Update(id, fields) => {
-                decode(console.put(&mode_path(&id), &json!(fields))?).map(ModeChange::Upsert)
-            }
+            Self::Create(fields) => console
+                .post("/api/modes", Some(&json!(fields)))
+                .map(ModeChange::Upsert),
+            Self::Update(id, fields) => console
+                .put(&mode_path(&id), &json!(fields))
+                .map(ModeChange::Upsert),
             Self::Delete(id) => {
                 let response = console.delete(&mode_path(&id))?;
                 if response["ok"].as_bool() != Some(true) {
@@ -466,6 +429,12 @@ enum ModeNotice {
 
 impl EventEmitter<ModesChanged> for ModesPage {}
 
+impl crate::app::ConfigEditor for ModesPage {
+    fn config_mut(&mut self) -> Option<&mut ConfigDraft> {
+        self.config.as_mut()
+    }
+}
+
 impl ModesPage {
     pub fn new(console: ConsoleClient, palette: Palette, cx: &mut Context<Self>) -> Self {
         let mut new_input = |multiline, masked| {
@@ -579,23 +548,18 @@ impl ModesPage {
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
+        self.palette_changed |= self.palette != palette;
         self.palette = palette;
-        self.palette_changed = true;
-    }
-
-    pub fn set_language(&mut self, language: Language) {
         self.language = language;
+        cx.notify();
     }
 
     fn settings_dirty(&self) -> bool {
         self.invalid_processing_timeout
             || self.invalid_script_timeout
             || self.importing_script
-            || self
-                .config
-                .as_ref()
-                .is_some_and(|config| config.is_dirty() || config.is_saving())
+            || self.config.as_ref().is_some_and(ConfigDraft::is_dirty)
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -614,10 +578,10 @@ impl ModesPage {
         self.catalog_loading = true;
         self.mode_error = None;
         let console = self.console.clone();
-        let fetch = cx.background_spawn(async move { load_modes(&console) });
-        cx.spawn(async move |this, cx| {
-            let answer = fetch.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || load_modes(&console),
+            move |page, answer, cx| {
                 page.catalog_loading = false;
                 match answer {
                     Ok(modes) => {
@@ -626,10 +590,8 @@ impl ModesPage {
                     }
                     Err(error) => page.mode_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -644,35 +606,31 @@ impl ModesPage {
         self.settings_error = None;
         let console = self.console.clone();
         let config_client = console.clone();
-        let config = cx.background_spawn(async move { config_client.get("/api/config") });
-        let prompt = cx.background_spawn(async move { console.get("/api/prompt") });
+        let config = cx.background_spawn(async move { ConfigDraft::load(&config_client) });
+        let prompt = cx.background_spawn(async move { console.get::<Value>("/api/prompt") });
         cx.spawn(async move |this, cx| {
             let config = config.await;
             let prompt = prompt.await;
             let _ = this.update(cx, |page, cx| {
                 page.config_loading = false;
                 match config {
-                    Ok(response) => {
-                        if let Some(config) = ConfigDraft::from_config(response) {
-                            page.config = Some(config);
-                            page.config_saved = false;
-                            page.clear_api_key = false;
-                            page.processing
-                                .key
-                                .update(cx, |input, cx| input.set_text("", cx));
-                            page.effective_prompt = match prompt {
-                                Ok(response) => {
-                                    response["prompt"].as_str().unwrap_or_default().to_owned()
-                                }
-                                Err(error) => {
-                                    page.settings_error = Some(error.to_string());
-                                    String::new()
-                                }
-                            };
-                            page.rebuild_settings(cx);
-                        } else {
-                            page.settings_error = Some(page.invalid_response().to_owned());
-                        }
+                    Ok(config) => {
+                        page.config = Some(config);
+                        page.config_saved = false;
+                        page.clear_api_key = false;
+                        page.processing
+                            .key
+                            .update(cx, |input, cx| input.set_text("", cx));
+                        page.effective_prompt = match prompt {
+                            Ok(response) => {
+                                response["prompt"].as_str().unwrap_or_default().to_owned()
+                            }
+                            Err(error) => {
+                                page.settings_error = Some(error.to_string());
+                                String::new()
+                            }
+                        };
+                        page.rebuild_settings(cx);
                     }
                     Err(error) => page.settings_error = Some(error.to_string()),
                 }
@@ -681,11 +639,6 @@ impl ModesPage {
         })
         .detach();
         cx.notify();
-    }
-
-    fn invalid_response(&self) -> &'static str {
-        self.language
-            .text("设置接口返回无效数据", "Invalid settings response")
     }
 
     fn sync_selected_modes(&mut self, cx: &mut Context<Self>) {
@@ -784,10 +737,10 @@ impl ModesPage {
         self.mode_error = None;
         self.mode_notice = None;
         let console = self.console.clone();
-        let pending = cx.background_spawn(async move { request.send(&console) });
-        cx.spawn(async move |this, cx| {
-            let result = pending.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || request.send(&console),
+            move |page, result, cx| {
                 page.writing_mode = false;
                 match result {
                     Ok(change) => {
@@ -799,10 +752,8 @@ impl ModesPage {
                     }
                     Err(error) => page.mode_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -996,37 +947,21 @@ impl ModesPage {
         }
         self.importing_script = true;
         self.settings_error = None;
-        let picker = pick_files(cx, false);
-        let executor = cx.background_executor().clone();
         let pipeline_mode = self.pipeline_mode.clone();
         let original = self.script_source.read(cx).text().to_owned();
         let l = self.language;
-        cx.spawn(async move |this, cx| {
-            let result = match picker.await {
-                Ok(Some(paths)) => {
-                    executor
-                        .spawn(async move {
-                            const LIMIT: u64 = 16 * 1024;
-                            let path = paths.first().ok_or_else(|| {
-                                l.text("未选择脚本文件", "No script file selected")
-                                    .to_owned()
-                            })?;
-                            let too_large = l.text(
-                                "脚本文件不得超过 16 KiB",
-                                "Script files must be at most 16 KiB",
-                            );
-                            let source = read_local_file(path, LIMIT, too_large, l)
-                                .map_err(|error| error.to_string())?;
-                            let source =
-                                String::from_utf8(source).map_err(|error| error.to_string())?;
-                            Ok(Some(source))
-                        })
-                        .await
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::files::import(
+            cx,
+            move |path| {
+                let too_large = l.text(
+                    "脚本文件不得超过 16 KiB",
+                    "Script files must be at most 16 KiB",
+                );
+                let bytes =
+                    read_local_file(path, 16 * 1024, too_large, l).map_err(|e| e.to_string())?;
+                String::from_utf8(bytes).map_err(|e| e.to_string())
+            },
+            move |page, result, cx| {
                 page.importing_script = false;
                 match result {
                     Ok(Some(source))
@@ -1058,11 +993,8 @@ impl ModesPage {
                     Ok(None) => {}
                     Err(error) => page.settings_error = Some(error),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     fn invalidate_preview(&mut self) {
@@ -1094,20 +1026,17 @@ impl ModesPage {
         let generation = self.preview_generation;
         self.preview_pending = true;
         let console = self.console.clone();
-        let fetch = cx.background_spawn(async move {
-            decode(console.post_long("/api/modes/preview", Some(&wire))?)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = fetch.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.post_long("/api/modes/preview", Some(&wire)),
+            move |page, result, cx| {
                 if page.preview_generation == generation {
                     page.preview_pending = false;
                     page.preview = Some(result);
                     cx.notify();
                 }
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -1128,42 +1057,26 @@ impl ModesPage {
             .map(|value| value.as_str().unwrap_or_default().to_owned());
         self.settings_error = None;
         self.config_saved = false;
-        let id = request.id;
-        let console = self.console.clone();
-        let save = cx.background_spawn(async move {
-            console.put_config_fields(&request.revision, request.fields)
-        });
-        cx.spawn(async move |this, cx| {
-            let answer = save.await;
-            let _ = this.update(cx, |page, cx| {
-                if let Some(config) = &mut page.config {
-                    match config.finish_save(id, answer) {
-                        SaveOutcome::Saved => {
-                            page.config_saved = true;
-                            if key_sent.as_deref() == Some(page.processing.key.read(cx).text()) {
-                                page.processing
-                                    .key
-                                    .update(cx, |input, cx| input.set_text("", cx));
-                                page.clear_api_key = false;
-                            }
-                            if !config.is_dirty()
-                                && !page.invalid_processing_timeout
-                                && !page.invalid_script_timeout
-                            {
-                                page.rebuild_settings(cx);
-                            }
-                        }
-                        SaveOutcome::InvalidResponse => {
-                            page.settings_error = Some(page.invalid_response().to_owned())
-                        }
-                        _ => {}
-                    }
+        request.submit(
+            self.console.clone(),
+            self.language,
+            cx,
+            move |page, saved, cx| {
+                if !saved {
+                    return;
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                page.config_saved = true;
+                if key_sent.as_deref() == Some(page.processing.key.read(cx).text()) {
+                    page.processing
+                        .key
+                        .update(cx, |input, cx| input.set_text("", cx));
+                    page.clear_api_key = false;
+                }
+                if !page.settings_dirty() {
+                    page.rebuild_settings(cx);
+                }
+            },
+        );
     }
 
     fn resolve_conflict(&mut self, resolution: ConflictResolution, cx: &mut Context<Self>) {
@@ -2057,38 +1970,15 @@ impl ModesPage {
         if let Some(error) = config.save_error() {
             group = group.child(div().text_color(p.err).child(error.to_owned()));
         }
-        if let Some(conflict) = config.conflict() {
-            group = group
-                .child(div().text_color(p.err).child(l.text(
-                    "这些设置已被其他入口修改。",
-                    "These settings were changed elsewhere.",
-                )))
-                .children(
-                    conflict
-                        .fields
-                        .iter()
-                        .map(|path| compare_setting(config, path, l, p)),
-                )
-                .child(
-                    actions()
-                        .child(page_action(
-                            p,
-                            "modes-use-current",
-                            l.text("采用当前值", "Use current values"),
-                            true,
-                            cx,
-                            |page, _, cx| page.resolve_conflict(ConflictResolution::UseCurrent, cx),
-                        ))
-                        .child(page_action(
-                            p,
-                            "modes-overwrite",
-                            l.text("确认覆盖", "Confirm overwrite"),
-                            true,
-                            cx,
-                            |page, _, cx| page.resolve_conflict(ConflictResolution::Overwrite, cx),
-                        )),
-                );
-        }
+        group = group.children(crate::ui::config_conflict(
+            config,
+            l,
+            p,
+            ["modes-use-current", "modes-overwrite"],
+            true,
+            cx,
+            Self::resolve_conflict,
+        ));
         let can_save = config.is_dirty()
             && !config.is_saving()
             && config.conflict().is_none()
@@ -2153,11 +2043,10 @@ impl Render for ModesPage {
         let mut page = column()
             .w_full()
             .text_color(p.text)
-            .child(
-                div()
-                    .text_size(px(22.))
-                    .child(l.text("模式与提示词", "Modes and prompts")),
-            )
+            .child(crate::ui::page_heading(
+                l.text("模式与提示词", "Modes and prompts"),
+                p,
+            ))
             .child(self.render_catalog(cx));
         if let Some(error) = &self.settings_error {
             page = page.child(div().text_color(p.err).child(error.clone()));
@@ -2184,29 +2073,6 @@ impl Render for ModesPage {
             .child(self.render_preview(cx))
             .child(self.render_save(config, cx))
     }
-}
-
-pub(super) fn read_local_file(
-    path: &Path,
-    limit: u64,
-    too_large: &'static str,
-    l: Language,
-) -> io::Result<Vec<u8>> {
-    let metadata = std::fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::other(
-            l.text("请选择普通文件", "Select a regular file"),
-        ));
-    }
-    if metadata.len() > limit {
-        return Err(io::Error::other(too_large));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::other(too_large));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

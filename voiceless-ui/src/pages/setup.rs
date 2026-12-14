@@ -1,24 +1,26 @@
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, Div, Entity, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    AppContext as _, Context, Div, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::recognition::{apply_message, meter};
 use crate::api::client::{ApiError, ConsoleClient};
-use crate::app::config::{ApplyState, ConfigDraft, ConflictResolution, SaveOutcome};
-use crate::app::runtime::{RuntimeState, Session};
+use crate::api::models::{Model, install_model, list_models};
+use crate::app::config::{ApplyState, ConfigDraft, ConflictResolution};
+use crate::app::runtime::{Runtime, RuntimeState, Session};
 use crate::theme::Palette;
-use crate::ui::{Language, TextChanged, TextInput};
+use crate::ui::{Language, PageActions, TextChanged, TextInput, actions, section};
 
-use super::engine::{
-    Model, action, actions, apply_message, config_text, conflict_details, install_model,
-    list_models, meter, section,
-};
-
-const LOCAL_KEYS: [&str; 3] = ["asr.streaming_backend", "local.model", "local.provider"];
+const LOCAL_KEYS: [&str; 4] = [
+    "asr.streaming_backend",
+    "local.model",
+    "local.provider",
+    "local.max_segment_seconds",
+];
 
 #[derive(Default, Deserialize)]
 struct AudioDevices {
@@ -37,7 +39,7 @@ pub struct SetupPage {
     console: ConsoleClient,
     palette: Palette,
     language: Language,
-    runtime: RuntimeState,
+    runtime: Runtime,
     apply_report: Value,
     report_version: u64,
     draft: Option<ConfigDraft>,
@@ -64,15 +66,26 @@ pub struct SetupPage {
     output_status: Option<String>,
 }
 
+impl crate::app::ConfigEditor for SetupPage {
+    fn config_mut(&mut self) -> Option<&mut ConfigDraft> {
+        self.draft.as_mut()
+    }
+}
+
 impl SetupPage {
-    pub fn new(console: ConsoleClient, palette: Palette, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        console: ConsoleClient,
+        palette: Palette,
+        runtime: Runtime,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let result = cx.new(|cx| TextInput::new("", "练习结果", palette, cx).multiline(true));
         let subscription = cx.subscribe(&result, |_, _, _: &TextChanged, cx| cx.notify());
         let mut page = Self {
             console,
             palette,
             language: Language::Chinese,
-            runtime: RuntimeState::default(),
+            runtime,
             apply_report: Value::Null,
             report_version: 0,
             draft: None,
@@ -98,18 +111,15 @@ impl SetupPage {
             load_error: None,
             output_status: None,
         };
+        page.on_runtime(true, false, cx);
         page.load(cx);
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
         self.palette = palette;
         self.result
             .update(cx, |input, cx| input.set_palette(palette, cx));
-        cx.notify();
-    }
-
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
         self.result.update(cx, |input, cx| {
             input.set_hint(language.text("练习结果", "Practice result"), cx)
@@ -133,49 +143,26 @@ impl SetupPage {
         self.disarm(cx);
     }
 
-    pub fn on_event(&mut self, event: &Value, cx: &mut Context<Self>) {
-        if event.is_null() {
-            self.runtime.disconnect();
-            self.set_apply(Value::Null);
-            self.armed = None;
-            self.awaiting_session = None;
-            cx.notify();
-            return;
-        }
-        if matches!(
-            event["type"].as_str(),
-            Some("log" | "output" | "backend-selected" | "devices-loaded")
-        ) {
-            return;
-        }
-        if event["type"] == "snapshot"
-            && self.runtime.status.as_ref().is_some_and(|status| {
-                event["status"]["runtime_id"].as_str() != Some(&status.runtime_id)
-            })
-        {
+    pub fn on_runtime(&mut self, config: bool, replaced: bool, cx: &mut Context<Self>) {
+        if replaced || self.runtime.borrow().status.is_none() {
             self.armed = None;
             self.awaiting_session = None;
             self.practice_step = None;
         }
-        if !self.runtime.apply(event.clone()) {
-            return;
-        }
-        if matches!(
-            event["type"].as_str(),
-            Some("snapshot" | "config-apply" | "engine")
-        ) {
+        if config {
             let report = self
                 .runtime
+                .borrow()
                 .status
                 .as_ref()
-                .map(|status| status.config_apply.clone())
+                .map(|s| s.config_apply.clone())
                 .unwrap_or_default();
-            if report != self.apply_report {
+            if report != self.apply_report || report.is_null() {
                 self.set_apply(report);
             }
             self.default_selection();
         }
-        if let Some(status) = &self.runtime.status {
+        if let Some(status) = &self.runtime.borrow().status {
             if status.state != "idle" {
                 self.armed = None;
             }
@@ -208,9 +195,9 @@ impl SetupPage {
                             })
                     {
                         self.transcript_session = Some((status.runtime_id.clone(), session.id));
-                        let (text, _) = transcript.display();
-                        self.result
-                            .update(cx, |result, cx| result.set_text(text, cx));
+                        self.result.update(cx, |result, cx| {
+                            result.set_text(transcript.confirmed.clone(), cx)
+                        });
                     }
                 }
             }
@@ -237,15 +224,13 @@ impl SetupPage {
         let console = self.console.clone();
         let settings = read_config.then(|| {
             let console = console.clone();
-            cx.background_spawn(async move { console.get("/api/config") })
+            cx.background_spawn(async move { ConfigDraft::load(&console) })
         });
         let audio_console = console.clone();
-        let audio = cx.background_spawn(async move {
-            serde_json::from_value::<AudioDevices>(audio_console.get("/api/desktop/audio")?)
-                .map_err(|error| {
-                    ApiError::not_connected(format!("Invalid microphone report: {error}"))
-                })
-        });
+        let audio =
+            cx.background_spawn(
+                async move { audio_console.get::<AudioDevices>("/api/desktop/audio") },
+            );
         let models = cx.background_spawn(async move { list_models(&console) });
         cx.spawn(async move |this, cx| {
             let config = match settings {
@@ -263,26 +248,8 @@ impl SetupPage {
                     && page.draft.as_ref().map(ConfigDraft::revision) == revision.as_deref()
                 {
                     match config {
-                        Ok(value) => {
-                            if let Some(mut draft) = ConfigDraft::from_config(value) {
-                                draft.update_apply(&page.apply_report);
-                                if page
-                                    .draft
-                                    .as_ref()
-                                    .is_none_or(|old| old.revision() != draft.revision())
-                                {
-                                    page.draft = Some(draft);
-                                }
-                            } else {
-                                page.load_error = Some(
-                                    page.language
-                                        .text(
-                                            "配置缺少修订标识",
-                                            "Configuration response has no revision",
-                                        )
-                                        .into(),
-                                );
-                            }
+                        Ok(draft) => {
+                            draft.replace_if_changed(&mut page.draft, &page.apply_report);
                         }
                         Err(error) => page.load_error = Some(error.to_string()),
                     }
@@ -330,7 +297,7 @@ impl SetupPage {
 
     fn default_selection(&mut self) {
         let Some(draft) = &self.draft else { return };
-        if let Some(status) = &self.runtime.status {
+        if let Some(status) = &self.runtime.borrow().status {
             self.prefer_offline.get_or_insert(!status.configured);
         }
         if self.offline_model.as_ref().is_some_and(|id| {
@@ -341,7 +308,7 @@ impl SetupPage {
             return;
         }
         let candidates = self.models.iter().filter(|model| model.runnable_offline());
-        let saved = config_text(draft, "local.model");
+        let saved = draft.text("local.model");
         self.offline_model = candidates
             .clone()
             .find(|model| model.installed && model.id == saved)
@@ -373,7 +340,7 @@ impl SetupPage {
     fn selected_microphone(&self) -> &str {
         self.draft
             .as_ref()
-            .map(|draft| config_text(draft, "audio.source"))
+            .map(|draft| draft.text("audio.source"))
             .unwrap_or_default()
     }
 
@@ -424,13 +391,13 @@ impl SetupPage {
         else {
             return false;
         };
-        config_text(draft, "asr.streaming_backend") != "local-offline"
-            || config_text(draft, "local.model") != model.id
+        draft.text("asr.streaming_backend") != "local-offline"
+            || draft.text("local.model") != model.id
             || model.provider_edit(draft, true).is_some()
     }
 
     fn backend_ready(&self) -> bool {
-        let (Some(status), Some(draft)) = (&self.runtime.status, &self.draft) else {
+        let (Some(status), Some(draft)) = (&self.runtime.borrow().status, &self.draft) else {
             return false;
         };
         if self.local_mode() && status.backend != "local-offline" {
@@ -441,8 +408,7 @@ impl SetupPage {
             "cloud-realtime" => secret("cloud.api_key"),
             "doubao-realtime" => {
                 secret("doubao.api_key")
-                    || (secret("doubao.access_key")
-                        && !config_text(draft, "doubao.app_key").is_empty())
+                    || (secret("doubao.access_key") && !draft.text("doubao.app_key").is_empty())
             }
             _ => status.engine["loaded"].as_bool() == Some(true),
         }
@@ -457,6 +423,7 @@ impl SetupPage {
 
     fn ready(&self) -> bool {
         self.runtime
+            .borrow()
             .status
             .as_ref()
             .is_some_and(|status| status.state == "idle" && !status.paused)
@@ -480,7 +447,7 @@ impl SetupPage {
     fn settings_editable(&self) -> bool {
         !self.applying
             && !self.preparing
-            && self.active_practice().is_none()
+            && Self::active_practice(&self.runtime.borrow()).is_none()
             && self.armed.is_none()
             && !self.commanding
             && self.awaiting_session.is_none()
@@ -507,7 +474,7 @@ impl SetupPage {
         if let Some(draft) = &mut self.draft {
             if id.is_empty() {
                 draft.discard_edit("audio.source");
-                if !config_text(draft, "audio.source").is_empty() {
+                if !draft.text("audio.source").is_empty() {
                     draft.edit("audio.source", Value::Null);
                 }
             } else {
@@ -542,29 +509,27 @@ impl SetupPage {
         self.preparing = true;
         self.request_error = None;
         let console = self.console.clone();
-        let job = cx.background_spawn(async move {
-            for id in ids {
-                install_model(&console, &id)?;
-            }
-            Ok::<_, ApiError>(())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || {
+                for id in ids {
+                    install_model(&console, &id)?;
+                }
+                Ok::<_, ApiError>(())
+            },
+            move |page, result, cx| {
                 page.preparing = false;
                 if let Err(error) = result {
                     page.request_error = Some(error.to_string());
                 }
                 page.load(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
     fn can_apply(&self) -> bool {
-        self.runtime.status.is_some()
+        self.runtime.borrow().status.is_some()
             && self.settings_editable()
             && self.microphone().is_some()
             && !self.missing_models()
@@ -597,37 +562,23 @@ impl SetupPage {
         self.applying = true;
         self.request_error = None;
         if let Some(request) = draft.begin_save() {
-            let id = request.id;
-            let console = self.console.clone();
-            let save = cx.background_spawn(async move {
-                console.put_config_fields(&request.revision, request.fields)
-            });
-            cx.spawn(async move |this, cx| {
-                let response = save.await;
-                let _ = this.update(cx, |page, cx| {
-                    let Some(draft) = &mut page.draft else { return };
-                    match draft.finish_save(id, response) {
-                        SaveOutcome::Saved => page.reload(cx),
-                        outcome => {
-                            page.applying = false;
-                            if outcome == SaveOutcome::InvalidResponse {
-                                page.request_error = Some(
-                                    page.language
-                                        .text("保存响应无效", "Invalid save response")
-                                        .into(),
-                                );
-                            }
-                            page.schedule_poll(cx);
-                        }
+            request.submit(
+                self.console.clone(),
+                self.language,
+                cx,
+                |page, saved, cx| {
+                    if saved {
+                        page.reload(cx);
+                    } else {
+                        page.applying = false;
+                        page.schedule_poll(cx);
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
+                },
+            );
         } else {
             self.reload(cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -643,28 +594,21 @@ impl SetupPage {
         };
         let console = self.console.clone();
         let report_version = self.report_version;
-        let job = cx.background_spawn(async move {
-            console.post("/api/engine/reload", Some(&json!({"revision": revision})))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.apply_config(&revision),
+            move |page, result, cx| {
                 page.applying = false;
                 match result {
-                    Ok(mut reply)
-                        if page.report_version == report_version
-                            && reply["config_apply"].is_object() =>
-                    {
-                        page.set_apply(reply["config_apply"].take());
+                    Ok(Some(report)) if page.report_version == report_version => {
+                        page.set_apply(report);
                     }
                     Ok(_) => {}
                     Err(error) => page.request_error = Some(error.to_string()),
                 }
                 page.schedule_poll(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn resolve(&mut self, resolution: ConflictResolution, cx: &mut Context<Self>) {
@@ -686,16 +630,16 @@ impl SetupPage {
         cx.notify();
     }
 
-    fn active_practice(&self) -> Option<&Session> {
-        let status = self.runtime.status.as_ref()?;
+    fn active_practice(runtime: &RuntimeState) -> Option<&Session> {
+        let status = runtime.status.as_ref()?;
         status
             .session
             .as_ref()
             .filter(|session| session.practice && status.session_id == Some(session.id))
     }
 
-    fn available_shortcut(&self) -> Option<&str> {
-        let hotkey = &self.runtime.status.as_ref()?.hotkey;
+    fn available_shortcut(runtime: &RuntimeState) -> Option<&str> {
+        let hotkey = &runtime.status.as_ref()?.hotkey;
         hotkey["bindings"]
             .as_array()
             .into_iter()
@@ -712,10 +656,10 @@ impl SetupPage {
     }
 
     fn practice(&mut self, arm: bool, cx: &mut Context<Self>) {
-        if !self.ready() || (arm && self.available_shortcut().is_none()) {
+        if !self.ready() || (arm && Self::available_shortcut(&self.runtime.borrow()).is_none()) {
             return;
         }
-        let Some(status) = &self.runtime.status else {
+        let Some(status) = &self.runtime.borrow().status else {
             return;
         };
         let runtime = status.runtime_id.clone();
@@ -725,20 +669,29 @@ impl SetupPage {
         self.request_error = None;
         self.output_status = None;
         let console = self.console.clone();
-        let job =
-            cx.background_spawn(async move { console.post("/api/session/practice", Some(&scope)) });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.post::<Value>("/api/session/practice", Some(&scope)),
+            move |page, result, cx| {
                 page.commanding = false;
-                let Some(status) = page.runtime.status.as_ref().filter(|status| status.runtime_id == runtime) else { cx.notify(); return };
+                let shared = page.runtime.clone();
+                let state = shared.borrow();
+                let Some(status) = state
+                    .status
+                    .as_ref()
+                    .filter(|status| status.runtime_id == runtime)
+                else {
+                    cx.notify();
+                    return;
+                };
                 match result {
                     Ok(reply) => {
                         if let Some(ms) = reply["armed_for_ms"].as_u64() {
                             if page.leave_generation != leave_generation {
                                 page.request_disarm(&runtime, cx);
                             } else if status.state == "idle" {
-                                let timer = cx.background_executor().timer(Duration::from_millis(ms));
+                                let timer =
+                                    cx.background_executor().timer(Duration::from_millis(ms));
                                 page.armed = Some(cx.spawn(async move |this, cx| {
                                     timer.await;
                                     let _ = this.update(cx, |page, cx| {
@@ -749,16 +702,18 @@ impl SetupPage {
                                 }));
                             }
                         } else if let Some(id) = reply["session_id"].as_u64()
-                            && status.session.as_ref().is_none_or(|session| session.id < id)
+                            && status
+                                .session
+                                .as_ref()
+                                .is_none_or(|session| session.id < id)
                         {
                             page.awaiting_session = Some(id);
                         }
                     }
                     Err(error) => page.request_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        }).detach();
+            },
+        );
         cx.notify();
     }
 
@@ -766,10 +721,11 @@ impl SetupPage {
         if self.commanding {
             return;
         }
-        let Some(session) = self.active_practice() else {
+        let runtime = self.runtime.borrow();
+        let Some(session) = Self::active_practice(&runtime) else {
             return;
         };
-        let Some(status) = &self.runtime.status else {
+        let Some(status) = &self.runtime.borrow().status else {
             return;
         };
         if stop && status.state != "recording" {
@@ -784,26 +740,30 @@ impl SetupPage {
             "/api/session/cancel"
         };
         let console = self.console.clone();
-        let job = cx.background_spawn(async move { console.post(path, Some(&scope)) });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.post::<serde::de::IgnoredAny>(path, Some(&scope)),
+            move |page, result, _| {
                 page.commanding = false;
                 if let Err(error) = result {
                     page.request_error = Some(error.to_string());
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
     fn disarm(&mut self, cx: &mut Context<Self>) {
-        if self.armed.take().is_some()
-            && let Some(status) = &self.runtime.status
-        {
-            let runtime_id = status.runtime_id.clone();
+        if self.armed.take().is_none() {
+            return;
+        }
+        let id = self
+            .runtime
+            .borrow()
+            .status
+            .as_ref()
+            .map(|s| s.runtime_id.clone());
+        if let Some(runtime_id) = id {
             self.request_disarm(&runtime_id, cx);
         }
     }
@@ -812,22 +772,20 @@ impl SetupPage {
         self.commanding = true;
         let console = self.console.clone();
         let scope = json!({"runtime_id": runtime_id});
-        let job = cx.background_spawn(async move {
-            console.post("/api/session/disarm-practice", Some(&scope))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || {
+                console.post::<serde::de::IgnoredAny>("/api/session/disarm-practice", Some(&scope))
+            },
+            move |page, result, _| {
                 page.commanding = false;
                 if page.visible
                     && let Err(error) = result
                 {
                     page.request_error = Some(error.to_string());
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 
@@ -840,19 +798,17 @@ impl SetupPage {
         self.testing_output = true;
         self.output_status = None;
         let console = self.console.clone();
-        let job = cx.background_spawn(async move { console.post("/api/inject/test", Some(&body)) });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.post::<Value>("/api/inject/test", Some(&body)),
+            move |page, result, _| {
                 page.testing_output = false;
                 page.output_status = Some(match result {
                     Ok(reply) => delivery(&reply["injection"], page.language),
                     Err(error) => error.to_string(),
                 });
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 }
@@ -879,6 +835,7 @@ impl SetupPage {
     fn microphone_section(&self, cx: &Context<Self>) -> Div {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         let selected = self.selected_microphone();
         let editable = self.draft.is_some() && self.settings_editable();
         let options = self.audio.iter().flat_map(|audio| &audio.microphones);
@@ -896,49 +853,32 @@ impl SetupPage {
                 .and_then(|audio| audio.error.clone())
                 .unwrap_or_else(|| t("未找到可用麦克风", "No available microphone").into())
         };
-        let level = if self.active_practice().is_some() {
-            self.runtime.level
+        let runtime = self.runtime.borrow();
+        let level = if Self::active_practice(&runtime).is_some() {
+            runtime.level
         } else {
             0.
         };
         let system = t("跟随系统默认", "Use system default");
-        let system = if selected.is_empty() {
-            format!("✓ {system}")
-        } else {
-            system.to_owned()
-        };
         section(t("麦克风", "Microphone"), palette)
             .child(t("输入设备", "Input device"))
             .child(
                 actions()
-                    .child(
-                        action(
-                            "setup-system-microphone",
-                            system,
-                            editable && !selected.is_empty(),
-                            palette,
-                        )
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            if !page.selected_microphone().is_empty() {
-                                page.select_microphone("", cx);
-                            }
-                        })),
-                    )
+                    .child(buttons.choice(
+                        "setup-system-microphone",
+                        system,
+                        selected.is_empty(),
+                        editable,
+                        |page, cx| page.select_microphone("", cx),
+                    ))
                     .children(options.map(|mic| {
                         let id = mic.id.clone();
-                        let label = if selected == id {
-                            format!("✓ {}", mic.label)
-                        } else {
-                            mic.label.clone()
-                        };
-                        action(
+                        buttons.choice(
                             format!("setup-microphone-{id}"),
-                            label,
-                            editable && selected != id,
-                            palette,
-                        )
-                        .on_click(
-                            cx.listener(move |page, _, _, cx| page.select_microphone(&id, cx)),
+                            &mic.label,
+                            selected == id,
+                            editable,
+                            move |page, cx| page.select_microphone(&id, cx),
                         )
                     })),
             )
@@ -953,22 +893,18 @@ impl SetupPage {
             )
             .child(t("麦克风电平", "Microphone level"))
             .child(meter("setup-microphone-level", level, palette))
-            .child(
-                actions().child(
-                    action(
-                        "setup-refresh",
-                        t("刷新设备", "Refresh devices"),
-                        !self.loading,
-                        palette,
-                    )
-                    .on_click(cx.listener(|page, _, _, cx| page.refresh(cx))),
-                ),
-            )
+            .child(actions().child(buttons.button(
+                "setup-refresh",
+                t("刷新设备", "Refresh devices"),
+                !self.loading,
+                Self::refresh,
+            )))
     }
 
     fn recognition_section(&self, cx: &Context<Self>) -> Div {
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         let editable = self.draft.is_some() && self.settings_editable();
         let draft = self.draft.as_ref();
         let mut card = section(t("识别", "Recognition"), palette).child(
@@ -979,18 +915,14 @@ impl SetupPage {
                 ]
                 .map(|(offline, label)| {
                     let selected = self.prefer_offline == Some(offline);
-                    let label = if selected {
-                        format!("✓ {label}")
-                    } else {
-                        label.to_owned()
-                    };
                     let id = if offline {
                         "setup-use-offline"
                     } else {
                         "setup-use-current"
                     };
-                    action(id, label, editable && !selected, palette)
-                        .on_click(cx.listener(move |page, _, _, cx| page.change_mode(offline, cx)))
+                    buttons.choice(id, label, selected, editable, move |page, cx| {
+                        page.change_mode(offline, cx)
+                    })
                 }),
             ),
         );
@@ -1001,29 +933,26 @@ impl SetupPage {
                 .child(actions().children(models.clone().map(|model| {
                     let id = model.id.clone();
                     let selected = self.offline_model.as_deref() == Some(&id);
-                    let label = if selected {
-                        format!("✓ {}", model.label())
-                    } else {
-                        model.label().to_owned()
-                    };
-                    action(
+                    buttons.choice(
                         format!("setup-model-{id}"),
-                        label,
-                        editable && !selected,
-                        palette,
-                    )
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        if page.settings_editable() && page.offline_model.as_deref() != Some(&id) {
-                            if let Some(draft) = &mut page.draft {
-                                for key in LOCAL_KEYS {
-                                    draft.discard_edit(key);
+                        model.label(),
+                        selected,
+                        editable,
+                        move |page, cx| {
+                            if page.settings_editable()
+                                && page.offline_model.as_deref() != Some(&id)
+                            {
+                                if let Some(draft) = &mut page.draft {
+                                    for key in LOCAL_KEYS {
+                                        draft.discard_edit(key);
+                                    }
                                 }
+                                page.offline_model = Some(id.clone());
+                                page.request_error = None;
+                                cx.notify();
                             }
-                            page.offline_model = Some(id.clone());
-                            page.request_error = None;
-                            cx.notify();
-                        }
-                    }))
+                        },
+                    )
                 })))
                 .children(
                     models
@@ -1064,39 +993,19 @@ impl SetupPage {
                         model.label(),
                         model.status(self.language)
                     ))
-                    .children(model.progress_percent().filter(|_| model.installing).map(
-                        |percent| {
-                            meter(
-                                format!("setup-progress-{id}"),
-                                f32::from(percent) / 100.,
-                                palette,
-                            )
-                        },
-                    ))
+                    .children(model.installation_meter("setup-progress", palette))
             }));
             if self.missing_models() {
-                card = card.child(
-                    actions().child(
-                        action(
-                            "setup-prepare",
-                            if failed {
-                                t("重试下载", "Retry download")
-                            } else {
-                                t("准备模型", "Prepare models")
-                            },
-                            editable
-                                && !self.loading
-                                && !waiting
-                                && self.selected_model().is_some(),
-                            palette,
-                        )
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            if !waiting {
-                                page.prepare_models(cx);
-                            }
-                        })),
-                    ),
-                );
+                card = card.child(actions().child(buttons.button(
+                    "setup-prepare",
+                    if failed {
+                        t("重试下载", "Retry download")
+                    } else {
+                        t("准备模型", "Prepare models")
+                    },
+                    editable && !self.loading && !waiting && self.selected_model().is_some(),
+                    Self::prepare_models,
+                )));
             }
         }
         let message = if self.has_unsaved_changes() && !self.missing_models() {
@@ -1112,135 +1021,92 @@ impl SetupPage {
         };
         card = card.child(div().text_color(palette.muted).child(message));
         if let Some(draft) = draft {
-            card = card
-                .children(
-                    draft
-                        .save_error()
-                        .map(|error| div().text_color(palette.err).child(error.to_owned())),
-                )
-                .children(conflict_details(draft, self.language, palette));
-            if draft.conflict().is_some() {
-                return card.child(
-                    actions()
-                        .child(
-                            action(
-                                "setup-use-current-settings",
-                                t("采用当前值", "Use current values"),
-                                editable,
-                                palette,
-                            )
-                            .on_click(cx.listener(
-                                move |page, _, _, cx| {
-                                    if editable {
-                                        page.resolve(ConflictResolution::UseCurrent, cx);
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            action(
-                                "setup-overwrite-settings",
-                                t("确认覆盖", "Confirm overwrite"),
-                                editable,
-                                palette,
-                            )
-                            .on_click(cx.listener(
-                                move |page, _, _, cx| {
-                                    if editable {
-                                        page.resolve(ConflictResolution::Overwrite, cx);
-                                    }
-                                },
-                            )),
-                        ),
-                );
+            card = card.children(
+                draft
+                    .save_error()
+                    .map(|error| div().text_color(palette.err).child(error.to_owned())),
+            );
+            if let Some(conflict) = crate::ui::config_conflict(
+                draft,
+                self.language,
+                palette,
+                ["setup-use-current-settings", "setup-overwrite-settings"],
+                editable,
+                cx,
+                Self::resolve,
+            ) {
+                return card.child(conflict);
             }
         }
-        card.child(
-            actions().child(
-                action(
-                    "setup-apply",
-                    if self.applying {
-                        t("正在提交设置", "Submitting settings")
-                    } else {
-                        t("应用设置", "Apply settings")
-                    },
-                    self.can_apply(),
-                    palette,
-                )
-                .on_click(cx.listener(|page, _, _, cx| page.apply(cx))),
-            ),
-        )
+        card.child(actions().child(buttons.button(
+            "setup-apply",
+            if self.applying {
+                t("正在提交设置", "Submitting settings")
+            } else {
+                t("应用设置", "Apply settings")
+            },
+            self.can_apply(),
+            Self::apply,
+        )))
     }
 
     fn can_test_output(&self, text: &str) -> bool {
         !self.testing_output
             && !text.trim().is_empty()
-            && self.active_practice().is_none()
+            && Self::active_practice(&self.runtime.borrow()).is_none()
             && !self.commanding
             && self.armed.is_none()
             && self.awaiting_session.is_none()
     }
 
     fn practice_section(&self, cx: &Context<Self>) -> Div {
+        let runtime = self.runtime.borrow();
         let t = |zh, en| self.language.text(zh, en);
         let palette = self.palette;
+        let buttons = PageActions { palette, cx };
         let mut controls = actions()
-            .child(
-                action(
-                    "setup-practice",
-                    t("开始试说", "Start practice"),
-                    self.ready(),
-                    palette,
-                )
-                .on_click(cx.listener(|page, _, _, cx| page.practice(false, cx))),
-            )
-            .child(
-                action(
-                    "setup-arm",
-                    t("用快捷键试说", "Practice with shortcut"),
-                    self.ready() && self.available_shortcut().is_some(),
-                    palette,
-                )
-                .on_click(cx.listener(|page, _, _, cx| page.practice(true, cx))),
-            );
+            .child(buttons.button(
+                "setup-practice",
+                t("开始试说", "Start practice"),
+                self.ready(),
+                |page, cx| page.practice(false, cx),
+            ))
+            .child(buttons.button(
+                "setup-arm",
+                t("用快捷键试说", "Practice with shortcut"),
+                self.ready() && Self::available_shortcut(&runtime).is_some(),
+                |page, cx| page.practice(true, cx),
+            ));
         if self.armed.is_some() {
-            controls = controls.child(
-                action(
-                    "setup-disarm",
-                    t("取消等待", "Cancel shortcut wait"),
-                    true,
-                    palette,
-                )
-                .on_click(cx.listener(|page, _, _, cx| page.disarm(cx))),
-            );
+            controls = controls.child(buttons.button(
+                "setup-disarm",
+                t("取消等待", "Cancel shortcut wait"),
+                true,
+                Self::disarm,
+            ));
         }
-        if self.active_practice().is_some() {
+        if Self::active_practice(&runtime).is_some() {
             controls = controls
                 .child(
-                    action(
+                    buttons.button(
                         "setup-stop",
                         t("完成试说", "Finish practice"),
                         !self.commanding
-                            && self
-                                .runtime
+                            && runtime
                                 .status
                                 .as_ref()
                                 .is_some_and(|status| status.state == "recording"),
-                        palette,
-                    )
-                    .on_click(cx.listener(|page, _, _, cx| page.end_practice(true, cx))),
+                        |page, cx| page.end_practice(true, cx),
+                    ),
                 )
-                .child(
-                    action(
-                        "setup-cancel",
-                        t("取消试说", "Cancel practice"),
-                        !self.commanding,
-                        palette,
-                    )
-                    .on_click(cx.listener(|page, _, _, cx| page.end_practice(false, cx))),
-                );
+                .child(buttons.button(
+                    "setup-cancel",
+                    t("取消试说", "Cancel practice"),
+                    !self.commanding,
+                    |page, cx| page.end_practice(false, cx),
+                ));
         }
-        let status = self.runtime.status.as_ref();
+        let status = runtime.status.as_ref();
         let session = status
             .and_then(|status| status.session.as_ref())
             .filter(|session| session.practice);
@@ -1293,19 +1159,16 @@ impl SetupPage {
         } else {
             String::new()
         };
-        let transcript = self
-            .active_practice()
+        let transcript = Self::active_practice(&runtime)
             .and_then(|session| session.transcript.as_ref())
             .filter(|transcript| !transcript.is_final);
         section(t("练习", "Practice"), palette)
-            .child(
-                div()
-                    .text_color(palette.muted)
-                    .child(self.available_shortcut().map_or_else(
-                        || t("没有可用的听写快捷键", "No dictation shortcut available").to_owned(),
-                        |shortcut| format!("{} · {shortcut}", t("快捷键", "Shortcut")),
-                    )),
-            )
+            .child(div().text_color(palette.muted).child(
+                Self::available_shortcut(&runtime).map_or_else(
+                    || t("没有可用的听写快捷键", "No dictation shortcut available").to_owned(),
+                    |shortcut| format!("{} · {shortcut}", t("快捷键", "Shortcut")),
+                ),
+            ))
             .child(controls)
             .children((!progress.is_empty()).then(|| {
                 div()
@@ -1319,23 +1182,23 @@ impl SetupPage {
                     .child(progress)
             }))
             .children(transcript.map(|transcript| {
-                let (mut text, partial) = transcript.display();
-                text.push_str(partial);
+                let text = if transcript.partial.is_empty() {
+                    transcript.confirmed.clone()
+                } else if transcript.confirmed.is_empty() {
+                    transcript.partial.clone()
+                } else {
+                    format!("{}{}", transcript.confirmed, transcript.partial).into()
+                };
                 div().text_color(palette.muted).child(text)
             }))
             .child(t("练习结果", "Practice result"))
             .child(self.result.clone())
-            .child(
-                actions().child(
-                    action(
-                        "setup-test-output",
-                        t("测试上屏", "Test typing"),
-                        self.can_test_output(self.result.read(cx).text()),
-                        palette,
-                    )
-                    .on_click(cx.listener(|page, _, _, cx| page.test_output(cx))),
-                ),
-            )
+            .child(actions().child(buttons.button(
+                "setup-test-output",
+                t("测试上屏", "Test typing"),
+                self.can_test_output(self.result.read(cx).text()),
+                Self::test_output,
+            )))
             .children(self.testing_output.then_some(t(
                 "请在 3 秒内切换到目标输入框",
                 "Focus the target input within 3 seconds",
@@ -1355,11 +1218,10 @@ impl Render for SetupPage {
             .min_w(px(0.))
             .text_size(px(13.))
             .text_color(p.text)
-            .child(
-                div()
-                    .text_size(px(24.))
-                    .child(self.language.text("首次试说", "First phrase")),
-            )
+            .child(crate::ui::page_heading(
+                self.language.text("首次试说", "First phrase"),
+                p,
+            ))
             .children(
                 self.load_error
                     .iter()
@@ -1433,7 +1295,12 @@ mod tests {
             fake.clone(),
         );
         let (page, cx) = cx.add_window_view(|_, cx| {
-            SetupPage::new(client, Palette::for_mode(ThemeMode::Dark), cx)
+            SetupPage::new(
+                client,
+                Palette::for_mode(ThemeMode::Dark),
+                Default::default(),
+                cx,
+            )
         });
         cx.simulate_resize(size(px(720.), px(1080.)));
         cx.run_until_parked();
@@ -1448,8 +1315,38 @@ mod tests {
                 }
             })
         };
-        page.update(cx, |page, cx| page.on_event(&snapshot("r1"), cx));
+        let send = |page: &mut SetupPage, mut event: Value, cx: &mut Context<SetupPage>| {
+            let config = event.is_null() || event["type"] == "snapshot";
+            if event.is_null() {
+                page.runtime.borrow_mut().disconnect();
+            } else {
+                assert!(page.runtime.borrow_mut().apply(&mut event));
+            }
+            page.on_runtime(config, false, cx);
+        };
+        page.update(cx, |page, cx| {
+            send(page, snapshot("r1"), cx);
+            page.request_error = Some("Could not apply settings".into());
+        });
         cx.run_until_parked();
+        let current = cx.debug_bounds("setup-use-current").unwrap();
+        cx.simulate_click(current.center(), Modifiers::none());
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| {
+            assert_eq!(
+                page.request_error.as_deref(),
+                Some("Could not apply settings")
+            );
+        });
+        for id in ["setup-use-offline", "setup-use-current"] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+            page.read_with(cx, |page, _| {
+                assert_eq!(page.local_mode(), id == "setup-use-offline");
+                assert!(page.request_error.is_none());
+            });
+        }
         let bounds = cx.debug_bounds("setup-practice").expect("practice control");
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
@@ -1461,14 +1358,14 @@ mod tests {
         );
 
         page.update(cx, |page, cx| {
-            page.on_event(&snapshot("r2"), cx);
+            send(page, snapshot("r2"), cx);
             assert!(page.ready());
             let connected = page.audio.take();
             assert!(!page.ready());
             page.audio = connected;
-            page.on_event(&Value::Null, cx);
+            send(page, Value::Null, cx);
             assert!(!page.ready());
-            page.on_event(&snapshot("r2"), cx);
+            send(page, snapshot("r2"), cx);
             assert!(page.ready());
         });
         cx.run_until_parked();
@@ -1496,8 +1393,9 @@ mod tests {
                 let mut event = event;
                 event["runtime_id"] = json!("runtime");
                 event["session_id"] = json!(1);
-                page.on_event(&event, cx);
-                if event["type"] == "level" { assert_eq!(page.runtime.level, 0.6); }
+                let level = event["type"] == "level";
+                send(page, event, cx);
+                if level { assert_eq!(page.runtime.borrow().level, 0.6); }
             }
             assert_eq!(page.result.read(cx).text(), "First phrase");
         });

@@ -6,13 +6,16 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Seek};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+use crate::data::ConfigSnapshot;
 
 /// How long one console request may take before it is reported as failed.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -127,21 +130,16 @@ pub trait Transport: Send + Sync {
     fn send_long(&self, request: &Request) -> Result<Response, ApiError> {
         self.send(request)
     }
-    fn download(&self, request: &Request) -> Result<(u16, Vec<u8>), ApiError> {
-        let response = self.send(request)?;
-        Ok((response.status, response.body.into_bytes()))
-    }
     fn download_to(&self, request: &Request, file: &mut File) -> Result<(), ApiError> {
-        let (status, bytes) = self.download(request)?;
-        if (200..300).contains(&status) {
-            std::io::copy(&mut bytes.as_slice(), file).map_err(io_error)?;
-            Ok(())
-        } else {
-            Err(status_error(
-                status,
-                serde_json::from_slice(&bytes).unwrap_or_default(),
-            ))
+        use std::io::Write;
+        let response = self.send(request)?;
+        if !(200..300).contains(&response.status) {
+            return Err(status_error(
+                response.status,
+                serde_json::from_str(&response.body).unwrap_or_default(),
+            ));
         }
+        file.write_all(response.body.as_bytes()).map_err(io_error)
     }
     fn upload_file(&self, request: &Request, _file: &mut File) -> Result<Response, ApiError> {
         self.send(request)
@@ -149,11 +147,10 @@ pub trait Transport: Send + Sync {
     fn stream(&self, request: &Request) -> Result<Stream, ApiError>;
 }
 
-/// An open event stream: the status it opened with and its lines until the
-/// console closes it.
+/// An open event stream and its HTTP status.
 pub struct Stream {
     pub status: u16,
-    pub lines: Box<dyn Iterator<Item = String> + Send>,
+    pub reader: Box<dyn BufRead + Send>,
 }
 
 /// Where the console listens and the token its current start expects.
@@ -197,41 +194,17 @@ impl std::error::Error for DiscoverError {}
 /// D-Bus probe still permits discovery at the configured loopback address.
 fn discover_console(
     controller_url: Option<&str>,
-    raw_config: &str,
+    config: &ConfigSnapshot,
     transport: &dyn Transport,
 ) -> Result<Option<Endpoint>, DiscoverError> {
     if controller_url == Some("") {
         return Ok(None);
     }
-    #[derive(serde::Deserialize)]
-    #[serde(default)]
-    struct ConsoleConfig {
-        enabled: bool,
-        host: String,
-        port: u16,
-    }
-    impl Default for ConsoleConfig {
-        fn default() -> Self {
-            Self {
-                enabled: true,
-                host: "127.0.0.1".to_owned(),
-                port: 8790,
-            }
-        }
-    }
-    #[derive(Default, serde::Deserialize)]
-    #[serde(default)]
-    struct Config {
-        console: ConsoleConfig,
-    }
-    let config = toml::from_str::<Config>(raw_config)
-        .unwrap_or_default()
-        .console;
-    if controller_url.is_none() && !config.enabled {
+    if controller_url.is_none() && !config.console_enabled {
         return Ok(None);
     }
-    let fallback = (config.enabled && config.port != 0)
-        .then(|| configured_address(&config.host, config.port))
+    let fallback = (config.console_enabled && config.console_port != 0)
+        .then(|| configured_address(&config.console_host, config.console_port))
         .flatten();
     discover(
         controller_url.into_iter().chain(
@@ -265,10 +238,15 @@ fn loopback_url(url: &str) -> bool {
 }
 
 pub fn connect() -> Result<Option<ConsoleClient>, DiscoverError> {
+    connect_with_config(&crate::data::load_config())
+}
+
+pub(crate) fn connect_with_config(
+    config: &ConfigSnapshot,
+) -> Result<Option<ConsoleClient>, DiscoverError> {
     let transport = Arc::new(LoopbackTransport::new());
     let url = crate::data::query_controller_string("ConsoleUrl");
-    let config = std::fs::read_to_string(crate::data::config_path()).unwrap_or_default();
-    discover_console(url.as_deref(), &config, transport.as_ref())
+    discover_console(url.as_deref(), config, transport.as_ref())
         .map(|endpoint| endpoint.map(|endpoint| ConsoleClient::new(endpoint, transport)))
 }
 
@@ -312,10 +290,24 @@ pub fn discover<'a>(
     Err(DiscoverError { attempts })
 }
 
+#[derive(serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct MaskedConfig {
+    pub revision: String,
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, Value>,
+}
+
+#[derive(Default)]
+struct LastConfig {
+    endpoint: Weak<Endpoint>,
+    settings: Weak<MaskedConfig>,
+}
+
 /// The console API behind one endpoint.
 #[derive(Clone)]
 pub struct ConsoleClient {
     endpoint: Arc<RwLock<Option<Arc<Endpoint>>>>,
+    last_config: Arc<Mutex<LastConfig>>,
     transport: Arc<dyn Transport>,
 }
 
@@ -323,6 +315,7 @@ impl ConsoleClient {
     pub fn new(endpoint: Endpoint, transport: Arc<dyn Transport>) -> Self {
         Self {
             endpoint: Arc::new(RwLock::new(Some(Arc::new(endpoint)))),
+            last_config: Default::default(),
             transport,
         }
     }
@@ -382,19 +375,27 @@ impl ConsoleClient {
         Ok(Some(current.clone()))
     }
 
-    pub fn get(&self, path: &str) -> Result<Value, ApiError> {
-        self.request(Method::Get, path, None)
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        self.request(Method::Get, path, None::<&Value>)
     }
 
-    pub fn put(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
+    pub fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, ApiError> {
         self.request(Method::Put, path, Some(body))
     }
 
-    pub fn post(&self, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+    pub fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, ApiError> {
         self.request(Method::Post, path, body)
     }
 
-    pub fn post_long(&self, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+    pub fn post_long<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, ApiError> {
         self.retry_token(|endpoint| {
             let request = Self::json_request(endpoint, Method::Post, path, body);
             json_response(self.transport.send_long(&request)?)
@@ -403,17 +404,14 @@ impl ConsoleClient {
 
     pub fn get_file(&self, path: &str) -> Result<tempfile::NamedTempFile, ApiError> {
         let mut file = tempfile::NamedTempFile::new().map_err(io_error)?;
-        self.retry_token(|endpoint| {
-            let mut request = Self::json_request(endpoint, Method::Get, path, None);
-            request.headers.retain(|(name, _)| *name != "accept");
-            self.transport.download_to(&request, file.as_file_mut())
-        })?;
-        file.as_file_mut().rewind().map_err(io_error)?;
+        self.download(Method::Get, path, None, file.as_file_mut())?;
         Ok(file)
     }
 
-    pub fn post_download(&self, path: &str, body: &Value) -> Result<Vec<u8>, ApiError> {
-        self.download(Method::Post, path, Some(body))
+    pub fn post_download(&self, path: &str, body: &Value) -> Result<File, ApiError> {
+        let mut file = tempfile::tempfile().map_err(io_error)?;
+        self.download(Method::Post, path, Some(body), &mut file)?;
+        Ok(file)
     }
 
     fn download(
@@ -421,20 +419,14 @@ impl ConsoleClient {
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<Vec<u8>, ApiError> {
+        file: &mut File,
+    ) -> Result<(), ApiError> {
         self.retry_token(|endpoint| {
             let mut request = Self::json_request(endpoint, method, path, body);
             request.headers.retain(|(name, _)| *name != "accept");
-            let (status, bytes) = self.transport.download(&request)?;
-            if (200..300).contains(&status) {
-                Ok(bytes)
-            } else {
-                Err(status_error(
-                    status,
-                    serde_json::from_slice(&bytes).unwrap_or_default(),
-                ))
-            }
-        })
+            self.transport.download_to(&request, file)
+        })?;
+        file.rewind().map_err(io_error)
     }
 
     pub fn upload_file(
@@ -452,7 +444,7 @@ impl ConsoleClient {
         let length = metadata.len();
         self.retry_token(|endpoint| {
             file.rewind().map_err(io_error)?;
-            let mut request = Self::json_request(endpoint, Method::Post, path, None);
+            let mut request = Self::json_request(endpoint, Method::Post, path, None::<&Value>);
             request.headers.extend([
                 ("content-type", "application/octet-stream".to_owned()),
                 ("content-length", length.to_string()),
@@ -462,21 +454,77 @@ impl ConsoleClient {
         })
     }
 
+    /// Keep the requested base alive until the response arrives. Older consoles
+    /// always send a full response, which takes precedence over the local copy.
+    pub(crate) fn config(&self) -> Result<Arc<MaskedConfig>, ApiError> {
+        self.retry_token(|endpoint| {
+            let base = {
+                let last = self.last_config.lock();
+                last.settings.upgrade().filter(|config| {
+                    std::ptr::eq(last.endpoint.as_ptr(), endpoint.as_ref())
+                        && config.revision.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            };
+            let mut request =
+                Self::json_request(endpoint, Method::Get, "/api/config", None::<&Value>);
+            if let Some(base) = &base {
+                request
+                    .headers
+                    .push(("if-none-match", format!("\"{}\"", base.revision)));
+            }
+            let response = self.transport.send(&request)?;
+            if response.status == 304
+                && let Some(base) = &base
+            {
+                return Ok(base.clone());
+            }
+            let current: MaskedConfig = json_response(response)?;
+            let mut last = self.last_config.lock();
+            if let Some(previous) = last.settings.upgrade()
+                && *previous == current
+            {
+                last.endpoint = Arc::downgrade(endpoint);
+                return Ok(previous);
+            }
+            let current = Arc::new(current);
+            last.endpoint = Arc::downgrade(endpoint);
+            last.settings = Arc::downgrade(&current);
+            Ok(current)
+        })
+    }
+
+    pub fn apply_config(&self, revision: &str) -> Result<Option<Value>, ApiError> {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            config_apply: Option<Value>,
+        }
+        let reply: Reply = self.post(
+            "/api/engine/reload",
+            Some(&serde_json::json!({ "revision": revision })),
+        )?;
+        Ok(reply.config_apply.filter(Value::is_object))
+    }
+
     pub fn delete(&self, path: &str) -> Result<Value, ApiError> {
-        self.request(Method::Delete, path, None)
+        self.request(Method::Delete, path, None::<&Value>)
     }
 
     /// Saves edited settings against the revision they were read at. Only
-    /// the named fields travel; `None` removes a field from `config.toml`.
-    pub fn put_config_fields<I>(&self, revision: &str, fields: I) -> Result<Value, ApiError>
-    where
-        I: IntoIterator<Item = (String, Value)>,
-    {
-        let fields: serde_json::Map<String, Value> = fields.into_iter().collect();
+    /// the named fields travel. JSON null removes a field from `config.toml`.
+    pub fn put_config_fields(
+        &self,
+        revision: &str,
+        fields: &serde_json::Map<String, Value>,
+    ) -> Result<Value, ApiError> {
+        #[derive(serde::Serialize)]
+        struct Update<'a> {
+            revision: &'a str,
+            fields: &'a serde_json::Map<String, Value>,
+        }
         self.request(
             Method::Put,
             "/api/config",
-            Some(&serde_json::json!({ "revision": revision, "fields": fields })),
+            Some(&Update { revision, fields }),
         )
     }
 
@@ -496,7 +544,12 @@ impl ConsoleClient {
         self.transport.stream(&request)
     }
 
-    fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+    fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl serde::Serialize>,
+    ) -> Result<T, ApiError> {
         self.retry_token(|endpoint| {
             json_response(
                 self.transport
@@ -507,7 +560,7 @@ impl ConsoleClient {
 
     fn retry_token<T>(
         &self,
-        mut send: impl FnMut(&Endpoint) -> Result<T, ApiError>,
+        mut send: impl FnMut(&Arc<Endpoint>) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
         let endpoint = self.require_endpoint()?;
         let result = send(&endpoint);
@@ -524,7 +577,7 @@ impl ConsoleClient {
         endpoint: &Endpoint,
         method: Method,
         path: &str,
-        body: Option<&Value>,
+        body: Option<&impl serde::Serialize>,
     ) -> Request {
         let mut headers = vec![
             (TOKEN_HEADER, endpoint.token.clone()),
@@ -536,7 +589,7 @@ impl ConsoleClient {
         Request {
             method,
             url: format!("{}{}", endpoint.base, path),
-            body: body.map(Value::to_string),
+            body: body.map(|data| serde_json::to_string(data).expect("valid JSON fields")),
             headers,
         }
     }
@@ -572,19 +625,26 @@ fn status_error(status: u16, body: Value) -> ApiError {
     }
 }
 
-fn json_response(response: Response) -> Result<Value, ApiError> {
+fn json_response<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
     if !(200..300).contains(&response.status) {
         return Err(status_error(
             response.status,
             serde_json::from_str(&response.body).unwrap_or_default(),
         ));
     }
-    if response.body.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(&response.body).map_err(|error| ApiError {
+    let body = if response.body.trim().is_empty() {
+        "null"
+    } else {
+        &response.body
+    };
+    // Serde's data errors can quote a transcript or a credential.
+    serde_json::from_str(body).map_err(|error| ApiError {
         status: Some(response.status),
-        message: format!("the console sent invalid JSON: {error}"),
+        message: format!(
+            "Invalid console response at line {}, column {}",
+            error.line(),
+            error.column()
+        ),
         body: Value::Null,
     })
 }
@@ -641,17 +701,6 @@ impl Transport for LoopbackTransport {
         send_request(&self.long, request)
     }
 
-    fn download(&self, request: &Request) -> Result<(u16, Vec<u8>), ApiError> {
-        let response = send_http(&self.long, request)?;
-        let status = response.status();
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        Ok((status, bytes))
-    }
-
     fn download_to(&self, request: &Request, file: &mut File) -> Result<(), ApiError> {
         let response = send_http(&self.long, request)?;
         let status = response.status();
@@ -678,7 +727,7 @@ impl Transport for LoopbackTransport {
         let reader = BufReader::new(response.into_reader());
         Ok(Stream {
             status,
-            lines: Box::new(reader.lines().map_while(Result::ok)),
+            reader: Box::new(reader),
         })
     }
 }
@@ -740,6 +789,52 @@ mod tests {
     }
 
     #[test]
+    fn history_download_starts_at_byte_zero_and_preserves_rejections() {
+        use std::io::Read;
+        let document = "文字\n".repeat(80_000);
+        let (client, _) = client(
+            FakeConsole::new(
+                [
+                    (
+                        "POST http://127.0.0.1:8790/api/history/export",
+                        Answer::Text(document.clone()),
+                    ),
+                    (
+                        "POST http://127.0.0.1:8790/large",
+                        Answer::Json(413, json!({"error":"too large"})),
+                    ),
+                ],
+                [],
+            ),
+            "token",
+        );
+        let mut file = client
+            .post_download("/api/history/export", &json!({"format":"txt"}))
+            .unwrap();
+        let mut saved = String::new();
+        file.read_to_string(&mut saved).unwrap();
+        assert_eq!(saved, document);
+        let error = client.post_download("/large", &json!({})).unwrap_err();
+        assert_eq!(error.status, Some(413));
+        assert!(error.to_string().contains("too large"));
+    }
+
+    #[test]
+    fn typed_response_errors_omit_private_values_and_preserve_status() {
+        let fake = FakeConsole::new(
+            [(
+                "GET http://127.0.0.1:8790/data",
+                Answer::Json(201, json!(["private transcript"])),
+            )],
+            [],
+        );
+        let (client, _) = client(fake, "token");
+        let error = client.get::<Vec<u64>>("/data").unwrap_err();
+        assert!(!error.to_string().contains("private transcript"));
+        assert_eq!(error.status, Some(201));
+        assert_eq!(error.body, Value::Null);
+    }
+    #[test]
     fn shell_token_is_read_from_the_meta_tag() {
         assert_eq!(parse_token(SHELL).as_deref(), Some("tok_1-abc"));
         assert_eq!(
@@ -794,17 +889,38 @@ mod tests {
             ],
             [],
         );
-        let config = "[console]\nport = 9001";
+        let config = &ConfigSnapshot::parse("[console]\nport = 9001");
         let found = discover_console(Some("http://127.0.0.1:9000/"), config, &fake).unwrap();
         assert_eq!(found.unwrap().base, "http://127.0.0.1:9000");
         let found = discover_console(None, config, &fake).unwrap();
         assert_eq!(found.unwrap().base, "http://127.0.0.1:9001");
         assert!(discover_console(Some(""), config, &fake).unwrap().is_none());
         assert!(
-            discover_console(None, "[console]\nenabled = false", &fake)
-                .unwrap()
-                .is_none()
+            discover_console(
+                None,
+                &ConfigSnapshot::parse("[console]\nenabled = false"),
+                &fake
+            )
+            .unwrap()
+            .is_none()
         );
+    }
+
+    #[test]
+    fn disabled_console_never_probes_the_default_port_when_the_port_is_invalid() {
+        let fake = FakeConsole::default();
+        let config =
+            "[console]\nenabled = false\nport = -1\n[asr]\nstreaming_backend = 'local-offline'";
+        let config = ConfigSnapshot::parse(config);
+        let result = discover_console(None, &config, &fake);
+        assert!(fake.seen().is_empty());
+        assert!(result.unwrap().is_none());
+        let fake = FakeConsole::new(
+            [("GET http://127.0.0.1:9000/", Answer::Text(SHELL.to_owned()))],
+            [],
+        );
+        let found = discover_console(Some("http://127.0.0.1:9000/"), &config, &fake).unwrap();
+        assert_eq!(found.unwrap().base, "http://127.0.0.1:9000");
     }
 
     #[test]
@@ -832,7 +948,10 @@ mod tests {
             ),
             "tok",
         );
-        assert_eq!(client.get("/api/totals").unwrap(), json!({"records": 3}));
+        assert_eq!(
+            client.get::<Value>("/api/totals").unwrap(),
+            json!({"records": 3})
+        );
         let seen = fake.seen();
         assert_eq!(seen[0].header("x-voiceless-token"), Some("tok"));
         assert_eq!(seen[0].url_key(), "GET http://127.0.0.1:8790/api/totals");
@@ -859,10 +978,10 @@ mod tests {
             ),
             "tok",
         );
-        let error = client.get("/api/status").expect_err("no daemon");
+        let error = client.get::<Value>("/api/status").expect_err("no daemon");
         assert_eq!(error.status, Some(503));
         assert_eq!(error.message, "the daemon is not running");
-        let error = client.get("/api/config").expect_err("conflict");
+        let error = client.get::<Value>("/api/config").expect_err("conflict");
         assert_eq!(error.status, Some(409));
         assert_eq!(error.body["conflicts"], json!(["inject.prefer"]));
     }
@@ -870,9 +989,56 @@ mod tests {
     #[test]
     fn a_refused_transport_is_not_connected() {
         let (client, _) = client(FakeConsole::default(), "tok");
-        let error = client.get("/api/status").expect_err("nothing listens");
+        let error = client
+            .get::<Value>("/api/status")
+            .expect_err("nothing listens");
         assert!(error.is_not_connected(), "{error:?}");
         assert_eq!(error.status, None);
+    }
+
+    #[test]
+    fn config_revalidation_requires_a_live_editor() {
+        let (client, fake) = client(
+            FakeConsole::new(
+                [
+                    (
+                        "GET http://127.0.0.1:8790/api/config",
+                        Answer::Revalidate(json!({"revision":"v1","audio":{"cues":true}})),
+                    ),
+                    (
+                        "GET http://127.0.0.1:8791/api/config",
+                        Answer::Json(304, Value::Null),
+                    ),
+                ],
+                [],
+            ),
+            "test",
+        );
+        let first = client.config().unwrap();
+        let checked = client
+            .config()
+            .expect("matching tag must reuse live settings");
+        assert_eq!(checked.fields["audio"]["cues"], true);
+        assert!(Arc::ptr_eq(&first, &checked));
+        drop((first, checked));
+        let fresh = client.config().unwrap();
+        client.set_endpoint(Some(Arc::new(Endpoint {
+            base: "http://127.0.0.1:8791".into(),
+            token: "test".into(),
+        })));
+        assert!(matches!(
+            client.config(),
+            Err(ApiError {
+                status: Some(304),
+                ..
+            })
+        ));
+        drop(fresh);
+        let requests = fake.seen();
+        assert_eq!(requests[0].header("if-none-match"), None);
+        assert_eq!(requests[1].header("if-none-match"), Some("\"v1\""));
+        assert_eq!(requests[2].header("if-none-match"), None);
+        assert_eq!(requests[3].header("if-none-match"), None);
     }
 
     #[test]
@@ -891,7 +1057,10 @@ mod tests {
             "tok",
         );
         let saved = client
-            .put_config_fields("r1", [("audio.pause_media".to_owned(), json!(false))])
+            .put_config_fields(
+                "r1",
+                json!({"audio.pause_media": false}).as_object().unwrap(),
+            )
             .expect("saved");
         assert_eq!(saved["revision"], "r2");
         let seen = fake.seen();

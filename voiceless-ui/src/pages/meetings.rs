@@ -1,13 +1,10 @@
-use std::time::Duration;
-
 use gpui::{
-    AppContext as _, Context, Div, EventEmitter, IntoElement, ParentElement as _, Render,
+    Context, Div, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::jobs::decode;
 use crate::api::client::{ApiError, ConsoleClient, encode_component as component};
 use crate::theme::Palette;
 use crate::ui::{Language, button};
@@ -271,13 +268,18 @@ pub struct MeetingsPage {
 impl EventEmitter<ReviewRequested> for MeetingsPage {}
 
 impl MeetingsPage {
-    pub fn new(console: ConsoleClient, palette: Palette, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        console: ConsoleClient,
+        palette: Palette,
+        runtime: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut page = Self {
             console,
             palette,
             language: Language::Chinese,
             list: None,
-            runtime: None,
+            runtime,
             sources: Sources::default(),
             microphone: None,
             system: None,
@@ -295,36 +297,21 @@ impl MeetingsPage {
         };
         page.refresh(cx);
         page.load_sources(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(1200))
-                    .await;
-                if this
-                    .update(cx, |page, cx| {
-                        if !page.refreshing
-                            && (page.list.as_ref().is_none_or(MeetingList::is_recording)
-                                || page.list_error.is_some())
-                        {
-                            page.refresh(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         page
     }
 
-    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
-        self.palette = palette;
-        cx.notify();
+    pub fn poll(&mut self, entering: bool, cx: &mut Context<Self>) {
+        if !self.refreshing
+            && (entering
+                || self.list.as_ref().is_none_or(MeetingList::is_recording)
+                || self.list_error.is_some())
+        {
+            self.refresh(cx);
+        }
     }
 
-    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+    pub fn set_style(&mut self, palette: Palette, language: Language, cx: &mut Context<Self>) {
+        self.palette = palette;
         self.language = language;
         cx.notify();
     }
@@ -333,21 +320,23 @@ impl MeetingsPage {
         self.review_id.take()
     }
 
-    pub fn on_event(&mut self, event: &Value, cx: &mut Context<Self>) {
+    fn set_runtime(&mut self, id: Option<&str>) {
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|list| Some(list.runtime_id.as_str()) != id)
+        {
+            self.list = None;
+            self.event_error = None;
+            self.confirm_discard = None;
+        }
+        self.runtime = id.map(str::to_owned);
+    }
+
+    pub fn on_event(&mut self, event: &Value, runtime_id: Option<&str>, cx: &mut Context<Self>) {
         match event["type"].as_str() {
             Some("snapshot") => {
-                if let Some(runtime_id) = event["status"]["runtime_id"].as_str() {
-                    if self
-                        .list
-                        .as_ref()
-                        .is_some_and(|list| list.runtime_id != runtime_id)
-                    {
-                        self.list = None;
-                        self.event_error = None;
-                        self.confirm_discard = None;
-                    }
-                    self.runtime = Some(runtime_id.into());
-                }
+                self.set_runtime(runtime_id);
                 self.load_sources(cx);
             }
             Some("meeting") => {
@@ -392,11 +381,10 @@ impl MeetingsPage {
         self.refreshing = true;
         let runtime = self.runtime.clone();
         let console = self.console.clone();
-        let task =
-            cx.background_spawn(async move { decode::<MeetingList>(console.get(MEETINGS)?) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.get::<MeetingList>(MEETINGS),
+            move |page, result, cx| {
                 page.refreshing = false;
                 let superseded = std::mem::take(&mut page.refresh_again);
                 if runtime == page.runtime && !superseded {
@@ -423,10 +411,8 @@ impl MeetingsPage {
                 if superseded {
                     page.refresh(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn load_sources(&mut self, cx: &mut Context<Self>) {
@@ -435,11 +421,11 @@ impl MeetingsPage {
         }
         self.loading_sources = true;
         let console = self.console.clone();
-        let task = cx.background_spawn(async move { decode::<Sources>(console.get(SOURCES)?) });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || console.get::<Sources>(SOURCES),
+            move |page, result, _| {
                 page.loading_sources = false;
                 match result {
                     Ok(sources) => {
@@ -461,10 +447,8 @@ impl MeetingsPage {
                     }
                     Err(error) => page.source_error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn can_start(&self) -> bool {
@@ -514,20 +498,18 @@ impl MeetingsPage {
         self.operation_error = None;
         self.event_error = None;
         let console = self.console.clone();
-        let task = cx.background_spawn(async move { command.send(&console, &runtime) });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |page, cx| {
+        crate::ui::request(
+            cx,
+            move || command.send(&console, &runtime),
+            move |page, result, cx| {
                 page.command_finished = true;
                 if let Err(error) = result {
                     page.operation_error = Some(error.to_string());
                 }
                 page.refresh(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn render_sources(&self, kind: TrackKind, cx: &mut Context<Self>) -> Div {
@@ -537,7 +519,7 @@ impl MeetingsPage {
             TrackKind::Microphone => (&self.sources.microphones, &self.microphone),
             TrackKind::System => (&self.sources.system_outputs, &self.system),
         };
-        let mut picks = div().flex().flex_wrap().gap(px(6.));
+        let mut picks = crate::ui::actions();
         if kind == TrackKind::System {
             let mut control = button(
                 "meetings-no-system",
@@ -587,14 +569,8 @@ impl MeetingsPage {
     fn render_meeting(&self, meeting: &Meeting, cx: &mut Context<Self>) -> Div {
         let l = self.language;
         let p = self.palette;
-        let mut card = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(7.))
-            .rounded(px(10.))
-            .p(px(12.))
-            .bg(p.card)
+        let mut card = crate::ui::card(p)
+            .debug_selector(|| format!("meeting-card-{}", meeting.id))
             .child(format!(
                 "{} · {}",
                 meeting.state.label(l),
@@ -634,7 +610,7 @@ impl MeetingsPage {
         if let Some(failure) = &meeting.failure {
             card = card.child(div().text_color(p.err).child(failure.details(l)));
         }
-        let mut actions = div().flex().flex_wrap().gap(px(6.));
+        let mut actions = crate::ui::actions();
         if !self.busy && self.list_error.is_none() {
             actions = actions.children(
                 [
@@ -721,7 +697,7 @@ impl Render for MeetingsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let l = self.language;
         let p = self.palette;
-        let mut actions = div().flex().flex_wrap().gap(px(6.)).child(
+        let mut actions = crate::ui::actions().child(
             button(
                 "meetings-refresh",
                 l.text("刷新来源和会议", "Refresh sources and meetings"),
@@ -743,24 +719,19 @@ impl Render for MeetingsPage {
                 .on_click(cx.listener(|page, _, _, cx| page.start(cx))),
             );
         }
-        let capture = div().min_w_0().flex().flex_col().gap(px(10.)).rounded(px(12.)).p(px(12.)).bg(p.card)
-            .child(l.text("采集范围", "Recording sources"))
+        let capture = crate::ui::section(l.text("采集范围", "Recording sources"), p)
             .child(div().text_color(p.muted).child(l.text("Linux 录制需要 PipeWire 和所选音源的访问权限。停止后在本地转写。", "Recording on Linux requires PipeWire and access to the selected sources. Transcription runs locally after recording.")))
             .child(self.render_sources(TrackKind::Microphone, cx)).child(self.render_sources(TrackKind::System, cx)).child(actions)
             .children(self.list.iter().map(|list| div().text_color(p.muted).child(list.data_location.clone())))
             .children(self.source_error.iter().chain(self.operation_error.iter()).chain(self.event_error.iter()).map(|error| div().text_color(p.err).child(error.clone())));
-        let mut page = div()
+        let mut page = crate::ui::column()
             .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
             .gap(px(12.))
             .text_color(p.text)
-            .child(
-                div()
-                    .text_size(px(22.))
-                    .child(l.text("会议录制", "Meeting recording")),
-            )
+            .child(crate::ui::page_heading(
+                l.text("会议录制", "Meeting recording"),
+                p,
+            ))
             .child(capture);
         if let Some(error) = &self.list_error {
             page = page.child(div().text_color(p.err).child(error.clone()));
@@ -792,7 +763,7 @@ mod tests {
     use crate::api::client::Endpoint;
     use crate::api::fake::{Answer, FakeConsole};
     use crate::theme::ThemeMode;
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, TestAppContext};
     use std::sync::Arc;
 
     fn console(transport: Arc<FakeConsole>) -> ConsoleClient {
@@ -811,21 +782,26 @@ mod tests {
     ) {
         let transport = Arc::new(FakeConsole::default());
         let page = cx.new(|cx| {
-            MeetingsPage::new(console(transport), Palette::for_mode(ThemeMode::Dark), cx)
+            MeetingsPage::new(
+                console(transport),
+                Palette::for_mode(ThemeMode::Dark),
+                None,
+                cx,
+            )
         });
         page.update(cx, |page, cx| {
-            page.list = Some(decode(json!({
+            page.list = Some(serde_json::from_value(json!({
                 "runtime_id":"one", "data_location":"meetings", "meetings":[{
                     "id":"m1", "state":"recording", "started_at":"today", "data_location":"meetings/m1",
                     "tracks":[], "actions":[]
                 }]
             })).unwrap());
             assert!(page.list.as_ref().unwrap().is_recording());
-            page.on_event(&json!({"type":"meeting", "runtime_id":"one", "state":"stopping", "meeting_id":"m1"}), cx);
+            page.on_event(&json!({"type":"meeting", "runtime_id":"one", "state":"stopping", "meeting_id":"m1"}), Some("one"), cx);
             assert_eq!(page.list.as_ref().unwrap().meetings[0].state, MeetingState::Stopping);
-            page.on_event(&json!({"type":"meeting", "runtime_id":"old", "state":"discarded", "meeting_id":"m1"}), cx);
+            page.on_event(&json!({"type":"meeting", "runtime_id":"old", "state":"discarded", "meeting_id":"m1"}), Some("one"), cx);
             assert_eq!(page.list.as_ref().unwrap().meetings.len(), 1);
-            page.on_event(&json!({"type":"meeting", "runtime_id":"one", "state":"discarded", "meeting_id":"m1"}), cx);
+            page.on_event(&json!({"type":"meeting", "runtime_id":"one", "state":"discarded", "meeting_id":"m1"}), Some("one"), cx);
             assert!(page.list.as_ref().unwrap().meetings.is_empty());
         });
     }

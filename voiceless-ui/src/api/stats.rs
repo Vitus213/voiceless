@@ -56,29 +56,17 @@ fn load_runtime_stats(
     now: OffsetDateTime,
 ) -> Option<StatsSnapshot> {
     let tz = now.offset().whole_minutes();
-    let value = client
+    let response: StatsResponse = client
         .get(&format!("/api/stats?days={days}&tz={tz}"))
         .ok()?;
-    let response: StatsResponse = serde_json::from_value(value).ok()?;
-    let mut stats = response.into_snapshot(now)?;
+    let mut stats = response.into_snapshot(now, days)?;
 
     // The recent list is independent of the aggregate statistics.
     if recent_limit > 0
-        && let Ok(value) = client.get(&format!("/api/records?limit={recent_limit}"))
-        && let Ok(RecordsResponse { records }) = serde_json::from_value(value)
+        && let Ok(RecordsResponse { records }) =
+            client.get(&format!("/api/records?limit={recent_limit}&recent=true"))
     {
-        stats.recent = records
-            .into_iter()
-            .map(|record| HistoryRow {
-                id: record.id,
-                created_at: record.created_at,
-                duration_seconds: record.duration_seconds.unwrap_or_default(),
-                final_text: record.final_text,
-                character_count: record.character_count,
-                processing_mode: record.processing_mode.unwrap_or_else(|| "quick".to_owned()),
-                asr_provider: record.asr_provider.unwrap_or_default(),
-            })
-            .collect();
+        stats.recent = records;
     }
     Some(stats)
 }
@@ -89,13 +77,13 @@ struct StatsResponse {
     totals: VoiceTotals,
     today: Option<String>,
     weeks: Option<VoiceWeeks>,
-    daily: Vec<VoiceDay>,
+    daily: Vec<DailyBucket>,
     streak_current: i64,
     streak_longest: i64,
     active_days: i64,
     providers: BTreeMap<String, i64>,
-    #[serde(default)]
-    manual_typing: BTreeMap<String, TypingCounters>,
+    #[serde(default, deserialize_with = "data::typing_days")]
+    manual_typing: BTreeMap<String, TypingDayStats>,
 }
 
 #[derive(Deserialize)]
@@ -112,38 +100,12 @@ struct VoiceTotals {
 }
 
 #[derive(Deserialize)]
-struct VoiceDay {
-    date: String,
-    #[serde(flatten)]
-    counts: VoiceTotals,
-}
-
-#[derive(Deserialize)]
-struct TypingCounters {
-    ime_chars: i64,
-    direct_chars: i64,
-    commits: i64,
-}
-
-#[derive(Deserialize)]
 struct RecordsResponse {
-    records: Vec<RecentRecord>,
-}
-
-#[derive(Deserialize)]
-struct RecentRecord {
-    id: String,
-    created_at: String,
-    duration_seconds: Option<f64>,
-    final_text: String,
-    #[serde(default)]
-    character_count: i64,
-    processing_mode: Option<String>,
-    asr_provider: Option<String>,
+    records: Vec<HistoryRow>,
 }
 
 impl StatsResponse {
-    fn into_snapshot(self, now: OffsetDateTime) -> Option<StatsSnapshot> {
+    fn into_snapshot(self, now: OffsetDateTime, days: i64) -> Option<StatsSnapshot> {
         let offset = UtcOffset::from_whole_seconds(self.tz_offset_minutes.checked_mul(60)?).ok()?;
         let today = now.to_offset(offset).date();
         let today_key = self.today.unwrap_or_else(|| data::format_ymd(today));
@@ -160,33 +122,24 @@ impl StatsResponse {
             streak_current: self.streak_current,
             streak_longest: self.streak_longest,
             active_days: self.active_days,
-            daily: Vec::with_capacity(self.daily.len()),
+            daily: self.daily,
             providers,
             ..StatsSnapshot::default()
         };
-        for VoiceDay { date, counts } in self.daily {
-            if date == today_key {
-                stats.today_chars = counts.characters;
-                stats.today_records = counts.records;
-                stats.today_duration = counts.duration_seconds;
+        for day in &stats.daily {
+            if day.date == today_key {
+                stats.today_chars = day.characters;
+                stats.today_records = day.records;
+                stats.today_duration = day.duration_seconds;
             }
             if self.weeks.is_none() {
-                if date >= week_start && date <= today_key {
-                    stats.week_chars += counts.characters;
-                    stats.week_records += counts.records;
-                } else if date >= prev_week_start && date < week_start {
-                    stats.prev_week_chars += counts.characters;
+                if day.date >= week_start && day.date <= today_key {
+                    stats.week_chars += day.characters;
+                    stats.week_records += day.records;
+                } else if day.date >= prev_week_start && day.date < week_start {
+                    stats.prev_week_chars += day.characters;
                 }
             }
-            stats.daily.push(DailyBucket {
-                date,
-                records: counts.records,
-                characters: counts.characters,
-                duration_seconds: counts.duration_seconds,
-                manual_chars: 0,
-                manual_ime_chars: 0,
-                manual_direct_chars: 0,
-            });
         }
         if let Some(weeks) = self.weeks {
             stats.week_chars = weeks.current.characters;
@@ -194,19 +147,8 @@ impl StatsResponse {
             stats.prev_week_chars = weeks.previous.characters;
         }
 
-        let typing = self
-            .manual_typing
-            .into_iter()
-            .map(|(date, counters)| {
-                let day = TypingDayStats {
-                    ime_chars: counters.ime_chars,
-                    direct_chars: counters.direct_chars,
-                    commits: counters.commits,
-                };
-                (date, day)
-            })
-            .collect();
-        data::merge_typing_stats(&mut stats, &typing, today);
+        let start = today - Duration::days(days.clamp(30, 365) - 1);
+        data::merge_typing_stats(&mut stats, self.manual_typing, today, start);
         Some(stats)
     }
 }
@@ -223,7 +165,7 @@ mod tests {
     use crate::api::fake::{Answer, FakeConsole};
 
     const STATS_REQUEST: &str = "GET http://127.0.0.1:8790/api/stats?days=30&tz=480";
-    const RECORDS_REQUEST: &str = "GET http://127.0.0.1:8790/api/records?limit=6";
+    const RECORDS_REQUEST: &str = "GET http://127.0.0.1:8790/api/records?limit=6&recent=true";
 
     fn fake_client(answers: impl IntoIterator<Item = (&'static str, Answer)>) -> ConsoleClient {
         ConsoleClient::new(
@@ -260,6 +202,8 @@ mod tests {
                         "providers": { "doubao": 1, "local-offline": 4 }, "modes": { "quick": 5 },
                         "manual_typing": {
                             "2025-12-01": { "ime_chars": 10, "direct_chars": 0, "commits": 1, "manual_chars": 10 },
+                            "2025-12-17": { "ime_chars": -1, "direct_chars": 3, "commits": 1 },
+                            "2025-12-32": { "ime_chars": 999, "direct_chars": 1, "commits": 1 },
                             "2026-01-10": { "ime_chars": 20, "direct_chars": 5, "commits": 2, "manual_chars": 25 },
                             "2026-01-15": { "ime_chars": 800, "direct_chars": 200, "commits": 142, "manual_chars": 1000 }
                         }
@@ -327,8 +271,17 @@ mod tests {
                 stats.manual_week_chars,
                 stats.manual_total_chars
             ),
-            (1000, 1025, 1035)
+            (1000, 1025, 1038)
         );
+        assert_eq!(stats.daily[0].date, "2025-12-17");
+        assert_eq!(stats.daily[0].manual_chars, 3);
+        assert!(
+            stats
+                .daily
+                .windows(2)
+                .all(|days| days[0].date < days[1].date)
+        );
+        assert_eq!(stats.daily.last().unwrap().manual_chars, 1000);
         assert_eq!(
             stats.providers,
             [("local-offline".to_owned(), 4), ("doubao".to_owned(), 1)]
