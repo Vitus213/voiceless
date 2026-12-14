@@ -153,9 +153,34 @@ pub struct HistoryRecord {
 /// One page of `query`: newest first, with the opaque cursor of the next
 /// page (`None` on the last page).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HistoryPage {
-    pub records: Vec<HistoryRecord>,
+pub struct HistoryPage<T = HistoryRecord> {
+    pub records: Vec<T>,
     pub next_cursor: Option<String>,
+}
+
+/// Overview clients copy the full result without opening history details.
+#[derive(Serialize)]
+pub(crate) struct RecentRecord {
+    id: String,
+    created_at: String,
+    duration_seconds: Option<f64>,
+    final_text: String,
+    character_count: i64,
+    processing_mode: Option<String>,
+    asr_provider: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct HistoryPreview {
+    id: String,
+    created_at: String,
+    duration_seconds: Option<f64>,
+    preview: String,
+    processing_mode: Option<String>,
+    asr_provider: Option<String>,
+    app_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) audio_path: Option<String>,
 }
 
 /// Row count, sum of stored character counts and sum of durations for a
@@ -220,11 +245,13 @@ pub struct HistoryStats {
 /// spell it: every field is optional, a blank one selects anything and the
 /// set ones must all match. `search`, `write_csv` and `export_csv` check
 /// the values (`HistoryError::Filter` for one they reject).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct HistoryFilter {
     /// Substring of `raw_text` or `final_text`, compared as stored:
     /// whitespace around it is ignored and ASCII letter case does not
     /// matter, everything else must match character for character.
+    #[serde(rename = "q")]
     pub text: String,
     /// Rows created at or after this time: RFC 3339 on a whole second, any
     /// offset (it is compared in UTC). Which day a time belongs to is the
@@ -311,6 +338,16 @@ fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
     }
 }
 
+fn lookup_record(connection: &Connection, id: &str) -> Result<Option<HistoryRecord>, HistoryError> {
+    Ok(connection
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM recognition_history WHERE id = ?1"),
+            [id],
+            record_from_row,
+        )
+        .optional()?)
+}
+
 impl HistoryStore {
     /// Create the parent directory, create or migrate the database and
     /// chmod it 0600. Errors: directory or chmod I/O, SQLite failures, or
@@ -331,14 +368,9 @@ impl HistoryStore {
 
     /// Open a connection to the store. WAL persists in the database after migration.
     fn connect(&self) -> Result<Connection, HistoryError> {
-        let connection = Connection::open(&self.path)
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        connection
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+        let connection = Connection::open(&self.path)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         Ok(connection)
     }
 
@@ -346,17 +378,13 @@ impl HistoryStore {
     /// `audio_path` column) and tighten the file mode. Idempotent.
     fn migrate(&self) -> Result<(), HistoryError> {
         let connection = self.connect()?;
-        enable_wal(&connection).map_err(|error| HistoryError::Database(error.to_string()))?;
+        enable_wal(&connection)?;
         // Take the write lock before reading the version so two processes
         // opening the same new file cannot both run the DDL; an early
         // `return` drops the connection and SQLite rolls the transaction
         // back.
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         // Never touch a file written by a newer schema: an older binary
         // must not reinterpret or "migrate" columns it does not know.
         if version > SCHEMA_VERSION {
@@ -365,9 +393,8 @@ impl HistoryStore {
             )));
         }
         if version < 1 {
-            connection
-                .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS recognition_history (
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS recognition_history (
                         id TEXT PRIMARY KEY,
                         created_at TEXT NOT NULL,
                         duration_seconds REAL,
@@ -381,31 +408,26 @@ impl HistoryStore {
                         asr_model TEXT
                     );
                     PRAGMA user_version = 1;",
-                )
-                .map_err(|error| HistoryError::Database(error.to_string()))?;
+            )?;
         }
         // v1 -> v2: existing rows get NULL (no recording), which the
         // console shows as the "no recording" chip.
         if version < 2 {
-            connection
-                .execute_batch(
-                    "ALTER TABLE recognition_history ADD COLUMN audio_path TEXT;
+            connection.execute_batch(
+                "ALTER TABLE recognition_history ADD COLUMN audio_path TEXT;
                      PRAGMA user_version = 2;",
-                )
-                .map_err(|error| HistoryError::Database(error.to_string()))?;
+            )?;
         }
         // v2 -> v3: existing rows get NULL (the application was not
         // recorded), which the console shows as the "not recorded" chip;
         // the index gives listing and search their order without a sort.
         if version < 3 {
-            connection
-                .execute_batch(
-                    "ALTER TABLE recognition_history ADD COLUMN app_id TEXT;
+            connection.execute_batch(
+                "ALTER TABLE recognition_history ADD COLUMN app_id TEXT;
                      CREATE INDEX IF NOT EXISTS recognition_history_order
                          ON recognition_history(created_at, id);
                      PRAGMA user_version = 3;",
-                )
-                .map_err(|error| HistoryError::Database(error.to_string()))?;
+            )?;
         }
         if version < 4 {
             connection.execute_batch(
@@ -418,11 +440,9 @@ impl HistoryStore {
                  );
                  CREATE UNIQUE INDEX history_revisions_current ON history_revisions(record_id) WHERE state = 'current';
                  PRAGMA user_version = 4;",
-            ).map_err(|error| HistoryError::Database(error.to_string()))?;
+            )?;
         }
-        connection
-            .execute_batch("COMMIT")
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+        connection.execute_batch("COMMIT")?;
         // SQLite creates the file with the process umask; transcripts are
         // private data, so tighten it once the schema exists.
         #[cfg(unix)]
@@ -468,30 +488,28 @@ impl HistoryStore {
         let created_at = timestamp_now()?;
         let character_count = entry.final_text.chars().count() as i64;
         let connection = self.connect()?;
-        connection
-            .execute(
-                "INSERT INTO recognition_history (
+        connection.execute(
+            "INSERT INTO recognition_history (
                     id, created_at, duration_seconds, raw_text, processing_mode,
                     processed_text, final_text, status, character_count,
                     asr_provider, asr_model, audio_path, app_id
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    id,
-                    created_at,
-                    entry.duration_seconds,
-                    entry.raw_text,
-                    entry.processing_mode,
-                    entry.processed_text,
-                    entry.final_text,
-                    entry.status,
-                    character_count,
-                    backend,
-                    entry.model,
-                    entry.audio_path,
-                    app_id,
-                ],
-            )
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+            params![
+                id,
+                created_at,
+                entry.duration_seconds,
+                entry.raw_text,
+                entry.processing_mode,
+                entry.processed_text,
+                entry.final_text,
+                entry.status,
+                character_count,
+                backend,
+                entry.model,
+                entry.audio_path,
+                app_id,
+            ],
+        )?;
         Ok(HistoryRecord {
             id,
             created_at,
@@ -538,6 +556,76 @@ impl HistoryStore {
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<HistoryPage, HistoryError> {
+        self.select_page(filter, limit, cursor, COLUMNS, record_from_row, |r| {
+            (&r.created_at, &r.id)
+        })
+    }
+
+    pub(crate) fn recent(
+        &self,
+        filter: &HistoryFilter,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<HistoryPage<RecentRecord>, HistoryError> {
+        self.select_page(
+            filter,
+            limit,
+            cursor,
+            "id, created_at, duration_seconds, final_text, COALESCE(character_count, 0), \
+             processing_mode, asr_provider",
+            |row| {
+                Ok(RecentRecord {
+                    id: row.get(0)?,
+                    created_at: row.get(1)?,
+                    duration_seconds: row.get(2)?,
+                    final_text: row.get(3)?,
+                    character_count: row.get(4)?,
+                    processing_mode: row.get(5)?,
+                    asr_provider: row.get(6)?,
+                })
+            },
+            |r| (&r.created_at, &r.id),
+        )
+    }
+
+    pub(crate) fn previews(
+        &self,
+        filter: &HistoryFilter,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<HistoryPage<HistoryPreview>, HistoryError> {
+        // One extra scalar tells a 240-character row whether to show an ellipsis.
+        self.select_page(
+            filter,
+            limit,
+            cursor,
+            "id, created_at, duration_seconds, substr(final_text, 1, 241), audio_path, \
+             processing_mode, asr_provider, app_id",
+            |row| {
+                Ok(HistoryPreview {
+                    id: row.get(0)?,
+                    created_at: row.get(1)?,
+                    duration_seconds: row.get(2)?,
+                    preview: row.get(3)?,
+                    audio_path: row.get(4)?,
+                    processing_mode: row.get(5)?,
+                    asr_provider: row.get(6)?,
+                    app_id: row.get(7)?,
+                })
+            },
+            |r| (&r.created_at, &r.id),
+        )
+    }
+
+    fn select_page<T>(
+        &self,
+        filter: &HistoryFilter,
+        limit: i64,
+        cursor: Option<&str>,
+        columns: &str,
+        decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        key: fn(&T) -> (&str, &str),
+    ) -> Result<HistoryPage<T>, HistoryError> {
         if !(1..=1_000).contains(&limit) {
             return Err(HistoryError::Database(format!(
                 "page size must be between 1 and 1000, got {limit}"
@@ -560,21 +648,19 @@ impl HistoryStore {
             }
         };
         let connection = self.connect()?;
-        let (sql, params) = page_query(&conditions, after.as_ref(), limit);
-        let mut statement = connection
-            .prepare(&sql)
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let mut records: Vec<HistoryRecord> = statement
-            .query_map(rusqlite::params_from_iter(params), record_from_row)
-            .map_err(|error| HistoryError::Database(error.to_string()))?
-            .collect::<Result<_, _>>()
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let has_more = records.len() as i64 > limit;
-        records.truncate(limit as usize);
-        let next_cursor = has_more
-            .then(|| records.last())
-            .flatten()
-            .map(|last| encode_cursor(&last.created_at, &last.id, &conditions));
+        let (sql, params) = page_query(columns, &conditions, after.as_ref(), limit);
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(params))?;
+        let mut records = Vec::new();
+        let mut next_cursor = None;
+        while let Some(row) = rows.next()? {
+            if records.len() == limit as usize {
+                let (created_at, id) = key(records.last().expect("positive page size"));
+                next_cursor = Some(encode_cursor(created_at, id, &conditions));
+                break;
+            }
+            records.push(decode(row)?);
+        }
         Ok(HistoryPage {
             records,
             next_cursor,
@@ -594,12 +680,10 @@ impl HistoryStore {
         // Collect the paths first; after the DELETE the rows are gone.
         let audio_paths = audio_paths_for(&connection, ids)?;
         let placeholders = vec!["?"; ids.len()].join(", ");
-        let deleted = connection
-            .execute(
-                &format!("DELETE FROM recognition_history WHERE id IN ({placeholders})"),
-                rusqlite::params_from_iter(ids),
-            )
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+        let deleted = connection.execute(
+            &format!("DELETE FROM recognition_history WHERE id IN ({placeholders})"),
+            rusqlite::params_from_iter(ids),
+        )?;
         remove_audio_files(&audio_paths);
         Ok(deleted as i64)
     }
@@ -610,16 +694,11 @@ impl HistoryStore {
     pub fn delete_all(&self) -> Result<i64, HistoryError> {
         let connection = self.connect()?;
         let mut statement = connection
-            .prepare("SELECT audio_path FROM recognition_history WHERE audio_path IS NOT NULL")
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+            .prepare("SELECT audio_path FROM recognition_history WHERE audio_path IS NOT NULL")?;
         let audio_paths: Vec<String> = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|error| HistoryError::Database(error.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let deleted = connection
-            .execute("DELETE FROM recognition_history", [])
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let deleted = connection.execute("DELETE FROM recognition_history", [])?;
         remove_audio_files(&audio_paths);
         Ok(deleted as i64)
     }
@@ -627,7 +706,7 @@ impl HistoryStore {
     /// Row count, summed characters and summed duration over the whole
     /// table (one aggregate query).
     pub fn totals(&self) -> Result<HistoryTotals, HistoryError> {
-        Self::totals_on(&self.connect()?).map_err(stats_db_error)
+        Self::totals_on(&self.connect()?).map_err(HistoryError::from)
     }
 
     fn totals_on(connection: &Connection) -> rusqlite::Result<HistoryTotals> {
@@ -682,62 +761,56 @@ impl HistoryStore {
         // The daemon can write while the console reads. All counts should see
         // the same SQLite snapshot so a dictation cannot land in only one total.
         let mut connection = self.connect()?;
-        let transaction = connection.transaction().map_err(stats_db_error)?;
-        let totals = Self::totals_on(&transaction).map_err(stats_db_error)?;
+        let transaction = connection.transaction()?;
+        let totals = Self::totals_on(&transaction)?;
         // This query follows the host's per-timestamp local offset, including
         // DST, so its numerator uses the same day as the Fcitx5 snapshot.
         let now_str = now
             .format(&Rfc3339)
             .map_err(|error| HistoryError::Timestamp(error.to_string()))?;
-        let manual_typing_calendar = transaction
-            .query_row(
-                "SELECT date(?1, 'localtime'), COALESCE((
+        let manual_typing_calendar = transaction.query_row(
+            "SELECT date(?1, 'localtime'), COALESCE((
                      SELECT SUM(character_count) FROM recognition_history
                      WHERE created_at >= strftime('%Y-%m-%dT00:00:00Z', ?1, '-2 days')
                        AND date(created_at, 'localtime') = date(?1, 'localtime')
                  ), 0)",
-                [now_str],
-                |row| {
-                    Ok(ManualTypingCalendar {
-                        today: row.get(0)?,
-                        voice_characters_today: row.get(1)?,
-                    })
-                },
-            )
-            .map_err(stats_db_error)?;
+            [now_str],
+            |row| {
+                Ok(ManualTypingCalendar {
+                    today: row.get(0)?,
+                    voice_characters_today: row.get(1)?,
+                })
+            },
+        )?;
 
         let mut weeks = HistoryWeeks::default();
         let mut window_totals = HistoryTotals::default();
         let mut daily = Vec::new();
         {
-            let mut statement = transaction
-                .prepare(
-                    "SELECT substr(datetime(created_at, ?1), 1, 10) AS day, COUNT(*),
+            let mut statement = transaction.prepare(
+                "SELECT date(created_at, ?1) AS day, COUNT(*),
                             COALESCE(SUM(character_count), 0), COALESCE(SUM(duration_seconds), 0.0)
                      FROM recognition_history WHERE created_at >= ?2
                      GROUP BY day HAVING day BETWEEN ?3 AND ?4 ORDER BY day",
-                )
-                .map_err(stats_db_error)?;
-            let rows = statement
-                .query_map(
-                    params![
-                        modifier,
-                        cutoff,
-                        start.as_str().min(previous_week_start.as_str()),
-                        end
-                    ],
-                    |row| {
-                        Ok(DailyStat {
-                            date: row.get(0)?,
-                            records: row.get(1)?,
-                            characters: row.get(2)?,
-                            duration_seconds: row.get(3)?,
-                        })
-                    },
-                )
-                .map_err(stats_db_error)?;
+            )?;
+            let rows = statement.query_map(
+                params![
+                    modifier,
+                    cutoff,
+                    start.as_str().min(previous_week_start.as_str()),
+                    end
+                ],
+                |row| {
+                    Ok(DailyStat {
+                        date: row.get(0)?,
+                        records: row.get(1)?,
+                        characters: row.get(2)?,
+                        duration_seconds: row.get(3)?,
+                    })
+                },
+            )?;
             for row in rows {
-                let day = row.map_err(stats_db_error)?;
+                let day = row?;
                 let week = if day.date >= week_start {
                     Some(&mut weeks.current)
                 } else if day.date >= previous_week_start {
@@ -755,29 +828,33 @@ impl HistoryStore {
             }
         }
 
-        let breakdown = |column| -> rusqlite::Result<BTreeMap<String, i64>> {
-            let mut statement = transaction.prepare(&format!(
-                "SELECT {column}, COUNT(*) FROM recognition_history
-                 WHERE created_at >= ?2 AND substr(datetime(created_at, ?1), 1, 10) BETWEEN ?3 AND ?4
-                   AND {column} <> '' GROUP BY {column}"
-            ))?;
-            let rows = statement.query_map(window, |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect()
-        };
-        let providers = breakdown("asr_provider").map_err(stats_db_error)?;
-        let modes = breakdown("processing_mode").map_err(stats_db_error)?;
+        let mut providers = BTreeMap::new();
+        let mut modes = BTreeMap::new();
+        let mut categories = transaction.prepare(
+            "SELECT asr_provider, processing_mode, COUNT(*) FROM recognition_history
+             WHERE created_at >= ?2 AND date(created_at, ?1) BETWEEN ?3 AND ?4 GROUP BY 1, 2",
+        )?;
+        let mut rows = categories.query(window)?;
+        while let Some(row) = rows.next()? {
+            let count: i64 = row.get(2)?;
+            for (column, map) in [(0, &mut providers), (1, &mut modes)] {
+                if let Ok(key) = row.get_ref(column)?.as_str() {
+                    if !key.is_empty() {
+                        *map.entry(key.to_owned()).or_insert(0) += count;
+                    }
+                }
+            }
+        }
 
-        let mut statement = transaction
-            .prepare(
-                "SELECT DISTINCT substr(datetime(created_at, ?1), 1, 10) AS day
+        let mut statement = transaction.prepare(
+            "SELECT DISTINCT date(created_at, ?1) AS day
              FROM recognition_history WHERE day IS NOT NULL ORDER BY day",
-            )
-            .map_err(stats_db_error)?;
-        let mut dates = statement.query([modifier]).map_err(stats_db_error)?;
+        )?;
+        let mut dates = statement.query([modifier])?;
         let (mut active_days, mut run, mut streak_longest) = (0, 0, 0);
         let mut last: Option<Date> = None;
-        while let Some(row) = dates.next().map_err(stats_db_error)? {
-            let Ok(raw) = row.get_ref(0).map_err(stats_db_error)?.as_str() else {
+        while let Some(row) = dates.next()? {
+            let Ok(raw) = row.get_ref(0)?.as_str() else {
                 continue;
             };
             let Ok(date) = Date::parse(raw, &Iso8601::DATE) else {
@@ -834,43 +911,16 @@ impl HistoryStore {
             .format(&Rfc3339)
             .map_err(|error| HistoryError::Timestamp(error.to_string()))?;
         let connection = self.connect()?;
-        let mut providers: std::collections::BTreeMap<String, i64> =
-            std::collections::BTreeMap::new();
-        let mut models: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-        let mut statement = connection
-            .prepare(
-                "SELECT COALESCE(asr_provider, ''), COUNT(*) FROM recognition_history
-                 WHERE created_at >= ?1 GROUP BY 1",
-            )
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let rows = statement
-            .query_map(params![since], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        for row in rows {
-            let (key, count) = row.map_err(|error| HistoryError::Database(error.to_string()))?;
-            if !key.is_empty() {
-                providers.insert(key, count);
-            }
-        }
-        let mut statement = connection
-            .prepare(
-                "SELECT COALESCE(asr_model, ''), COUNT(*) FROM recognition_history
-                 WHERE created_at >= ?1 GROUP BY 1",
-            )
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let rows = statement
-            .query_map(params![since], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        for row in rows {
-            let (key, count) = row.map_err(|error| HistoryError::Database(error.to_string()))?;
-            if !key.is_empty() {
-                models.insert(key, count);
-            }
-        }
+        let count = |column| -> rusqlite::Result<BTreeMap<String, i64>> {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {column}, COUNT(*) FROM recognition_history
+                 WHERE created_at >= ?1 AND {column} <> '' GROUP BY 1"
+            ))?;
+            let rows = statement.query_map([&since], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        };
+        let providers = count("asr_provider")?;
+        let models = count("asr_model")?;
         Ok(serde_json::json!({
             "days": days,
             "since": since,
@@ -898,16 +948,12 @@ impl HistoryStore {
             "SELECT {COLUMNS} FROM recognition_history{clause}
              ORDER BY created_at DESC, id DESC"
         );
-        let mut statement = connection
-            .prepare(&sql)
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let rows = statement
-            .query_map(rusqlite::params_from_iter(params), record_from_row)
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(params), record_from_row)?;
         writer.write_all(CSV_HEADER.as_bytes())?;
         let mut written = 0;
         for row in rows {
-            let record = row.map_err(|error| HistoryError::Database(error.to_string()))?;
+            let record = row?;
             writer.write_all(csv_line(&record).as_bytes())?;
             written += 1;
         }
@@ -934,16 +980,19 @@ impl HistoryStore {
 
     /// Fetch one row by id; `Ok(None)` when there is no such row.
     pub fn get(&self, record_id: &str) -> Result<Option<HistoryRecord>, HistoryError> {
-        let connection = self.connect()?;
-        let record = connection
+        lookup_record(&self.connect()?, record_id)
+    }
+
+    pub(crate) fn recording_path(&self, id: &str) -> Result<String, HistoryError> {
+        self.connect()?
             .query_row(
-                &format!("SELECT {COLUMNS} FROM recognition_history WHERE id = ?1"),
-                params![record_id],
-                record_from_row,
+                "SELECT audio_path FROM recognition_history WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
             )
-            .optional()
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        Ok(record)
+            .optional()?
+            .ok_or_else(|| HistoryError::NotFound("no such record".into()))?
+            .ok_or_else(|| HistoryError::NotFound("record has no saved audio".into()))
     }
 
     /// What the filter menus of a search offer: every `processing_mode`,
@@ -953,30 +1002,25 @@ impl HistoryStore {
     /// not counted there.
     pub fn facets(&self) -> Result<HistoryFacets, HistoryError> {
         let connection = self.connect()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT processing_mode, app_id, asr_model, COUNT(*)
+        let mut statement = connection.prepare(
+            "SELECT processing_mode, app_id, asr_model, COUNT(*)
                  FROM recognition_history GROUP BY 1, 2, 3",
-            )
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(|error| HistoryError::Database(error.to_string()))?;
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
         let (mut modes, mut apps, mut models) = (
             BTreeMap::<String, i64>::new(),
             BTreeMap::<String, i64>::new(),
             BTreeMap::<String, i64>::new(),
         );
         for row in rows {
-            let (mode, app, model, records) =
-                row.map_err(|error| HistoryError::Database(error.to_string()))?;
+            let (mode, app, model, records) = row?;
             let count = |map: &mut BTreeMap<String, i64>, value: Option<String>| {
                 if let Some(value) = value {
                     *map.entry(value).or_insert(0) += records;
@@ -1125,6 +1169,7 @@ fn whole_second(field: &str, value: &str) -> Result<String, HistoryError> {
 }
 
 fn page_query(
+    columns: &str,
     conditions: &Conditions,
     after: Option<&[String; 2]>,
     limit: i64,
@@ -1134,7 +1179,7 @@ fn page_query(
     // The extra row tells the caller whether another page exists.
     params.push(rusqlite::types::Value::Integer(limit + 1));
     let sql = format!(
-        "SELECT {COLUMNS} FROM recognition_history{clause}
+        "SELECT {columns} FROM recognition_history{clause}
          ORDER BY created_at DESC, id DESC LIMIT ?"
     );
     (sql, params)
@@ -1326,23 +1371,21 @@ fn audio_paths_for(
     ids: &[String],
 ) -> Result<Vec<String>, HistoryError> {
     let placeholders = vec!["?"; ids.len()].join(", ");
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT audio_path FROM recognition_history
+    let mut statement = connection.prepare(&format!(
+        "SELECT audio_path FROM recognition_history
              WHERE id IN ({placeholders}) AND audio_path IS NOT NULL"
-        ))
-        .map_err(|error| HistoryError::Database(error.to_string()))?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(ids), |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(|error| HistoryError::Database(error.to_string()))?;
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(ids), |row| {
+        row.get::<_, String>(0)
+    })?;
     rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| HistoryError::Database(error.to_string()))
+        .map_err(HistoryError::from)
 }
 
-fn stats_db_error(error: rusqlite::Error) -> HistoryError {
-    HistoryError::Database(error.to_string())
+impl From<rusqlite::Error> for HistoryError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -1570,7 +1613,7 @@ mod tests {
     /// per step.
     fn plan(store: &HistoryStore, conditions: &Conditions, after: bool) -> String {
         let cursor = [String::new(), String::new()];
-        let (sql, params) = page_query(conditions, after.then_some(&cursor), 20);
+        let (sql, params) = page_query(COLUMNS, conditions, after.then_some(&cursor), 20);
         let connection = store.connect().expect("connect");
         let steps = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

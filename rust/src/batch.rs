@@ -20,14 +20,12 @@
 //! ever switches backend. Everything blocks (ureq, Sherpa, the `pw-record`
 //! child), so `batch_cmd.rs` runs it on `spawn_blocking`.
 
-use std::fs;
-use std::io;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use base64::Engine;
-
-const SAMPLE_RATE: u32 = 16_000;
+use crate::capture::{pcm_samples, SAMPLE_RATE};
 
 /// Any batch-path failure, rendered as the `Voiceless: ...` stderr line.
 #[derive(Debug, thiserror::Error)]
@@ -58,93 +56,57 @@ pub struct BatchResult {
     pub backend: String,
 }
 
-/// Load PCM16 samples from a 16 kHz mono uncompressed WAV. The `data` chunk
-/// length is clamped to the file end so RF64-style placeholder sizes still
-/// decode.
-///
-/// Returns the raw little-endian sample bytes (an odd trailing byte is
-/// dropped). Walks the RIFF chunk list, so extra chunks (`LIST`, `fact`)
-/// before `data` are skipped. Errors are all `BatchError::Wav` with the
-/// reason, or `Io` for an unreadable file. Reads the whole file into
-/// memory.
+/// Load complete little-endian samples from the first data chunk. Ignore
+/// trailing chunks and clamp overstated lengths to the actual file size.
 pub fn load_wav_pcm16(path: &Path) -> Result<Vec<u8>, BatchError> {
-    let bytes = fs::read(path)?;
-    let error = |message: String| BatchError::Wav(message);
-    // RIFF header: bytes 0..4 "RIFF", 4..8 file size (ignored), 8..12 "WAVE".
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(error(format!("not a RIFF/WAVE file: {}", path.display())));
-    }
-    let mut cursor = 12;
-    let mut fmt_seen = false;
-    let mut audio_format: u16 = 0;
-    let mut channels: u16 = 0;
-    let mut rate: u32 = 0;
-    let mut bits: u16 = 0;
-    // Each chunk: 4-byte id, u32 LE body size, body, then padding to an
-    // even offset.
-    while cursor + 8 <= bytes.len() {
-        let chunk_id = &bytes[cursor..cursor + 4];
-        let size = u32::from_le_bytes([
-            bytes[cursor + 4],
-            bytes[cursor + 5],
-            bytes[cursor + 6],
-            bytes[cursor + 7],
-        ]) as usize;
-        let body_start = cursor + 8;
-        // Clamp: streaming writers (and RF64) leave 0xFFFFFFFF here.
-        let body_end = (body_start + size).min(bytes.len());
-        match chunk_id {
-            b"fmt " => {
-                // PCM fmt body: 0..2 format tag, 2..4 channels, 4..8 sample
-                // rate, 8..12 byte rate, 12..14 block align, 14..16 bits.
-                if body_end - body_start < 16 {
-                    return Err(error("fmt chunk too short".to_owned()));
-                }
-                audio_format = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
-                channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
-                rate = u32::from_le_bytes([
-                    bytes[body_start + 4],
-                    bytes[body_start + 5],
-                    bytes[body_start + 6],
-                    bytes[body_start + 7],
-                ]);
-                bits = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
-                fmt_seen = true;
-            }
-            b"data" => {
-                if !fmt_seen {
-                    return Err(error("data chunk before fmt chunk".to_owned()));
-                }
-                // Format tag 1 = integer PCM; the capture format exactly.
-                if audio_format != 1 {
-                    return Err(error("wav must be uncompressed PCM".to_owned()));
-                }
-                if channels != 1 {
-                    return Err(error("wav must be mono".to_owned()));
-                }
-                if rate != SAMPLE_RATE {
-                    return Err(error(format!(
-                        "wav sample rate must be {SAMPLE_RATE} Hz, got {rate}"
-                    )));
-                }
-                if bits != 16 {
-                    return Err(error("wav must be PCM16".to_owned()));
-                }
-                let mut pcm = bytes[body_start..body_end].to_vec();
-                if pcm.len() % 2 != 0 {
-                    pcm.pop();
-                }
-                return Ok(pcm);
-            }
-            _ => {}
+    with_wav(path, |reader, _, bytes| {
+        let mut pcm = vec![0; bytes];
+        reader.read_exact(&mut pcm)?;
+        Ok(pcm)
+    })
+}
+
+trait ReadSeek: Read + Seek {}
+impl<R: Read + Seek> ReadSeek for R {}
+
+/// Validate before model selection or authentication. Keep the original handle
+/// so the cloud path cannot reopen a different file after validation.
+fn with_wav<T>(
+    path: &Path,
+    consume: impl FnOnce(&mut dyn ReadSeek, u64, usize) -> Result<T, BatchError>,
+) -> Result<T, BatchError> {
+    use crate::wav::Error;
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let (mut regular, mut stream);
+    let (reader, len): (&mut dyn ReadSeek, u64) = if meta.is_file() && meta.len() > 0 {
+        regular = BufReader::new(file);
+        (&mut regular, meta.len())
+    } else {
+        // Pipes and virtual files have no reliable length or seek position.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let len = bytes.len() as u64;
+        stream = io::Cursor::new(bytes);
+        (&mut stream, len)
+    };
+    let h = crate::wav::read(reader, len).map_err(|error| match error {
+        Error::Io(e) => BatchError::Io(e),
+        Error::NotWave => BatchError::Wav(format!("not a RIFF/WAVE file: {}", path.display())),
+        Error::ShortFormat => BatchError::Wav("fmt chunk too short".into()),
+        Error::MissingFormat => BatchError::Wav("data chunk before fmt chunk".into()),
+        Error::MissingData => BatchError::Wav("no data chunk found".into()),
+    })?;
+    let reason = match (h.tag, h.channels, h.rate, h.bits) {
+        (1, 1, SAMPLE_RATE, 16) => {
+            return consume(reader, len, (h.declared.min(h.available) & !1) as usize)
         }
-        cursor = body_start + size;
-        // RIFF pads odd-sized chunk bodies with one byte.
-        if cursor % 2 != 0 {
-            cursor += 1;
-        }
-    }
-    Err(error("no data chunk found".to_owned()))
+        (1, 1, SAMPLE_RATE, _) => "wav must be PCM16".into(),
+        (1, 1, rate, _) => format!("wav sample rate must be {SAMPLE_RATE} Hz, got {rate}"),
+        (1, ..) => "wav must be mono".into(),
+        _ => "wav must be uncompressed PCM".into(),
+    };
+    Err(BatchError::Wav(reason))
 }
 
 /// HTTP boundary for the batch endpoint; injectable for fixture tests.
@@ -173,26 +135,21 @@ impl BatchPoster for UreqBatchPoster {
         bearer: &str,
         timeout: Duration,
     ) -> Result<(u16, String), BatchError> {
-        let request = ureq::post(url)
+        use ureq::OrAnyStatus;
+        let response = ureq::post(url)
             .timeout(timeout)
             .set("Content-Type", "application/json")
-            .set("Authorization", &format!("Bearer {bearer}"));
-        match request.send_string(body) {
-            Ok(response) => {
-                let status = response.status();
-                let body = response
-                    .into_string()
-                    .map_err(|error| BatchError::Cloud(error.to_string()))?;
-                Ok((status, body))
-            }
-            // ureq reports 4xx/5xx as errors; surface them as statuses so
-            // the retry and auth logic sees them like any other response.
-            Err(ureq::Error::Status(status, response)) => {
-                let body = response.into_string().unwrap_or_default();
-                Ok((status, body))
-            }
-            Err(error) => Err(BatchError::Cloud(error.to_string())),
-        }
+            .set("Authorization", &format!("Bearer {bearer}"))
+            .send_bytes(body.as_bytes())
+            .or_any_status()
+            .map_err(|error| BatchError::Cloud(error.to_string()))?;
+        let status = response.status();
+        let body = match response.into_string() {
+            Ok(body) => body,
+            Err(_) if status >= 400 => String::new(),
+            Err(error) => return Err(BatchError::Cloud(error.to_string())),
+        };
+        Ok((status, body))
     }
 }
 
@@ -230,64 +187,60 @@ impl<P: BatchPoster> CloudBatchClient<P> {
         }
     }
 
-    /// Transcribe a whole WAV payload (bytes already decoded from disk).
-    /// Retries 429/5xx and network errors up to three times; 401/403 are
-    /// authentication errors.
-    ///
-    /// The request body is `{"model", "input": {"messages": [{"role":
-    /// "user", "content": [{"audio": "data:audio/wav;base64,..."}]}]}}`;
-    /// the WAV bytes travel as a base64 data URL, so the file is the
-    /// payload and this function never inspects it. Backoff between
-    /// attempts is 250 ms, 500 ms, 1 s (the last sleep happens even when
-    /// no attempt follows). Any other non-200 status fails at once. On
-    /// exhaustion the last transient error is returned. Blocking.
+    /// Encode a complete WAV, including metadata, as a DashScope audio URL.
     pub fn transcribe_wav_bytes(&self, wav_bytes: &[u8]) -> Result<String, BatchError> {
-        // No key, no request: the error is the same auth failure a 401
-        // would produce, without leaking an empty bearer to the network.
+        self.transcribe_reader(wav_bytes, wav_bytes.len() as u64)
+    }
+
+    fn transcribe_reader(&self, mut wav: impl Read, len: u64) -> Result<String, BatchError> {
         if self.api_key.trim().is_empty() {
             return Err(BatchError::CloudAuth(0));
         }
-        let encoded = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
-        let content = serde_json::json!([{ "audio": format!("data:audio/wav;base64,{encoded}") }]);
-        let payload = serde_json::json!({
-            "model": self.model,
-            "input": { "messages": [{ "role": "user", "content": content }] },
-        });
+        // Only the model needs JSON escaping. Base64 is safe inside a JSON string.
+        // Build one request directly, so retries never reread or re-encode audio.
+        let model = serde_json::to_string(&self.model).expect("serialize model name");
+        let mut body = format!(
+            r#"{{"model":{model},"input":{{"messages":[{{"role":"user","content":[{{"audio":"data:audio/wav;base64,"#
+        );
+        const END: &str = r#""}]}]}}"#;
+        let encoded = usize::try_from(len)
+            .ok()
+            .and_then(|n| base64::encoded_len(n, true))
+            .and_then(|n| n.checked_add(END.len()))
+            .ok_or_else(|| io::Error::other("WAV too large to encode"))?;
+        body.try_reserve_exact(encoded).map_err(io::Error::other)?;
+        let mut encoder = base64::write::EncoderStringWriter::from_consumer(
+            body,
+            &base64::engine::general_purpose::STANDARD,
+        );
+        if io::copy(&mut wav, &mut encoder)? != len {
+            return Err(
+                io::Error::new(io::ErrorKind::UnexpectedEof, "WAV changed during upload").into(),
+            );
+        }
+        let mut body = encoder.into_inner();
+        body.push_str(END);
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), GENERATION_PATH);
-        let mut last_error = BatchError::Cloud("no attempts made".to_owned());
-        for attempt in 0..3 {
-            match self
+        let mut attempt = 1;
+        loop {
+            let error = match self
                 .poster
-                .post_json(&url, &payload.to_string(), &self.api_key, self.timeout)
+                .post_json(&url, &body, &self.api_key, self.timeout)
             {
                 Ok((200, body)) => return extract_text(&body),
-                // Bad or revoked key: retrying cannot help, and the
-                // distinct error lets `doctor`/CLI messages say so.
-                Ok((status, _body)) if status == 401 || status == 403 => {
-                    return Err(BatchError::CloudAuth(status))
+                Ok((status @ (401 | 403), _)) => return Err(BatchError::CloudAuth(status)),
+                Ok((status @ (429 | 500..), _)) => {
+                    BatchError::Cloud(format!("HTTP {status} (attempt {attempt})"))
                 }
-                // Rate limit or server side: exponential backoff, then retry.
-                Ok((status, _body)) if status == 429 || status >= 500 => {
-                    last_error =
-                        BatchError::Cloud(format!("HTTP {status} (attempt {})", attempt + 1));
-                    backoff(attempt);
-                }
-                Ok((status, _body)) => return Err(BatchError::Cloud(format!("HTTP {status}"))),
-                Err(error) => {
-                    last_error = error;
-                    backoff(attempt);
-                }
+                Ok((status, _)) => return Err(BatchError::Cloud(format!("HTTP {status}"))),
+                Err(error) => error,
+            };
+            if attempt == 3 {
+                return Err(error);
             }
+            std::thread::sleep(Duration::from_millis(250 * attempt));
+            attempt += 1;
         }
-        Err(last_error)
-    }
-}
-
-/// Sleep 250 ms, 500 ms, ... between attempts; nothing after the last one
-/// (the caller returns the error right away).
-fn backoff(attempt: u32) {
-    if attempt < 2 {
-        std::thread::sleep(Duration::from_millis(250 * 2_u64.pow(attempt)));
     }
 }
 
@@ -316,45 +269,31 @@ fn extract_text(body: &str) -> Result<String, BatchError> {
         .ok_or_else(|| BatchError::Cloud("response text is empty".to_owned()))
 }
 
-/// Local batch recognizer: Sherpa offline SenseVoice.
-///
-/// Independent of `offline_asr.rs`: it builds its own recognizer from
-/// `model.int8.onnx` + `tokens.txt` with one thread, the default
-/// provider and ITN left at Sherpa's default (off), and decodes the whole
-/// file as one segment without VAD. Loading is blocking and the model is
-/// dropped with the recognizer after each command.
+/// One-thread SenseVoice, decoding the whole file without VAD.
 pub struct LocalBatchRecognizer {
-    recognizer: sherpa_onnx::OfflineRecognizer,
+    recognizer: crate::offline_asr::SherpaDecoder,
 }
 
 impl LocalBatchRecognizer {
-    /// Load SenseVoice from `model_dir`. Errors (`BatchError::Local`): a
-    /// missing `model.int8.onnx` or `tokens.txt` (named), a non-UTF-8
-    /// path, or Sherpa refusing the model. Blocking.
     pub fn new(model_dir: &Path) -> Result<Self, BatchError> {
-        let model = model_dir.join("model.int8.onnx");
-        let tokens = model_dir.join("tokens.txt");
-        for path in [&model, &tokens] {
-            if !path.is_file() {
-                return Err(BatchError::Local(format!(
-                    "local model file missing: {}",
-                    path.display()
-                )));
-            }
-        }
-        let mut config = sherpa_onnx::OfflineRecognizerConfig::default();
-        config.model_config.sense_voice.model = Some(path_string(&model)?);
-        config.model_config.tokens = Some(path_string(&tokens)?);
-        config.model_config.num_threads = 1;
-        // Same inverse text normalization as the streaming SenseVoice path
-        // (`offline_asr::create_recognizer`), so numbers come out the same
-        // whether a file is transcribed or dictated.
-        config.model_config.sense_voice.use_itn = true;
-        let recognizer = sherpa_onnx::OfflineRecognizer::create(&config).ok_or_else(|| {
-            BatchError::Local(format!(
-                "cannot create offline recognizer from {}",
-                model_dir.display()
-            ))
+        use crate::offline_asr::OfflineAsrError;
+        let recognizer = crate::offline_asr::sense_voice(model_dir, 1, None).map_err(|error| {
+            BatchError::Local(match error {
+                OfflineAsrError::ModelDirectoryMissing(dir) => {
+                    format!(
+                        "local model file missing: {}",
+                        dir.join("model.int8.onnx").display()
+                    )
+                }
+                OfflineAsrError::MissingModelFile(path) => {
+                    format!("local model file missing: {}", path.display())
+                }
+                OfflineAsrError::InvalidModelPath(_) => "model path is not valid UTF-8".to_owned(),
+                _ => format!(
+                    "cannot create offline recognizer from {}",
+                    model_dir.display()
+                ),
+            })
         })?;
         Ok(Self { recognizer })
     }
@@ -363,26 +302,12 @@ impl LocalBatchRecognizer {
     /// pass and return the trimmed text, `""` for silence. Blocking; never
     /// fails (the `Result` keeps the signature uniform with the cloud path).
     pub fn transcribe_pcm16(&self, pcm: &[u8]) -> Result<String, BatchError> {
-        let samples: Vec<f32> = pcm
-            .chunks_exact(2)
-            .map(|bytes| f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / f32::from(i16::MAX))
-            .collect();
-        let stream = self.recognizer.create_stream();
-        stream.accept_waveform(SAMPLE_RATE as i32, &samples);
-        self.recognizer.decode(&stream);
-        let text = stream
-            .get_result()
-            .map(|result| result.text.trim().to_owned())
-            .unwrap_or_default();
-        Ok(text)
+        Ok(self.decode(&pcm_samples(pcm).collect::<Vec<_>>()))
     }
-}
 
-/// Sherpa takes `String` paths; non-UTF-8 paths are rejected explicitly.
-fn path_string(path: &Path) -> Result<String, BatchError> {
-    path.to_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| BatchError::Local("model path is not valid UTF-8".to_owned()))
+    fn decode(&self, samples: &[f32]) -> String {
+        crate::offline_asr::Decoder::decode(&self.recognizer, samples, "")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -418,18 +343,17 @@ impl BatchBackend {
         config: &crate::config::AppConfig,
         model_dir: Option<&Path>,
     ) -> Result<BatchResult, BatchError> {
-        let pcm = load_wav_pcm16(wav_path)?;
-        let text = match self {
+        let text = with_wav(wav_path, |reader, len, bytes| match self {
             Self::Cloud => {
-                let client = CloudBatchClient::new(
+                reader.rewind()?;
+                CloudBatchClient::new(
                     config.cloud.base_url.clone(),
                     config.cloud.api_key.clone(),
                     config.cloud.model.clone(),
                     Duration::from_secs_f64(config.cloud.timeout_seconds),
                     UreqBatchPoster,
-                );
-                let wav_bytes = fs::read(wav_path)?;
-                client.transcribe_wav_bytes(&wav_bytes)?
+                )
+                .transcribe_reader(reader.take(len), len)
             }
             Self::Local | Self::SenseVoice => {
                 let dir = model_dir.ok_or_else(|| {
@@ -437,9 +361,19 @@ impl BatchBackend {
                         "local batch transcription requires a model directory".to_owned(),
                     )
                 })?;
-                LocalBatchRecognizer::new(dir)?.transcribe_pcm16(&pcm)?
+                let model = LocalBatchRecognizer::new(dir)?;
+                let mut samples = Vec::with_capacity(bytes / 2);
+                let mut block = [0; 16 * 1024];
+                let mut remaining = bytes;
+                while remaining != 0 {
+                    let n = remaining.min(block.len());
+                    reader.read_exact(&mut block[..n])?;
+                    samples.extend(pcm_samples(&block[..n]));
+                    remaining -= n;
+                }
+                Ok(model.decode(&samples))
             }
-        };
+        })?;
         Ok(BatchResult {
             text,
             backend: self.name().to_owned(),

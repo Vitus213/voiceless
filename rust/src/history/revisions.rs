@@ -35,8 +35,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::Serialize;
 
 use super::{
-    new_record_id, record_from_row, timestamp_now, HistoryError, HistoryRecord, HistoryStore,
-    COLUMNS,
+    lookup_record, new_record_id, timestamp_now, HistoryError, HistoryRecord, HistoryStore,
 };
 
 /// The columns of every `SELECT` of a version, in the order
@@ -171,21 +170,25 @@ impl HistoryStore {
     /// was never corrected or re-transcribed has none: it is its own
     /// single version. `NotFound` for an unknown record.
     pub fn revisions(&self, record_id: &str) -> Result<Vec<HistoryRevision>, HistoryError> {
+        self.record_with_revisions(record_id)
+            .map(|(_, versions)| versions)
+    }
+
+    pub(crate) fn record_with_revisions(
+        &self,
+        record_id: &str,
+    ) -> Result<(HistoryRecord, Vec<HistoryRevision>), HistoryError> {
         let mut connection = self.connect()?;
-        let transaction = connection.transaction().map_err(database)?;
-        record_of(&transaction, record_id)?;
-        let mut statement = transaction
-            .prepare(&format!(
-                "SELECT {REVISION_COLUMNS} FROM history_revisions
+        let transaction = connection.transaction()?;
+        let record = record_of(&transaction, record_id)?;
+        let mut statement = transaction.prepare(&format!(
+            "SELECT {REVISION_COLUMNS} FROM history_revisions
                  WHERE record_id = ?1 ORDER BY position"
-            ))
-            .map_err(database)?;
+        ))?;
         let revisions = statement
-            .query_map(params![record_id], revision_from_row)
-            .map_err(database)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(database)?;
-        Ok(revisions)
+            .query_map(params![record_id], revision_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((record, revisions))
     }
 
     /// Store `draft` as a pending version of the record and return it. With
@@ -201,58 +204,77 @@ impl HistoryStore {
         adopt: bool,
         expected: Option<&str>,
     ) -> Result<(HistoryRecord, HistoryRevision), HistoryError> {
+        self.propose_with(record_id, adopt, expected, |_| draft.clone())
+    }
+
+    pub(crate) fn correct(
+        &self,
+        record_id: &str,
+        text: String,
+        expected: &str,
+    ) -> Result<(HistoryRecord, HistoryRevision), HistoryError> {
+        self.propose_with(record_id, false, Some(expected), |original| RevisionDraft {
+            kind: RevisionKind::Correction,
+            raw_text: original.raw_text.clone(),
+            processed_text: Some(text.clone()),
+            final_text: text,
+            asr_provider: original.asr_provider.clone(),
+            asr_model: original.asr_model.clone(),
+            device: None,
+        })
+    }
+
+    pub(crate) fn propose_with(
+        &self,
+        record_id: &str,
+        adopt: bool,
+        expected: Option<&str>,
+        prepare: impl FnOnce(&HistoryRecord) -> RevisionDraft,
+    ) -> Result<(HistoryRecord, HistoryRevision), HistoryError> {
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut record = record_of(&transaction, record_id)?;
+        confirm_expected(&record, expected)?;
+        let draft = prepare(&record);
         if draft.final_text.trim().is_empty() {
             return Err(HistoryError::Database(
-                "a version's text must not be empty".to_owned(),
+                "a version's text must not be empty".into(),
             ));
         }
-        let mut connection = self.connect()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
-        let record = record_of(&transaction, record_id)?;
-        confirm_expected(&record, expected)?;
-        // The record as it reads now is its first version, current until
-        // something replaces it.
-        if next_position(&transaction, record_id)? == 0 {
-            let original = HistoryRevision {
-                id: new_record_id(),
-                position: 0,
-                created_at: record.created_at.clone(),
-                adopted_at: Some(record.created_at.clone()),
-                kind: RevisionKind::Original,
-                state: RevisionState::Current,
-                raw_text: record.raw_text.clone(),
-                processed_text: record.processed_text.clone(),
-                final_text: record.final_text.clone(),
-                asr_provider: record.asr_provider.clone(),
-                asr_model: record.asr_model.clone(),
-                device: None,
-            };
-            insert_revision(&transaction, record_id, &original)?;
+        let position = next_position(&transaction, record_id)?;
+        if position == 0 {
+            transaction.execute(
+                "INSERT INTO history_revisions (id, record_id, position, created_at, adopted_at,
+                    kind, state, raw_text, processed_text, final_text, asr_provider, asr_model)
+                 SELECT ?1, id, 0, created_at, created_at, ?2, ?3, raw_text, processed_text,
+                    final_text, asr_provider, asr_model FROM recognition_history WHERE id = ?4",
+                params![
+                    new_record_id(),
+                    RevisionKind::Original,
+                    RevisionState::Current,
+                    record_id
+                ],
+            )?;
         }
         let mut revision = HistoryRevision {
             id: new_record_id(),
-            position: next_position(&transaction, record_id)?,
+            position: position.max(1),
             created_at: timestamp_now()?,
             adopted_at: None,
             kind: draft.kind,
             state: RevisionState::Pending,
-            raw_text: draft.raw_text.clone(),
-            processed_text: draft.processed_text.clone(),
-            final_text: draft.final_text.clone(),
-            asr_provider: draft.asr_provider.clone(),
-            asr_model: draft.asr_model.clone(),
-            device: draft.device.clone(),
+            raw_text: draft.raw_text,
+            processed_text: draft.processed_text,
+            final_text: draft.final_text,
+            asr_provider: draft.asr_provider,
+            asr_model: draft.asr_model,
+            device: draft.device,
         };
         insert_revision(&transaction, record_id, &revision)?;
-        if !adopt {
-            transaction.commit().map_err(database)?;
-            return Ok((record, revision));
+        if adopt {
+            make_current(&transaction, &mut record, &mut revision)?;
         }
-        make_current(&transaction, &record, &mut revision)?;
-        let record = record_with(&record, &revision);
-        transaction.commit().map_err(database)?;
+        transaction.commit()?;
         Ok((record, revision))
     }
 
@@ -275,10 +297,8 @@ impl HistoryStore {
         expected: Option<&str>,
     ) -> Result<(HistoryRecord, HistoryRevision), HistoryError> {
         let mut connection = self.connect()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
-        let record = record_of(&transaction, record_id)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut record = record_of(&transaction, record_id)?;
         let mut revision = revision_of(&transaction, record_id, revision_id)?;
         if revision.state == RevisionState::Current {
             return Err(HistoryError::Conflict(
@@ -286,9 +306,8 @@ impl HistoryStore {
             ));
         }
         confirm_expected(&record, expected)?;
-        make_current(&transaction, &record, &mut revision)?;
-        let record = record_with(&record, &revision);
-        transaction.commit().map_err(database)?;
+        make_current(&transaction, &mut record, &mut revision)?;
+        transaction.commit()?;
         Ok((record, revision))
     }
 
@@ -302,22 +321,18 @@ impl HistoryStore {
         revision_id: &str,
     ) -> Result<HistoryRevision, HistoryError> {
         let mut connection = self.connect()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = revision_of(&transaction, record_id, revision_id)?;
         if revision.state != RevisionState::Pending {
             return Err(HistoryError::Conflict(
                 "only a pending version can be discarded".to_owned(),
             ));
         }
-        transaction
-            .execute(
-                "DELETE FROM history_revisions WHERE id = ?1",
-                params![revision.id],
-            )
-            .map_err(database)?;
-        transaction.commit().map_err(database)?;
+        transaction.execute(
+            "DELETE FROM history_revisions WHERE id = ?1",
+            params![revision.id],
+        )?;
+        transaction.commit()?;
         Ok(revision)
     }
 }
@@ -327,57 +342,43 @@ impl HistoryStore {
 /// provenance. `revision` is updated to what it now is.
 fn make_current(
     transaction: &Transaction<'_>,
-    record: &HistoryRecord,
+    record: &mut HistoryRecord,
     revision: &mut HistoryRevision,
 ) -> Result<(), HistoryError> {
-    transaction
-        .execute(
-            "UPDATE history_revisions SET state = ?2
+    transaction.execute(
+        "UPDATE history_revisions SET state = ?2
              WHERE record_id = ?1 AND state = ?3",
-            params![record.id, RevisionState::Superseded, RevisionState::Current],
-        )
-        .map_err(database)?;
+        params![record.id, RevisionState::Superseded, RevisionState::Current],
+    )?;
     let adopted_at = timestamp_now()?;
-    transaction
-        .execute(
-            "UPDATE history_revisions SET state = ?2, adopted_at = ?3 WHERE id = ?1",
-            params![revision.id, RevisionState::Current, adopted_at],
-        )
-        .map_err(database)?;
-    transaction
-        .execute(
-            "UPDATE recognition_history
+    transaction.execute(
+        "UPDATE history_revisions SET state = ?2, adopted_at = ?3 WHERE id = ?1",
+        params![revision.id, RevisionState::Current, adopted_at],
+    )?;
+    record.character_count = revision.final_text.chars().count() as i64;
+    transaction.execute(
+        "UPDATE recognition_history
              SET raw_text = ?2, processed_text = ?3, final_text = ?4, character_count = ?5,
                  asr_provider = ?6, asr_model = ?7
              WHERE id = ?1",
-            params![
-                record.id,
-                revision.raw_text,
-                revision.processed_text,
-                revision.final_text,
-                revision.final_text.chars().count() as i64,
-                revision.asr_provider,
-                revision.asr_model,
-            ],
-        )
-        .map_err(database)?;
+        params![
+            record.id,
+            revision.raw_text,
+            revision.processed_text,
+            revision.final_text,
+            record.character_count,
+            revision.asr_provider,
+            revision.asr_model,
+        ],
+    )?;
     revision.state = RevisionState::Current;
     revision.adopted_at = Some(adopted_at);
+    record.raw_text.clone_from(&revision.raw_text);
+    record.processed_text.clone_from(&revision.processed_text);
+    record.final_text.clone_from(&revision.final_text);
+    record.asr_provider.clone_from(&revision.asr_provider);
+    record.asr_model.clone_from(&revision.asr_model);
     Ok(())
-}
-
-/// `record` with the text and provenance of `revision`: what the row reads
-/// once `revision` is its current version.
-fn record_with(record: &HistoryRecord, revision: &HistoryRevision) -> HistoryRecord {
-    HistoryRecord {
-        raw_text: revision.raw_text.clone(),
-        processed_text: revision.processed_text.clone(),
-        final_text: revision.final_text.clone(),
-        character_count: revision.final_text.chars().count() as i64,
-        asr_provider: revision.asr_provider.clone(),
-        asr_model: revision.asr_model.clone(),
-        ..record.clone()
-    }
 }
 
 /// Refuse a confirmation made against another text than the record holds.
@@ -393,15 +394,8 @@ fn confirm_expected(record: &HistoryRecord, expected: Option<&str>) -> Result<()
 
 /// The record, or `NotFound`.
 fn record_of(connection: &Connection, record_id: &str) -> Result<HistoryRecord, HistoryError> {
-    connection
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM recognition_history WHERE id = ?1"),
-            params![record_id],
-            record_from_row,
-        )
-        .optional()
-        .map_err(database)?
-        .ok_or_else(|| HistoryError::NotFound("no such record".to_owned()))
+    lookup_record(connection, record_id)?
+        .ok_or_else(|| HistoryError::NotFound("no such record".into()))
 }
 
 /// The version `revision_id` of the record. A version of another record is
@@ -420,8 +414,7 @@ fn revision_of(
             params![revision_id, record_id],
             revision_from_row,
         )
-        .optional()
-        .map_err(database)?
+        .optional()?
         .ok_or_else(|| HistoryError::NotFound("no such version of this record".to_owned()))
 }
 
@@ -433,7 +426,7 @@ fn next_position(connection: &Connection, record_id: &str) -> Result<i64, Histor
             params![record_id],
             |row| row.get(0),
         )
-        .map_err(database)
+        .map_err(HistoryError::from)
 }
 
 fn insert_revision(
@@ -441,29 +434,27 @@ fn insert_revision(
     record_id: &str,
     revision: &HistoryRevision,
 ) -> Result<(), HistoryError> {
-    connection
-        .execute(
-            "INSERT INTO history_revisions (
+    connection.execute(
+        "INSERT INTO history_revisions (
                 id, record_id, position, created_at, adopted_at, kind, state, raw_text,
                 processed_text, final_text, asr_provider, asr_model, device
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                revision.id,
-                record_id,
-                revision.position,
-                revision.created_at,
-                revision.adopted_at,
-                revision.kind,
-                revision.state,
-                revision.raw_text,
-                revision.processed_text,
-                revision.final_text,
-                revision.asr_provider,
-                revision.asr_model,
-                revision.device,
-            ],
-        )
-        .map_err(database)?;
+        params![
+            revision.id,
+            record_id,
+            revision.position,
+            revision.created_at,
+            revision.adopted_at,
+            revision.kind,
+            revision.state,
+            revision.raw_text,
+            revision.processed_text,
+            revision.final_text,
+            revision.asr_provider,
+            revision.asr_model,
+            revision.device,
+        ],
+    )?;
     Ok(())
 }
 
@@ -484,8 +475,4 @@ fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRevisio
         asr_model: row.get(10)?,
         device: row.get(11)?,
     })
-}
-
-fn database(error: rusqlite::Error) -> HistoryError {
-    HistoryError::Database(error.to_string())
 }

@@ -70,7 +70,7 @@ use crate::realtime::RealtimeEvent;
 const SAMPLE_RATE: i32 = 16_000;
 /// Silero VAD frame: 512 samples = 32 ms at 16 kHz, the same duration as
 /// one capture chunk.
-const VAD_WINDOW: usize = 512;
+pub(crate) const VAD_WINDOW: usize = 512;
 /// Audio kept before detected speech so the first syllable is not clipped
 /// (10 windows = 320 ms).
 const PRE_ROLL_SAMPLES: usize = 10 * VAD_WINDOW;
@@ -93,6 +93,16 @@ const WORKER_BATCH_LIMIT: usize = 8;
 /// than an error, so one bad segment never ends a session.
 pub trait Decoder: Send + Sync {
     fn decode(&self, samples: &[f32], context: &str) -> String;
+
+    /// Prepare independent run options for the same GGUF weights on the loading worker.
+    fn with_vocabulary(
+        self: Arc<Self>,
+        _words: &[String],
+    ) -> Result<Arc<dyn Decoder>, OfflineAsrError> {
+        Err(OfflineAsrError::EngineUnavailable(
+            "this decoder binds its vocabulary at load time".into(),
+        ))
+    }
 
     /// Where this decoder's model runs. Read once after the model loaded
     /// and stored; status readers call it, the audio path never does.
@@ -476,7 +486,7 @@ pub struct OfflineOptions {
 /// fails the load, so the decoder never reports a device it does not use.
 pub struct SherpaDecoder {
     recognizer: OfflineRecognizer,
-    family: OfflineFamily,
+    join_words: bool,
     device: InferenceDevice,
 }
 
@@ -496,13 +506,30 @@ impl SherpaDecoder {
                 requested,
             });
         }
-        let recognizer = create_recognizer(family, model_dir, options)?;
         Ok(Self {
-            recognizer,
-            family,
+            recognizer: create_recognizer(family, model_dir, options)?,
+            join_words: family == OfflineFamily::SenseVoice,
             device: InferenceDevice::sherpa_cpu(),
         })
     }
+}
+
+/// File jobs with a fixed language return independently trimmed captions.
+pub(crate) fn sense_voice(
+    directory: &Path,
+    num_threads: i32,
+    language: Option<&str>,
+) -> Result<SherpaDecoder, OfflineAsrError> {
+    let options = OfflineOptions {
+        provider: "cpu".to_owned(),
+        num_threads,
+        hotwords: Vec::new(),
+    };
+    Ok(SherpaDecoder {
+        recognizer: sherpa_recognizer(OfflineFamily::SenseVoice, directory, &options, language)?,
+        join_words: language.is_none(),
+        device: InferenceDevice::sherpa_cpu(),
+    })
 }
 
 /// Build the recognizer for a model directory. File names follow the
@@ -518,12 +545,19 @@ pub fn create_recognizer(
     model_dir: &Path,
     options: &OfflineOptions,
 ) -> Result<OfflineRecognizer, OfflineAsrError> {
+    sherpa_recognizer(family, model_dir, options, None)
+}
+
+fn sherpa_recognizer(
+    family: OfflineFamily,
+    model_dir: &Path,
+    options: &OfflineOptions,
+    language: Option<&str>,
+) -> Result<OfflineRecognizer, OfflineAsrError> {
     if !model_dir.is_dir() {
         return Err(OfflineAsrError::ModelDirectoryMissing(model_dir.to_owned()));
     }
     let file = |name: &str| required(model_dir, name);
-    // Sherpa takes hotwords as one comma-separated string.
-    let hotwords = (!options.hotwords.is_empty()).then(|| options.hotwords.join(","));
     let mut config = OfflineRecognizerConfig::default();
     match family {
         OfflineFamily::Qwen3Asr => {
@@ -532,7 +566,7 @@ pub fn create_recognizer(
                 encoder: Some(file("encoder.int8.onnx")?),
                 decoder: Some(file("decoder.int8.onnx")?),
                 tokenizer: Some(file("tokenizer")?),
-                hotwords,
+                hotwords: (!options.hotwords.is_empty()).then(|| options.hotwords.join(",")),
                 ..Default::default()
             };
             // This export ships a `tokenizer/` directory instead of
@@ -541,8 +575,8 @@ pub fn create_recognizer(
             config.model_config.tokens = Some(String::new());
         }
         OfflineFamily::SenseVoice => {
-            let _ = hotwords; // SenseVoice has no hotword biasing.
             config.model_config.sense_voice.model = Some(file("model.int8.onnx")?);
+            config.model_config.sense_voice.language = language.map(str::to_owned);
             // Inverse text normalisation: spoken numbers come out as digits.
             config.model_config.sense_voice.use_itn = true;
             config.model_config.tokens = Some(file("tokens.txt")?);
@@ -569,7 +603,12 @@ pub fn decode(recognizer: &OfflineRecognizer, samples: &[f32]) -> String {
     recognizer.decode(&stream);
     stream
         .get_result()
-        .map(|result| result.text.trim().to_owned())
+        .map(|result| {
+            let mut text = result.text;
+            text.truncate(text.trim_end().len());
+            text.drain(..text.len() - text.trim_start().len());
+            text
+        })
         .unwrap_or_default()
 }
 
@@ -578,7 +617,7 @@ pub fn decode(recognizer: &OfflineRecognizer, samples: &[f32]) -> String {
 impl Decoder for SherpaDecoder {
     fn decode(&self, samples: &[f32], context: &str) -> String {
         let mut text = decode(&self.recognizer, samples);
-        if self.family == OfflineFamily::SenseVoice
+        if self.join_words
             && context
                 .as_bytes()
                 .last()
@@ -726,9 +765,7 @@ impl BackgroundDecoder {
                     break;
                 }
                 let text = decoder.decode(&segment.samples()[..length], &context);
-                context.push_str(&text);
-                let excess = context.len() - context_tail(&context).len();
-                context.drain(..excess);
+                append_context(&mut context, &text);
                 if results.send(text).is_err() {
                     break;
                 }
@@ -774,6 +811,34 @@ impl Drop for FinalizationResults {
     fn drop(&mut self) {
         let _ = self.0.send(Command::FinalizerStopped);
     }
+}
+
+pub(crate) fn append_context(context: &mut String, text: &str) {
+    context.push_str(context_tail(text));
+    context.drain(..context.len() - context_tail(context).len());
+}
+
+/// Borrow complete windows from the input. Only split windows need buffering.
+pub(crate) fn feed_windows<E>(
+    pending: &mut Vec<f32>,
+    mut samples: &[f32],
+    mut feed: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<(), E> {
+    if !pending.is_empty() {
+        let needed = VAD_WINDOW - pending.len();
+        let (prefix, rest) = samples.split_at(needed.min(samples.len()));
+        pending.extend_from_slice(prefix);
+        if pending.len() < VAD_WINDOW {
+            return Ok(());
+        }
+        feed(pending)?;
+        pending.clear();
+        samples = rest;
+    }
+    let mut windows = samples.chunks_exact(VAD_WINDOW);
+    windows.try_for_each(feed)?;
+    pending.extend_from_slice(windows.remainder());
+    Ok(())
 }
 
 fn context_tail(text: &str) -> &str {
@@ -870,26 +935,14 @@ impl SegmentedRecognizer {
         }
     }
 
-    fn accept_enhanced(&mut self, mut samples: &[f32]) -> Vec<RealtimeEvent> {
+    fn accept_enhanced(&mut self, samples: &[f32]) -> Vec<RealtimeEvent> {
         let mut events = Vec::new();
-        if !self.pending.is_empty() {
-            let needed = VAD_WINDOW - self.pending.len();
-            let (prefix, remainder) = samples.split_at(needed.min(samples.len()));
-            self.pending.extend_from_slice(prefix);
-            if self.pending.len() < VAD_WINDOW {
-                return events;
-            }
-            let mut pending = std::mem::take(&mut self.pending);
-            self.accept_window(&pending, &mut events);
-            pending.clear();
-            self.pending = pending;
-            samples = remainder;
-        }
-        let mut windows = samples.chunks_exact(VAD_WINDOW);
-        for window in &mut windows {
+        let mut pending = std::mem::take(&mut self.pending);
+        let Ok(()) = feed_windows(&mut pending, samples, |window| {
             self.accept_window(window, &mut events);
-        }
-        self.pending.extend_from_slice(windows.remainder());
+            Ok::<_, std::convert::Infallible>(())
+        });
+        self.pending = pending;
         events
     }
 
@@ -1067,8 +1120,7 @@ enum Command {
 /// Channels: commands go over an unbounded std channel (so `send_audio` is
 /// synchronous and never blocks the coordinator; backlog during a load or
 /// a slow decode is bounded only by memory), events come back over an
-/// unbounded tokio channel. `stream.rs` adapts this to `BackendTransport`
-/// (`OfflineTransportAdapter`).
+/// unbounded tokio channel. `stream.rs` adapts this to `BackendTransport`.
 ///
 /// Events come in a fixed order: `Ready` before the load, then either
 /// `Error` or `DevicesLoaded` (where the loaded decoders really run), and
@@ -1093,6 +1145,11 @@ struct WorkerIo {
     results: std_mpsc::Sender<Command>,
     events: mpsc::UnboundedSender<RealtimeEvent>,
     cancelled: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    /// Passed to the offline worker when this session opens its transport.
+    pub(crate) static OFFLINE_HANDOFF: (Arc<crate::transcription_jobs::PriorityHold>, std::time::Instant);
 }
 
 impl OfflineTransport {
@@ -1129,7 +1186,7 @@ impl OfflineTransport {
             events: event_tx,
             cancelled: Arc::clone(&cancelled),
         };
-        let handoff = crate::daemon::OFFLINE_HANDOFF.try_with(Clone::clone).ok();
+        let handoff = OFFLINE_HANDOFF.try_with(Clone::clone).ok();
         let worker = std::thread::spawn(move || {
             // Capture can enqueue audio immediately. Only the model load and
             // recognition must wait for an in-flight background decoder.
@@ -1187,11 +1244,7 @@ impl OfflineTransport {
                 format!("incomplete PCM16 frame ({} bytes)", pcm.len()),
             ));
         }
-        let samples = pcm
-            .chunks_exact(2)
-            .map(|bytes| f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / f32::from(i16::MAX))
-            .collect();
-        self.send(Command::Audio(samples))
+        self.send(Command::Audio(crate::capture::pcm_samples(pcm).collect()))
     }
 
     /// Next worker event: `Ready`, then `DevicesLoaded` or `Error`, then
@@ -1318,8 +1371,10 @@ impl Drop for OfflineTransport {
 /// `MissingModelFile`.
 fn required(model_dir: &Path, name: &str) -> Result<String, OfflineAsrError> {
     let path = model_dir.join(name);
-    if path.exists() {
-        path_string(&path)
+    if path.is_file() || (name == "tokenizer" && path.is_dir()) {
+        path.into_os_string()
+            .into_string()
+            .map_err(|path| OfflineAsrError::InvalidModelPath(path.into()))
     } else {
         Err(OfflineAsrError::MissingModelFile(path))
     }
@@ -1335,6 +1390,23 @@ fn path_string(path: &Path) -> Result<String, OfflineAsrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_audio_preserves_window_order_and_unpadded_tail() {
+        let samples: Vec<_> = (0..VAD_WINDOW * 4 + 3).map(|i| i as f32).collect();
+        let mut pending = Vec::new();
+        let mut fed = Vec::new();
+        for chunk in [&samples[..7], &samples[7..12], &samples[12..]] {
+            feed_windows(&mut pending, chunk, |window| {
+                assert_eq!(window.len(), VAD_WINDOW);
+                fed.extend_from_slice(window);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        }
+        assert_eq!(fed, samples[..VAD_WINDOW * 4]);
+        assert_eq!(pending, samples[VAD_WINDOW * 4..]);
+    }
 
     /// A transcribe.cpp device as `GgufDecoder::load` reports it: the
     /// given request and API, one GPU behind every API but the CPU.
@@ -1485,7 +1557,7 @@ mod tests {
         let background = gate.unit(&|| false).unwrap();
         let hold = Arc::new(resource.hold());
         let deadline = std::time::Instant::now() + crate::coordinator::DEFAULT_READY_TIMEOUT;
-        let transport = crate::daemon::OFFLINE_HANDOFF
+        let transport = OFFLINE_HANDOFF
             .scope((hold, deadline), async {
                 OfflineTransport::start(|| {
                     Err(OfflineAsrError::ModelDirectoryMissing(

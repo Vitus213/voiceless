@@ -101,6 +101,77 @@ fn wav_loader_accepts_mono_pcm16_16khz() {
     assert_eq!(&pcm[2..4], &(-2i16).to_le_bytes());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn wav_loader_skips_large_padded_metadata_without_reading_it() {
+    use std::io::{Seek, SeekFrom};
+
+    fn read_bytes() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    let root = tempdir().unwrap();
+    let path = root.path().join("metadata.wav");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let size = 8 * 1024 * 1024 - 1_u32;
+    let mut header = voiceless::capture::wav_header(4, 16000);
+    header[4..8].copy_from_slice(&(40 + 8 + size + 1).to_le_bytes());
+    file.write_all(&header[..36]).unwrap();
+    file.write_all(b"LIST").unwrap();
+    file.write_all(&size.to_le_bytes()).unwrap();
+    file.seek(SeekFrom::Current(i64::from(size) + 1)).unwrap();
+    file.write_all(&header[36..]).unwrap();
+    file.write_all(&[1, 2, 3, 4]).unwrap();
+    drop(file);
+
+    // Count only this test thread's reads, independent of the page cache or parallel tests.
+    let before = read_bytes();
+    assert_eq!(load_wav_pcm16(&path).unwrap(), [1, 2, 3, 4]);
+    let read = read_bytes() - before;
+    assert!(read < 1024 * 1024, "read {read} bytes for four PCM bytes");
+}
+
+#[test]
+fn batch_uses_only_declared_whole_samples_and_keeps_format_errors() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("clip.wav");
+    assert!(matches!(load_wav_pcm16(&path), Err(BatchError::Io(_))));
+    let mut wav = voiceless::capture::wav_header(5, 16000).to_vec();
+    wav.extend_from_slice(&[1, 2, 3, 4, 5]);
+    for (length, expected) in [(0, 0), (3, 2), (5, 4), (500, 4), (u32::MAX, 4)] {
+        wav[40..44].copy_from_slice(&length.to_le_bytes());
+        std::fs::write(&path, &wav).unwrap();
+        assert_eq!(load_wav_pcm16(&path).unwrap(), &wav[44..44 + expected]);
+    }
+    let invalid = |bytes: &[u8], expected: &str| {
+        std::fs::write(&path, bytes).unwrap();
+        let Err(BatchError::Wav(reason)) = load_wav_pcm16(&path) else {
+            panic!("expected a WAV error for {expected}");
+        };
+        assert_eq!(reason, expected);
+    };
+    invalid(
+        &wav[..11],
+        &format!("not a RIFF/WAVE file: {}", path.display()),
+    );
+    invalid(&wav[..30], "fmt chunk too short");
+    invalid(&wav[..36], "no data chunk found");
+    invalid(
+        &[&wav[..12], &wav[36..]].concat(),
+        "data chunk before fmt chunk",
+    );
+    wav[34] = 8;
+    invalid(&wav, "wav must be PCM16");
+    wav[20..22].copy_from_slice(&0xfffe_u16.to_le_bytes());
+    invalid(&wav, "wav must be uncompressed PCM");
+}
+
 /// Stereo and 8 kHz files are rejected with messages naming the rule; a
 /// `data` size of 0xFFFFFFFF is clamped to the bytes actually present.
 #[test]
@@ -163,22 +234,31 @@ fn patch_wav_fields(
 
 /// `BatchPoster` fake: `responses` is a stack (popped from the end, so
 /// script them in reverse order; exhausted = HTTP 500), `calls` records
-/// `(url, bearer)` per request. Never returns a transport error.
-#[derive(Clone)]
+/// the URL, bearer and JSON for each request.
 struct ScriptedBatchPoster {
     responses: Arc<Mutex<Vec<(u16, String)>>>,
-    calls: Arc<Mutex<Vec<(String, String)>>>,
+    calls: Arc<Mutex<Vec<Post>>>,
+}
+
+struct Post {
+    url: String,
+    bearer: String,
+    body: String,
 }
 
 impl BatchPoster for ScriptedBatchPoster {
     fn post_json(
         &self,
         url: &str,
-        _body: &str,
+        body: &str,
         bearer: &str,
         _timeout: Duration,
     ) -> Result<(u16, String), BatchError> {
-        self.calls.lock().push((url.to_owned(), bearer.to_owned()));
+        self.calls.lock().push(Post {
+            url: url.into(),
+            bearer: bearer.into(),
+            body: body.into(),
+        });
         let response = self
             .responses
             .lock()
@@ -220,7 +300,12 @@ fn cloud_client_sends_base64_wav_and_returns_first_text() {
         .transcribe_wav_bytes(b"RIFFfake")
         .expect("transcribe");
     assert_eq!(text, "你好世界");
-    let (url, bearer) = &calls.lock()[0];
+    let Post { url, bearer, body } = &calls.lock()[0];
+    let request: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        request["input"]["messages"][0]["content"][0]["audio"],
+        "data:audio/wav;base64,UklGRmZha2U="
+    );
     assert_eq!(
         url,
         "https://dashscope.example.com/api/v1/services/aigc/multimodal-generation/generation"
@@ -259,11 +344,20 @@ fn cloud_client_retries_transient_errors_then_succeeds() {
         calls: Arc::new(Mutex::new(Vec::new())),
     };
     let calls = poster.calls.clone();
-    let client = client_with(poster);
-
+    let mut client = client_with(poster);
+    client.model = "test\"模型\n\\".into();
     let text = client.transcribe_wav_bytes(b"x").expect("eventual success");
     assert_eq!(text, "重试成功");
-    assert_eq!(calls.lock().len(), 2);
+    let calls = calls.lock();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].body, calls[1].body);
+    let request: serde_json::Value = serde_json::from_str(&calls[0].body).unwrap();
+    assert_eq!(request["model"], client.model);
+    assert_eq!(request["input"]["messages"][0]["role"], "user");
+    assert_eq!(
+        request["input"]["messages"][0]["content"][0]["audio"],
+        "data:audio/wav;base64,eA=="
+    );
 }
 
 #[test]

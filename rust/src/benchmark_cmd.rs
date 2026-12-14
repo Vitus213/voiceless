@@ -29,12 +29,14 @@
 //! credentials or model, or an unknown backend). A skip is never a pass.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::benchmark::{
     corpus_version, load_corpus, run_asr_benchmark_split, BackendFactory, BenchmarkReport,
 };
 use crate::config::{load_default_config, AppConfig};
+use crate::models::{lease_models, ModelLeases, PARAFORMER};
 use crate::realtime::{RealtimeEvent, RealtimeSession};
 
 /// Pace between 32 ms chunks (1024 bytes at 16 kHz mono PCM16), the same
@@ -115,7 +117,7 @@ pub async fn run_asr(args: AsrBenchmarkArgs) -> i32 {
         }
     };
 
-    let mut pcm_by_id = Vec::new();
+    let mut pcm_by_id = Vec::with_capacity(entries.len());
     let mut missing_audio = Vec::new();
     for entry in &entries {
         let wav_path = args.audio_dir.join(format!("{}.wav", entry.id));
@@ -123,7 +125,7 @@ pub async fn run_asr(args: AsrBenchmarkArgs) -> i32 {
         // partial corpus, so all ids are collected and reported at once.
         match crate::batch::load_wav_pcm16(&wav_path) {
             Ok(pcm) => pcm_by_id.push((entry.id.clone(), pcm)),
-            Err(_) => missing_audio.push(entry.id.clone()),
+            Err(_) => missing_audio.push(entry.id.as_str()),
         }
     }
     if !missing_audio.is_empty() {
@@ -151,33 +153,23 @@ pub async fn run_asr(args: AsrBenchmarkArgs) -> i32 {
                 eprintln!("Voiceless: cloud.api_key missing; benchmark skipped (unverified)");
                 return 2;
             }
-            Backend::Cloud {
-                config: Box::new(config.clone()),
-            }
+            Backend::Cloud(&config)
         }
         "local-streaming" => {
+            let leases = lease_models([PARAFORMER]);
             let spec = crate::models::streaming_paraformer_spec();
             let manager = crate::models::ModelManager::new(
                 &crate::models::default_data_dir(),
                 &crate::models::default_cache_dir(),
             );
-            let payload = match manager.resolve(&spec.id) {
-                Ok(Some(payload)) => payload,
-                Ok(None) => {
+            let payload = match manager.check(&spec) {
+                Ok((payload, report)) if report.ok() => payload,
+                Err(crate::models::ModelError::NotInstalled(_)) => {
                     eprintln!(
                         "Voiceless: streaming model not installed; benchmark skipped (unverified)"
                     );
                     return 2;
                 }
-                Err(error) => {
-                    eprintln!("Voiceless: {error}; benchmark skipped (unverified)");
-                    return 2;
-                }
-            };
-            // Checksum-verify the installed payload first: a corrupted
-            // model would produce a misleading CER, not a clean failure.
-            match manager.check(&spec) {
-                Ok((_, report)) if report.ok() => {}
                 Ok((_, report)) => {
                     eprintln!(
                         "Voiceless: installed model is corrupted ({:?}); benchmark skipped (unverified)",
@@ -189,8 +181,14 @@ pub async fn run_asr(args: AsrBenchmarkArgs) -> i32 {
                     eprintln!("Voiceless: {error}; benchmark skipped (unverified)");
                     return 2;
                 }
+            };
+            // Loading errors still count as sample failures in the report.
+            Backend::Local {
+                model: tokio::task::block_in_place(|| {
+                    crate::engine::load_streaming_model(Some(&payload))
+                }),
+                _leases: leases,
             }
-            Backend::Local { payload }
         }
         other => {
             eprintln!("Voiceless: unknown benchmark backend: {other}");
@@ -198,9 +196,9 @@ pub async fn run_asr(args: AsrBenchmarkArgs) -> i32 {
         }
     };
 
-    let model = match args.backend.as_str() {
-        "cloud-realtime" => config.cloud.realtime_model.clone(),
-        _ => crate::models::streaming_paraformer_spec().id,
+    let model = match &factory {
+        Backend::Cloud(_) => config.cloud.realtime_model.as_str(),
+        Backend::Local { .. } => PARAFORMER,
     };
 
     let mut factory = factory;
@@ -209,7 +207,7 @@ pub async fn run_asr(args: AsrBenchmarkArgs) -> i32 {
         &pcm_by_id,
         &mut factory,
         &args.backend,
-        &model,
+        model,
         &version,
         &args.split,
         CHUNK_INTERVAL,
@@ -279,19 +277,16 @@ fn write_report(
     Ok(())
 }
 
-/// Production replay backend.
-///
-/// `Cloud` opens one `RealtimeSession` per sample from the loaded config;
-/// `Local` builds one `LocalStreamingRecognizer` per sample from the
-/// resolved model payload directory, so samples never share decoder state.
-enum Backend {
-    /// Boxed to keep the enum small; cloned once per replay.
-    Cloud { config: Box<AppConfig> },
-    /// Model directory from `ModelManager::resolve`.
-    Local { payload: std::path::PathBuf },
+/// Each sample starts a fresh stream. Only the verified model is shared.
+enum Backend<'a> {
+    Cloud(&'a AppConfig),
+    Local {
+        model: Result<Arc<sherpa_onnx::OnlineRecognizer>, String>,
+        _leases: ModelLeases,
+    },
 }
 
-impl BackendFactory for Backend {
+impl BackendFactory for Backend<'_> {
     /// Blocking adapter over the async backends. The replay loop in
     /// `benchmark` is synchronous while `run_asr` runs on the tokio
     /// runtime, so the cloud path re-enters the runtime with
@@ -305,55 +300,32 @@ impl BackendFactory for Backend {
         pcm: &[u8],
         chunk_interval: Duration,
     ) -> Result<String, String> {
-        match self {
-            Backend::Cloud { config } => {
-                let config = config.as_ref().clone();
-                let pcm = pcm.to_vec();
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current()
-                        .block_on(async move { replay_cloud(&config, &pcm, chunk_interval).await })
-                })
-            }
-            Backend::Local { payload } => {
-                let payload = payload.clone();
-                let pcm = pcm.to_vec();
-                tokio::task::block_in_place(move || replay_local(&payload, &pcm))
-            }
-        }
+        tokio::task::block_in_place(|| match self {
+            Backend::Cloud(config) => tokio::runtime::Handle::current().block_on(replay_cloud(
+                config,
+                pcm,
+                chunk_interval,
+            )),
+            Backend::Local { model, .. } => replay_local(model.clone()?, pcm),
+        })
     }
 }
 
-/// Feed the whole buffer in 1024-byte (32 ms) chunks through a fresh
-/// Sherpa-ONNX streaming recognizer, unpaced: the decoder is synchronous,
-/// so sleeping between chunks would only add idle time. Non-empty
-/// `Completed` segments are concatenated; a non-empty `Finished`
-/// transcript from `finish` replaces that join. Any recognizer error
-/// (including a trailing odd byte) fails the sample.
-fn replay_local(payload: &std::path::Path, pcm: &[u8]) -> Result<String, String> {
-    let mut recognizer = crate::local_asr::LocalStreamingRecognizer::new(payload)
-        .map_err(|error| error.to_string())?;
-    let mut confirmed: Vec<String> = Vec::new();
+/// Local recognition is synchronous. `finish` includes all endpointed text.
+fn replay_local(model: Arc<sherpa_onnx::OnlineRecognizer>, pcm: &[u8]) -> Result<String, String> {
+    let mut recognizer = crate::local_asr::LocalStreamingRecognizer::from_model(model);
     for chunk in pcm.chunks(crate::capture::CHUNK_BYTES) {
-        for event in recognizer
-            .accept_pcm(chunk)
-            .map_err(|error| error.to_string())?
-        {
-            if let RealtimeEvent::Completed { transcript } = event {
-                if !transcript.is_empty() {
-                    confirmed.push(transcript);
-                }
-            }
-        }
+        recognizer.accept_pcm(chunk).map_err(|e| e.to_string())?;
     }
-    let mut final_text = confirmed.join("");
-    for event in recognizer.finish().map_err(|error| error.to_string())? {
-        if let RealtimeEvent::Finished { transcript } = event {
-            if !transcript.is_empty() {
-                final_text = transcript;
-            }
-        }
-    }
-    Ok(final_text)
+    recognizer
+        .finish()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find_map(|event| match event {
+            RealtimeEvent::Finished { transcript } => Some(transcript),
+            _ => None,
+        })
+        .ok_or_else(|| "local recognizer did not finish".to_owned())
 }
 
 /// One DashScope realtime session for one sample: connect, wait for
@@ -379,7 +351,7 @@ pub(crate) async fn replay_cloud(
 
     wait_ready(&session).await?;
 
-    let mut confirmed: Vec<String> = Vec::new();
+    let mut confirmed = String::new();
     for chunk in pcm.chunks(crate::capture::CHUNK_BYTES) {
         session
             .send_audio(chunk)
@@ -388,9 +360,7 @@ pub(crate) async fn replay_cloud(
         tokio::time::sleep(chunk_interval).await;
         while let Some(event) = next_available(&session).await? {
             if let RealtimeEvent::Completed { transcript } = event {
-                if !transcript.is_empty() {
-                    confirmed.push(transcript);
-                }
+                confirmed.push_str(&transcript);
             }
         }
     }
@@ -402,12 +372,10 @@ pub(crate) async fn replay_cloud(
                 if !transcript.is_empty() {
                     return Ok(transcript);
                 }
-                return Ok(confirmed.join(""));
+                return Ok(confirmed);
             }
             RealtimeEvent::Completed { transcript } => {
-                if !transcript.is_empty() {
-                    confirmed.push(transcript);
-                }
+                confirmed.push_str(&transcript);
             }
             _ => continue,
         }

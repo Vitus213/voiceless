@@ -10,7 +10,7 @@
 //! `access_key` pair, `resource_id`, `enable_itn`, `enable_punc`,
 //! `enable_ddc`, `enable_nonstream`, `end_window_size`, `hotwords`) as
 //! merged with `[text] hotwords` by `AppConfig::doubao_engine`. `stream.rs`
-//! wraps `DoubaoSession` in `DoubaoTransport` and refuses to open the
+//! refuses to open the
 //! backend when `DoubaoConfig::has_credentials` is false, so a missing key
 //! never reaches the network. `config.rs` enforces a `wss://` endpoint.
 //!
@@ -45,15 +45,15 @@
 use std::io::{self, Read, Write};
 
 use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-use futures_util::{SinkExt, StreamExt};
+use flate2::write::DeflateEncoder;
+use futures_util::SinkExt;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::cloud_socket::{socket_error, CloudSocket};
 use crate::config::DoubaoConfig;
 use crate::realtime::RealtimeEvent;
 
@@ -118,38 +118,67 @@ fn header(message_type: u8, flags: u8, serialization: u8, compression: u8) -> [u
     ]
 }
 
-/// gzip `bytes` in memory (fastest level: audio packets go out every 100 ms).
-fn gzip(bytes: &[u8]) -> Vec<u8> {
-    let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder
-        .write_all(bytes)
-        .expect("in-memory gzip write cannot fail");
-    encoder.finish().expect("in-memory gzip finish cannot fail")
+/// GzEncoder cannot reset its compressor. Wrap a reusable deflater in an
+/// independent RFC 1952 member per packet, including its own CRC and size.
+struct Packets {
+    encoder: DeflateEncoder<Vec<u8>>,
+    pending: Vec<u8>,
 }
 
-/// Assemble a client frame: header (4 bytes) + payload size (u32 big
-/// endian, 4 bytes) + payload. Client frames carry no sequence number, so
-/// the size always sits at byte offset 4 and the payload at offset 8.
-fn frame(head: [u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(8 + payload.len());
-    frame.extend_from_slice(&head);
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
+impl Packets {
+    fn new() -> Self {
+        Self {
+            encoder: DeflateEncoder::new(Vec::new(), flate2::Compression::fast()),
+            pending: Vec::new(),
+        }
+    }
+
+    fn frame(&mut self, head: [u8; 4], tail: &[u8]) -> Vec<u8> {
+        let out = self.encoder.get_mut();
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&[0; 4]); // compressed payload length, patched below
+        out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255]);
+        let mut crc = flate2::Crc::new();
+        for bytes in [self.pending.as_slice(), tail] {
+            crc.update(bytes);
+            self.encoder.write_all(bytes).expect("in-memory deflate");
+        }
+        let mut frame = self
+            .encoder
+            .reset(Vec::new())
+            .expect("in-memory deflate finish");
+        frame.extend_from_slice(&crc.sum().to_le_bytes());
+        frame.extend_from_slice(&crc.amount().to_le_bytes());
+        let len = (frame.len() - 8) as u32;
+        frame[4..8].copy_from_slice(&len.to_be_bytes());
+        frame
+    }
+
+    fn audio(&mut self, tail: &[u8], last: bool) -> Vec<u8> {
+        let flags = if last { FLAG_LAST } else { FLAG_NONE };
+        self.frame(
+            header(
+                AUDIO_ONLY_REQUEST,
+                flags,
+                SERIALIZATION_NONE,
+                COMPRESSION_GZIP,
+            ),
+            tail,
+        )
+    }
 }
 
 /// Encode the full client request (gzip JSON) that opens a session:
 /// type `0b0001`, no flags, JSON serialization, gzip compression.
 pub fn encode_full_request(request: &Value) -> Vec<u8> {
-    let payload = gzip(request.to_string().as_bytes());
-    frame(
+    Packets::new().frame(
         header(
             FULL_CLIENT_REQUEST,
             FLAG_NONE,
             SERIALIZATION_JSON,
             COMPRESSION_GZIP,
         ),
-        &payload,
+        request.to_string().as_bytes(),
     )
 }
 
@@ -158,16 +187,7 @@ pub fn encode_full_request(request: &Value) -> Vec<u8> {
 /// to produce its final response. An empty `pcm` with `last` is valid and
 /// is how `finish` ends a session whose tail buffer is empty.
 pub fn encode_audio(pcm: &[u8], last: bool) -> Vec<u8> {
-    let flags = if last { FLAG_LAST } else { FLAG_NONE };
-    frame(
-        header(
-            AUDIO_ONLY_REQUEST,
-            flags,
-            SERIALIZATION_NONE,
-            COMPRESSION_GZIP,
-        ),
-        &gzip(pcm),
-    )
+    Packets::new().audio(pcm, last)
 }
 
 /// `InvalidData` error for a malformed server frame.
@@ -183,13 +203,13 @@ fn read_u32(raw: &[u8], offset: usize) -> io::Result<u32> {
 }
 
 /// Undo the payload compression named by the header's compression nibble.
-fn decompress(payload: &[u8], compression: u8) -> io::Result<Vec<u8>> {
+fn decompress(payload: &[u8], compression: u8) -> io::Result<std::borrow::Cow<'_, [u8]>> {
     match compression {
-        COMPRESSION_NONE => Ok(payload.to_vec()),
+        COMPRESSION_NONE => Ok(payload.into()),
         COMPRESSION_GZIP => {
             let mut out = Vec::new();
             GzDecoder::new(payload).read_to_end(&mut out)?;
-            Ok(out)
+            Ok(out.into())
         }
         other => Err(invalid(format!("doubao compression {other} unsupported"))),
     }
@@ -267,7 +287,7 @@ pub fn decode_server_packet(raw: &[u8]) -> io::Result<ServerPacket> {
             // The frame already is an error; a body that fails to gunzip
             // is used verbatim rather than hiding the reason behind a
             // decode error.
-            let body = decompress(body, compression).unwrap_or_else(|_| body.to_vec());
+            let body = decompress(body, compression).unwrap_or_else(|_| body.into());
             Ok(ServerPacket::Error {
                 code,
                 message: String::from_utf8_lossy(&body).trim().to_owned(),
@@ -364,27 +384,26 @@ impl ResultTracker {
     /// `utterances` array use the whole `result.text` as the partial.
     pub fn events(&mut self, payload: &Value, last: bool) -> Vec<RealtimeEvent> {
         let result = &payload["result"];
-        let text = result["text"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let text = || {
+            result["text"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
         if last {
             // The final response's full text is authoritative; its
             // utterances are not re-examined.
-            return vec![RealtimeEvent::Finished { transcript: text }];
+            return vec![RealtimeEvent::Finished { transcript: text() }];
         }
         let Some(utterances) = result["utterances"].as_array() else {
-            return self.partial(text);
+            return self.partial(text());
         };
         let mut events = Vec::new();
         let mut partial = String::new();
-        for (index, utterance) in utterances.iter().enumerate() {
+        for (index, utterance) in utterances.iter().enumerate().skip(self.confirmed) {
             let piece = utterance["text"].as_str().unwrap_or_default();
             let definite = utterance["definite"].as_bool().unwrap_or(false);
-            if index < self.confirmed {
-                continue;
-            }
             // Only a definite prefix is confirmed; once an open utterance
             // has been seen, everything after it is partial.
             if definite && partial.is_empty() {
@@ -418,13 +437,6 @@ impl ResultTracker {
     }
 }
 
-/// What the writer task puts on the socket: one encoded binary frame, or
-/// the close handshake (after which the task exits).
-enum Command {
-    Audio(Vec<u8>),
-    Close,
-}
-
 /// One Doubao streaming session: the socket split across a writer task
 /// (binary frames, in order) and a reader task (decodes frames, runs the
 /// `ResultTracker`). `send_audio` and `next_event` take `&self` and run
@@ -432,11 +444,7 @@ enum Command {
 /// the session drops the command sender, which ends the writer task and
 /// closes the socket.
 pub struct DoubaoSession {
-    commands: mpsc::Sender<Command>,
-    events: tokio::sync::Mutex<mpsc::Receiver<io::Result<RealtimeEvent>>>,
-    /// Capture bytes not yet sent: less than one 100 ms packet, flushed as
-    /// the last packet by `finish`.
-    pending: tokio::sync::Mutex<Vec<u8>>,
+    socket: CloudSocket<Packets>,
     /// `finish` must send the last packet at most once per session.
     finish_sent: bool,
 }
@@ -482,7 +490,7 @@ impl DoubaoSession {
 
         // The upgrade is where the service checks credentials and the
         // resource id, so a misconfiguration fails before any capture.
-        let (socket, response) = connect_async(request)
+        let (mut socket, response) = connect_async(request)
             .await
             .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))?;
         let log_id = response
@@ -491,118 +499,41 @@ impl DoubaoSession {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let (mut writer, mut reader) = socket.split();
-        let (command_tx, mut command_rx) = mpsc::channel::<Command>(64);
-        let (event_tx, event_rx) = mpsc::channel::<io::Result<RealtimeEvent>>(64);
-
-        // `user.uid` identifies the caller to the service; the legacy App ID
-        // is the natural value, new-console setups have none.
-        let uid = if config.app_key.trim().is_empty() {
-            "voiceless".to_owned()
-        } else {
-            config.app_key.trim().to_owned()
+        let uid = match config.app_key.trim() {
+            "" => "voiceless",
+            key => key,
         };
-        // The full request goes out directly, before the writer task owns
-        // the sink, so it is guaranteed to precede every audio packet.
-        writer
-            .send(Message::Binary(
-                encode_full_request(&session_request(config, &uid)).into(),
-            ))
+        socket
+            .send(Message::binary(encode_full_request(&session_request(
+                config, uid,
+            ))))
             .await
             .map_err(socket_error)?;
-        // Ready is local: the service sends nothing until the first result.
-        event_tx
-            .send(Ok(RealtimeEvent::Ready))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "doubao event channel"))?;
-
-        // Writer task: binary frames in order; exits after the close frame,
-        // on a send failure, or when the last sender is dropped.
-        tokio::spawn(async move {
-            while let Some(command) = command_rx.recv().await {
-                let message = match command {
-                    Command::Audio(frame) => Message::Binary(frame.into()),
-                    Command::Close => Message::Close(None),
-                };
-                let close = matches!(message, Message::Close(_));
-                if writer.send(message).await.is_err() || close {
-                    break;
-                }
-            }
-            let _ = writer.close().await;
-        });
-
-        // Reader task: decodes every binary frame and maps it through the
-        // tracker. Terminal conditions (socket error, EOF, close frame,
-        // undecodable frame) are delivered once as `Err` and end the task.
-        tokio::spawn(async move {
-            let mut tracker = ResultTracker::default();
-            loop {
-                let message = tokio::select! {
-                    _ = event_tx.closed() => break,
-                    message = reader.next() => message,
-                };
-                let message = match message {
-                    Some(Ok(message)) => message,
-                    Some(Err(error)) => {
-                        let _ = event_tx.send(Err(socket_error(error))).await;
-                        break;
-                    }
-                    None => {
-                        let _ = event_tx
-                            .send(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "doubao socket closed",
-                            )))
-                            .await;
-                        break;
-                    }
-                };
-                let events = match message {
-                    Message::Binary(raw) => match decode_server_packet(&raw) {
-                        Ok(ServerPacket::Response { payload, last }) => {
-                            tracker.events(&payload, last)
-                        }
-                        // Server errors are session failures, not transport
-                        // failures: the session reports them and never
-                        // injects.
-                        Ok(ServerPacket::Error { code, message }) => {
+        // The service has no acknowledgement before the first audio result.
+        let mut tracker = ResultTracker::default();
+        let socket = CloudSocket::start(
+            socket,
+            "doubao",
+            (64, 64),
+            Packets::new(),
+            Some(RealtimeEvent::Ready),
+            move |message| {
+                Ok(match message {
+                    Message::Binary(raw) => match decode_server_packet(&raw)? {
+                        ServerPacket::Response { payload, last } => tracker.events(&payload, last),
+                        ServerPacket::Error { code, message } => {
                             vec![RealtimeEvent::Error(error_message(code, &message, &log_id))]
                         }
-                        Err(error) => {
-                            let _ = event_tx.send(Err(error)).await;
-                            break;
-                        }
                     },
-                    // The protocol is binary only; a text frame is an
-                    // out-of-band error message from the gateway.
                     Message::Text(text) => {
                         vec![RealtimeEvent::Error(error_message(0, &text, &log_id))]
                     }
-                    Message::Close(frame) => {
-                        let reason = frame
-                            .map(|value| value.reason.to_string())
-                            .filter(|reason| !reason.is_empty())
-                            .unwrap_or_else(|| "doubao socket closed".to_owned());
-                        let _ = event_tx
-                            .send(Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason)))
-                            .await;
-                        break;
-                    }
-                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Vec::new(),
-                };
-                for event in events {
-                    if event_tx.send(Ok(event)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-
+                    _ => Vec::new(),
+                })
+            },
+        );
         Ok(Self {
-            commands: command_tx,
-            events: tokio::sync::Mutex::new(event_rx),
-            pending: tokio::sync::Mutex::new(Vec::with_capacity(AUDIO_PACKET_BYTES * 2)),
+            socket,
             finish_sent: false,
         })
     }
@@ -616,27 +547,18 @@ impl DoubaoSession {
     /// `finish`, so audio is never dropped or reordered. Fails with
     /// `BrokenPipe` once the writer task has exited.
     pub async fn send_audio(&self, pcm: &[u8]) -> io::Result<()> {
-        let mut pending = self.pending.lock().await;
-        // Cancel safety: the coordinator may drop this future while the
-        // inner send is pending and then retry the same chunk. Nothing is
-        // committed (`pending` unchanged, no byte of `pcm` consumed) until a
-        // packet send has completed, so a dropped attempt leaves both as
-        // they were and the retry sends the same bytes exactly once. The
-        // invariant `pending.len() < AUDIO_PACKET_BYTES` holds between
-        // calls; with 1 024-byte capture chunks a call sends at most one
-        // packet, so there is no second await to be cancelled at.
-        let mut consumed = 0;
-        while pending.len() + (pcm.len() - consumed) >= AUDIO_PACKET_BYTES {
-            let take = AUDIO_PACKET_BYTES - pending.len();
-            let mut packet = Vec::with_capacity(AUDIO_PACKET_BYTES);
-            packet.extend_from_slice(&pending);
-            packet.extend_from_slice(&pcm[consumed..consumed + take]);
-            self.send(Command::Audio(encode_audio(&packet, false)))
-                .await?;
-            pending.clear();
-            consumed += take;
+        let mut writer = self.socket.writer().await?;
+        let mut rest = pcm;
+        // Keep the tail intact until admission succeeds. A cancelled 32 ms
+        // send can then be retried without duplicating or losing any bytes.
+        while rest.len() >= AUDIO_PACKET_BYTES - writer.state.pending.len() {
+            let take = AUDIO_PACKET_BYTES - writer.state.pending.len();
+            let frame = writer.state.audio(&rest[..take], false);
+            writer.send(Message::binary(frame)).await?;
+            writer.state.pending.clear();
+            rest = &rest[take..];
         }
-        pending.extend_from_slice(&pcm[consumed..]);
+        writer.state.pending.extend_from_slice(rest);
         Ok(())
     }
 
@@ -645,9 +567,7 @@ impl DoubaoSession {
     /// (socket error), `UnexpectedEof` (close frame, EOF, or reader task
     /// gone), `InvalidData` (undecodable frame).
     pub async fn next_event(&self) -> io::Result<RealtimeEvent> {
-        self.events.lock().await.recv().await.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "doubao event task closed")
-        })?
+        self.socket.next_event().await
     }
 
     /// Flush the buffered tail as the last packet.
@@ -661,23 +581,18 @@ impl DoubaoSession {
             return Ok(());
         }
         self.finish_sent = true;
-        let tail = std::mem::take(&mut *self.pending.lock().await);
-        self.send(Command::Audio(encode_audio(&tail, true))).await
+        let mut writer = self.socket.writer().await?;
+        let frame = writer.state.audio(&[], true);
+        writer.send(Message::binary(frame)).await?;
+        writer.state.pending.clear();
+        Ok(())
     }
 
     /// Queue a WebSocket Close frame; packets already queued go out first,
     /// then the writer task exits. Buffered tail audio is discarded. Fails
     /// with `BrokenPipe` if the writer task is already gone.
     pub async fn cancel(&self) -> io::Result<()> {
-        self.send(Command::Close).await
-    }
-
-    /// Hand one command to the writer task (awaits while 64 are queued).
-    async fn send(&self, command: Command) -> io::Result<()> {
-        self.commands
-            .send(command)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "doubao writer closed"))
+        self.socket.cancel().await
     }
 }
 
@@ -702,9 +617,4 @@ fn random_id() -> String {
     let mut bytes = [0_u8; 16];
     getrandom::getrandom(&mut bytes).expect("OS random source available");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// tungstenite errors after the upgrade all count as an aborted connection.
-fn socket_error(error: tokio_tungstenite::tungstenite::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string())
 }

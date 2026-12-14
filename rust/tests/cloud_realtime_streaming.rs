@@ -119,6 +119,66 @@ async fn streams_pcm_and_exposes_partial_and_final_events() {
     assert_eq!(encoded, "AAEC/f7/");
 }
 
+#[tokio::test]
+async fn cancel_drains_accepted_audio_and_rejects_later_chunks() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut socket).await["type"], "session.update");
+        for audio in ["", "/w==", "/+4=", "AQID"] {
+            assert_eq!(next_json(&mut socket).await["audio"], audio);
+        }
+        assert!(socket.next().await.unwrap().unwrap().is_close());
+    });
+    let session = RealtimeSession::connect(&endpoint, "test", "model")
+        .await
+        .unwrap();
+    for pcm in [&[][..], &[255], &[255, 238], &[1, 2, 3]] {
+        session.send_audio(pcm).await.unwrap();
+    }
+    session.cancel().await.unwrap();
+    assert_eq!(
+        session.send_audio(&[4]).await.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_json_ends_the_stream_after_accepted_events() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        next_json(&mut socket).await;
+        for text in [
+            r#"{"type":"session.updated"}"#,
+            "{",
+            r#"{"type":"session.finished"}"#,
+        ] {
+            socket.send(Message::text(text)).await.unwrap();
+        }
+    });
+    let session = RealtimeSession::connect(&endpoint, "test", "model")
+        .await
+        .unwrap();
+    assert_eq!(session.next_event().await.unwrap(), RealtimeEvent::Ready);
+    assert_eq!(
+        session.next_event().await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        session.next_event().await.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    server.await.unwrap();
+}
+
 /// Server-side helper: the next text frame parsed as JSON. Pings are
 /// answered with pongs; any other frame type fails the test.
 async fn next_json<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Value

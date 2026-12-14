@@ -219,6 +219,35 @@ async fn streams_packets_and_maps_utterances_to_events() {
     assert_eq!(header("x-api-connect-id").map(|id| id.len()), Some(32));
 }
 
+#[tokio::test]
+async fn cancel_discards_the_tail_and_rejects_even_a_short_chunk() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+    let pcm: Vec<_> = (0..2 * AUDIO_PACKET_BYTES + 19).map(|i| i as u8).collect();
+    let expected = pcm.clone();
+    let server = tokio::spawn(async move {
+        let mut socket = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert!(socket.next().await.unwrap().unwrap().is_binary());
+        for bytes in expected.chunks_exact(AUDIO_PACKET_BYTES) {
+            let raw = socket.next().await.unwrap().unwrap().into_data();
+            let (kind, flags, data) = parse_client_frame(&raw);
+            assert_eq!((kind, flags, data.as_slice()), (2, 0, bytes));
+        }
+        assert!(socket.next().await.unwrap().unwrap().is_close());
+    });
+    let session = DoubaoSession::connect(&config(endpoint)).await.unwrap();
+    session.send_audio(&pcm[..1024]).await.unwrap();
+    session.send_audio(&pcm[1024..]).await.unwrap();
+    session.cancel().await.unwrap();
+    assert_eq!(
+        session.send_audio(&[1]).await.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    server.await.unwrap();
+}
+
 /// An uncompressed server error frame (type 0b1111, code 45000151) after the
 /// full request is delivered as `RealtimeEvent::Error` with code and text,
 /// after the local Ready.

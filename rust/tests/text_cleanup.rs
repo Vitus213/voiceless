@@ -92,6 +92,29 @@ fn replacements_rules_and_trailing_period() {
 }
 
 #[test]
+fn bias_lists_keep_backend_order_and_append_each_new_spelling_once() {
+    let config = AppConfig::from_toml(
+        r#"
+        [local]
+        hotwords = ["old", "old", "a"]
+        [doubao]
+        hotwords = ["b", "a"]
+        [text]
+        hotwords = ["a", "b", "A", "b", "old", "新词", "新词"]
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.local_engine().hotwords,
+        ["old", "old", "a", "b", "A", "新词"]
+    );
+    assert_eq!(
+        config.doubao_engine().hotwords,
+        ["b", "a", "A", "old", "新词"]
+    );
+}
+
+#[test]
 fn invalid_rules_and_thresholds_are_config_errors() {
     assert!(AppConfig::from_toml("[[text.rules]]\npattern = \"(\"\nreplace = \"\"\n").is_err());
     assert!(AppConfig::from_toml("[text]\nhotword_threshold = 0.2\n").is_err());

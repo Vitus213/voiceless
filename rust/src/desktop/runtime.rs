@@ -39,8 +39,7 @@ pub const TRAY_WATCHERS: &[&str] = &[
 /// started together at login) is given to take its data directory before
 /// the host starts one.
 pub const RUNTIME_GRACE: Duration = Duration::from_secs(1);
-/// How long a runtime that was just started may take to appear: a first
-/// start loads the local model before it takes its name.
+/// Maximum wait for runtime discovery, including the initial model load.
 pub const RUNTIME_START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Why the host could not reach a running runtime.
@@ -223,9 +222,12 @@ pub async fn ensure_console(
     let mut started = false;
     loop {
         #[cfg(target_os = "linux")]
-        let url = console_url(connection).await?;
+        let discovery = console_url(connection);
         #[cfg(not(target_os = "linux"))]
-        let url = connection.console_url_in(data_dir).await?;
+        let discovery = connection.console_url_in(data_dir);
+        let url = tokio::time::timeout_at(deadline, discovery)
+            .await
+            .map_err(|_| RuntimeError::Timeout(wait))??;
         match url {
             Some(url) => return Ok((!url.is_empty()).then_some(url)),
             None if !started

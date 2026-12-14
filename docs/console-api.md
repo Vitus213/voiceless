@@ -78,7 +78,13 @@ stop and cancel. The runtime returns 409 for an expired instance or session.
 }
 ```
 
-`gpu` is `[]` without `nvidia-smi`; `last_session` is `null` before the first session.
+Clients of the same server share a GPU sample for five seconds. Missing,
+failed or timed-out `nvidia-smi` probes return `[]` for that interval.
+Session state is read on every request. `last_session` stays `null` until a
+ready session stops normally and finalizes a transcript. Cancellation and
+silence preserve the previous metrics. `audio_seconds` measures capture
+readiness to stop. `stop_to_final_ms` measures stop to `finalized`, including
+any text processing and delivery that ran before that event.
 
 The `session` field describes the active or most recently ended session.
 `session_id` is set only while a session is active.
@@ -102,7 +108,7 @@ Daemon events include the same session events as `voiceless stream --json`.
 - `{"type":"level","rms":0.12}` — mic level 0..1, ~15 Hz while recording
 - `{"type":"finalized","injection":{"ok":true,"method":"fcitx5","message":"","delivery":"committed"}|null}` — `delivery` is `committed` (the input method took the text), `unconfirmed` (keystrokes or a paste were sent), `copied`, or `not-delivered` with the reason in `message`, for example that the focus moved to another window while the user spoke
 - `{"type":"warning"|"error","message":"…"}`, `{"type":"cancelled"}`, `{"type":"completed"}`
-- `{"type":"session","stop_to_final_ms":180,"audio_seconds":6.1,"chars":32}` — after each completed session
+- `{"type":"session","stop_to_final_ms":180,"audio_seconds":6.1,"chars":32}` follows `finalized` when `last_session` updates.
 - `{"type":"config-apply","config_apply":{…}}` tracks apply requests. An `engine` event includes the newly active config and engine status after a successful activation.
 - `{"type":"log","line":"…"}` — each daemon log line
 
@@ -111,9 +117,19 @@ Daemon events include the same session events as `voiceless stream --json`.
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/config` | — | Masked `AppConfig` and its opaque `revision` |
+| GET | `/api/config?cloud_model_only=true` | — | `{"cloud":{"model":"…"}}` for file transcription, with no credentials, vocabulary or edit revision |
 | PUT | `/api/config` | `{"revision":"…","fields":{"local.num_threads":8}}` | `{"ok":true,"revision":"…","restart_engine":true,"config":{…}}` |
 | GET | `/api/config/template` | — | `{"toml":"…"}` with credential fields omitted |
 | POST | `/api/config/restore` | `{"revision":"…"}` naming the currently saved settings | `{"ok":true,"config_apply":{…}}` when the active revision has been restored to disk. A stale revision returns 409. Requires a daemon. |
+
+`GET /api/config` returns an `ETag` equal to the quoted revision. A client
+holding that response in memory can send the tag in `If-None-Match`. An
+unchanged configuration returns `304` with no body. Both responses use
+`Cache-Control: private, no-store`. After a restart the revision changes.
+
+The model-only request checks the same configuration file and permissions and
+uses `private, no-store`. It returns the model without an `ETag`. Older servers
+ignore this query parameter and supply the same field in the full response.
 
 An edit carries the revision the user saw and just the fields they changed.
 For example, a later thread-count edit merges with an earlier Vulkan device
@@ -145,6 +161,11 @@ sequenceDiagram
 backend, the selected streaming model directory, `[hotkey]` or
 `audio.source`. Other settings can take effect before the next session.
 The standalone console saves settings for the next daemon launch.
+
+Applying a revision reuses compatible offline decoders. `engine.load_seconds`
+keeps the last successful primary load time when only preview or session
+settings change. `engine.devices.preview` and `/api/models` reflect the active
+revision. Omit the revision to force verification and reload of the models.
 
 Sections: `asr`, `cloud`, `doubao`, `local`, `text`, `hotkey`, `audio`,
 `inject`, `processing`, `history` — same keys as `config.toml` (README
@@ -183,20 +204,38 @@ Sections: `asr`, `cloud`, `doubao`, `local`, `text`, `hotkey`, `audio`,
 
 | Method | Path | Query/body | Response |
 |---|---|---|---|
-| GET | `/api/records` | `limit`, `cursor`, `q`, `from`, `to`, `mode`, `app`, `model`, `audio=with\|without` | `{"records":[HistoryRecord],"next_cursor"}`. Start a new request without a cursor after changing filters. |
+| GET | `/api/records` | `limit`, `cursor`, `q`, `from`, `to`, `mode`, `app`, `model`, `audio=with\|without`, `preview=true`, `recent=true` | `{"records":[HistoryRecord],"next_cursor"}` by default. Use `preview=true` for excerpts or `recent=true` for complete final text with overview metadata. Start a new request without a cursor after changing filters. |
 | GET | `/api/records/facets` | — | `modes`, `apps`, and `models` grouped by value and record count. |
 | GET | `/api/records/export` | Same filters as `/api/records` | `{"csv","exported"}` for the entire filter selection. |
 | GET | `/api/totals` | — | `{"records","characters","duration_seconds"}` (unchanged) |
 | GET | `/api/stats` | `days`, `tz` | Daily recognition counts, lifetime totals and streaks, recognition breakdowns, and manual typing counts. Also available with `voiceless history serve`. |
-| GET | `/api/audio/{id}?token=` | `Range` supported | `audio/wav` (unchanged) |
+| GET | `/api/records/{id}/waveform` | Optional `buckets` from 1 to 900, default 900 | Chronological JSON `[min,max]` pairs normalized to ±1, including zero in each range. At most one pair per PCM sample. Missing audio returns 404, expired files 410 and damaged or incompatible WAVs 422. |
+| GET | `/api/audio/{id}?token=` | One absolute byte range, optionally open-ended | Streams `audio/wav`. Suffix and multipart requests return the full file. Reversed or out-of-bounds starts return 416. A missing record returns 404 and a lost recording returns 410. |
 | DELETE | `/api/records/{id}` | — | `{"ok": true}` (also removes the recording) |
 | POST | `/api/records/{id}/retranscribe` | `{"model":"sense-voice-int8"}` or an empty body for the active local model | `text`, `cleaned`, `seconds`, `engine`, `record` and a pending `revision`. Requires a daemon, the saved recording and the selected local model. |
-| GET | `/api/records/{id}/revisions` | — | `{"revisions":[…]}` with the original, proposed and adopted versions. |
+| GET | `/api/records/{id}/revisions` | Optional `include_record=true` | `{"revisions":[…]}` with the original, proposed and adopted versions. With `include_record=true`, the response also contains the current full `record` from the same database snapshot, even if `revisions` is empty. |
 | POST | `/api/records/{id}/revisions` | `{"text":"…","expected":"…"}` | `record` and the proposed correction. `expected` is the current final text the user saw. |
 | POST | `/api/records/{id}/revisions/{revision}/adopt` | `{"expected":"…"}` | `record` and the adopted `revision`. Use a previous revision to restore it. A conflicting change returns 409. |
 | POST | `/api/corrections` | `{"original": "…", "corrected": "…"}` | `{"ok": true, "suggestions": [{"from": "张三峰", "to": "张三丰"}]}`. The selected corrections are merged into the chosen global, mode or project vocabulary. |
 
 `HistoryRecord`: `{"id","created_at","duration_seconds","raw_text","processing_mode","processed_text","final_text","status","character_count","asr_provider","asr_model","audio_path","has_audio","app_id"}`. `app_id` can be absent on earlier records. Date bounds use whole-second RFC 3339. `from` is inclusive and `to` is exclusive. Audio filters use the stored recording reference.
+
+A recent row contains `id`, `created_at`, `duration_seconds`, `final_text`, `character_count`,
+`processing_mode` and `asr_provider`. A missing count contributes zero. The overview can copy
+an entire result without requesting the original transcript, processed text or recording details.
+Filters, order and cursors match the full list. If both flags are set, `preview=true` takes precedence.
+
+A preview row contains `id`, `created_at`, `duration_seconds`, `has_audio`, `preview`,
+`processing_mode`, `asr_provider` and `app_id`. The last three can be null.
+The excerpt holds up to 241 Unicode characters of the final text so a 240-character
+list can detect truncation. Search still matches the full original and final text.
+Previews and full records use the same filters, order and cursors. Fetch the full
+record before copying or editing. Exports always use the complete stored text.
+
+Playback and waveform previews work even when a legacy transcript contains
+invalid text. A correction inherits the raw
+text, provider and model of the version checked against `expected`. A conflict
+returns 409 and leaves the version history unchanged.
 
 `/api/stats` defaults to `days=182&tz=0` and echoes the effective values as
 `days` and `tz_offset_minutes`. `days` is clamped to 1–366 and includes today.
@@ -240,7 +279,7 @@ The daemon reuses a compatible warm model or loads the selected model for the re
 |---|---|---|---|
 | POST | `/api/history/retention/preview` | `text_days`, `audio_days`, `failed_audio_days`, `failed_audio_mb` | Counts for `text`, `audio` and `recovery` with a single-use `snapshot`. A period of zero keeps that category until manual deletion. |
 | POST | `/api/history/retention/confirm` | `{"snapshot":"…"}` | `report` after removal, or 409 with a fresh `preview` when the selection changed. |
-| POST | `/api/history/export` | `format` (`txt`, `md`, `csv`, `json`), optional `filter` or `ids`, and `include_audio` (default `false`) | A downloadable document, or a ZIP when audio is included. |
+| POST | `/api/history/export` | `format` (`txt`, `md`, `csv`, `json`), optional `filter` and `ids`, and `include_audio` (default `false`) | A document or a ZIP with recordings. When both criteria are present, only selected IDs matching the filter are included. An empty `ids` list selects nothing. ZIP payloads over 256 MiB return 413. Large downloads require temporary storage on the server. |
 | GET | `/api/history/recovery` | — | `recordings` and `can_reopen` for recoverable failed sessions. |
 | POST | `/api/history/recovery/{id}/reopen` | — | The `id` of a local transcription job. Requires the daemon's job queue. |
 
@@ -251,7 +290,7 @@ The daemon owns the queue. Upload the original bytes with `Content-Length`. `GET
 | Method | Path | Request or result |
 |---|---|---|
 | POST | `/api/jobs` | Supply query parameters `name`, `model`, `transport` and optional `language`. Cloud processing requires `cloud_authorized=true`. Returns `{ "id": "…" }`. |
-| GET | `/api/jobs/{id}` | Job details and saved segments. |
+| GET | `/api/jobs/{id}` | Job details and saved segments. Optional nonnegative `offset` skips that many segments and `limit` caps the returned count. Both omitted returns all segments. `progress.segments` always counts the whole job. A zero limit or offset past the end returns an empty list. |
 | POST | `/api/jobs/{id}/{action}` | `pause`, `resume`, `cancel` or `retry`. An invalid transition returns 409. |
 | POST | `/api/jobs/{id}/reselect` | Upload replacement source bytes when the job needs its source again. |
 | GET | `/api/jobs/{id}/export/{format}` | `name`, MIME `type` and `text` for `txt`, `json`, `srt` or `vtt`. |
@@ -268,8 +307,10 @@ The daemon owns the queue. Upload the original bytes with `Content-Length`. `GET
 | POST | `/api/meetings/{id}/{action}` | Send `runtime_id` with `stop`, `recover`, `retry` or `discard`. |
 | GET | `/api/meetings/{id}/review` | Returns the review, tracks, eligible completed jobs, data location and configured summary destination. |
 | POST | `/api/meetings/{id}/review` | Send the review `revision` with `action` set to `attach`, `separate`, `edit`, `local` or `remote`. A remote summary requires selected `segments`, explicit `consent` and the matching `destination`. |
-| GET | `/api/meetings/{id}/review/audio/{track}` | The finalized audio for the selected track. Supports HTTP range requests. |
+| GET | `/api/meetings/{id}/review/audio/{track}` | Streams the finalized track. Accepts a single absolute or suffix byte range. Invalid ranges return 416. |
 | POST | `/api/meetings/{id}/review/export` | `name` and `text` for a JSON export of the saved review. |
+
+The browser shows 24 editable segments at a time. Choose a range or **Show full transcript** to review the rest. Edits, speaker confirmations and summary selections survive range changes. Save corrections before generating highlights. The confirmation lists only selected saved text in transcript order. The review endpoint and JSON export still return the entire meeting.
 
 ## Hotkey & injection
 

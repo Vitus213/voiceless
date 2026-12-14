@@ -128,6 +128,46 @@ fn import_measures_the_pcm_in_a_streamed_dashscope_wav() {
 }
 
 #[test]
+fn import_keeps_stream_lengths_distinct_from_truncation_and_reads_extensible_stereo() {
+    for size in [0, u32::MAX, 8, 12] {
+        let root = tempdir().unwrap();
+        let queue = open(root.path());
+        let mut wav = voiceless::capture::wav_header(8, 8000).to_vec();
+        wav[4..8].copy_from_slice(&68_u32.to_le_bytes());
+        wav[16..20].copy_from_slice(&40_u32.to_le_bytes());
+        wav[20..24].copy_from_slice(&[0xfe, 0xff, 2, 0]);
+        wav[28..32].copy_from_slice(&32000_u32.to_le_bytes());
+        wav[32] = 4;
+        wav[40..44].copy_from_slice(&size.to_le_bytes());
+        wav.splice(
+            36..36,
+            [
+                22, 0, 16, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113,
+            ],
+        );
+        wav.extend_from_slice(&[0; 8]);
+        let id = submit(
+            &queue,
+            "stereo.wav",
+            upload(&queue, &wav),
+            Transport::Local,
+            false,
+        );
+        worker::import(&queue, queue.claim(Stage::Import).unwrap());
+        if size == 12 {
+            assert_eq!(
+                queue.get(&id).unwrap().summary.error.unwrap().code,
+                FailureCode::Corrupt
+            );
+        } else {
+            let claim = queue.claim(Stage::Transcribe).unwrap();
+            assert_eq!(claim.lease.id(), id);
+            assert_eq!(claim.snapshot.duration_samples, Some(4));
+        }
+    }
+}
+
+#[test]
 fn import_refuses_a_wav_ending_inside_a_pcm_frame() {
     let root = tempdir().unwrap();
     let queue = open(root.path());
@@ -226,6 +266,15 @@ fn recover_committed_boundary_after_restart_pause_retry_cancel_and_source_loss()
     let queue = open(root.path());
     let view = queue.get(&id).unwrap();
     assert_eq!(view.summary.progress.fraction, Some(1.0));
+    let tail = queue.get_segments(&id, 1, usize::MAX).unwrap();
+    assert_eq!(tail.summary, view.summary);
+    assert_eq!(tail.segments, std::slice::from_ref(&second));
+    assert!(queue
+        .get_segments(&id, usize::MAX, 1)
+        .unwrap()
+        .segments
+        .is_empty());
+    assert!(queue.get_segments(&id, 0, 0).unwrap().segments.is_empty());
     assert_eq!(view.segments, [first, second]);
     assert_eq!(
         queue.export(&id, ExportFormat::Srt).unwrap().content,
@@ -279,6 +328,13 @@ fn scheduling_worker_yields_after_in_flight_decode_and_resumes_from_committed_pr
     impl SegmentRecognizer for Decoder {
         fn push(&mut self, samples: &[f32]) -> Result<Vec<Segment>, JobFailure> {
             let start = self.position;
+            let pcm = &SPEECH[start as usize * 2..][..samples.len() * 2];
+            for (pair, sample) in pcm.chunks_exact(2).zip(samples) {
+                assert_eq!(
+                    *sample,
+                    f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0
+                );
+            }
             if start == 0 {
                 self.entered.send(()).unwrap();
                 self.resume.recv_timeout(Duration::from_secs(5)).unwrap();

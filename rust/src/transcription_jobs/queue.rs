@@ -602,15 +602,16 @@ impl QueueCore {
         summaries
     }
 
-    pub(crate) fn get(&self, id: &str) -> Result<JobView, QueueError> {
+    fn get(&self, id: &str, offset: usize, limit: usize) -> Result<JobView, QueueError> {
         let state = self.state.lock();
         let job = state
             .jobs
             .get(id)
             .ok_or_else(|| QueueError::NotFound(id.to_owned()))?;
+        let remaining = job.segments.get(offset..).unwrap_or_default();
         Ok(JobView {
             summary: job.summary(),
-            segments: job.segments.clone(),
+            segments: remaining[..limit.min(remaining.len())].to_vec(),
         })
     }
 
@@ -835,7 +836,7 @@ impl QueueCore {
         id: &str,
         format: ExportFormat,
     ) -> Result<ExportDocument, QueueError> {
-        let view = self.get(id)?;
+        let view = self.get(id, 0, usize::MAX)?;
         Ok(export::render(&view, format))
     }
 }
@@ -1040,7 +1041,17 @@ impl JobQueue {
 
     /// One job with the segments committed so far, in media order.
     pub fn get(&self, id: &str) -> Result<JobView, QueueError> {
-        self.core.get(id)
+        self.get_segments(id, 0, usize::MAX)
+    }
+
+    /// The job summary and a window into its committed segments, from one snapshot.
+    pub fn get_segments(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<JobView, QueueError> {
+        self.core.get(id, offset, limit)
     }
 
     /// Stop the job at its next unit boundary. The segments committed so

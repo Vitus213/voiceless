@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io::Seek;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Extension, Path, State};
@@ -10,11 +11,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use super::{ApiError, ApiResult, ConsoleState};
+use super::{blocking, ApiError, ApiResult, ConsoleState};
 use crate::history::retention::{
     self, Applied, ExportFormat, RecoveryStore, RetentionError, RetentionPolicy,
 };
-use crate::history::{HistoryError, HistoryFilter, HistoryStore};
+use crate::history::{HistoryError, HistoryFilter};
 use crate::transcription_jobs::{ImportRequest, ImportSource, RecognitionRequest, Transport};
 
 // Only a snapshot actually issued by this console may be applied. Consume each
@@ -64,14 +65,6 @@ fn error(err: RetentionError) -> ApiError {
         RetentionError::TooLarge { .. } => ApiError(StatusCode::PAYLOAD_TOO_LARGE, err.to_string()),
         _ => ApiError::internal(err),
     }
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(ApiError::internal)?
 }
 
 fn data_dir(state: &ConsoleState) -> &std::path::Path {
@@ -125,15 +118,10 @@ async fn confirm(
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Filter {
-    q: String,
-    from: Option<String>,
-    to: Option<String>,
-    mode: Option<String>,
-    app: Option<String>,
-    model: Option<String>,
-    audio: Option<String>,
+#[serde(deny_unknown_fields)]
+struct ExportFilter {
+    #[serde(flatten)]
+    fields: HistoryFilter,
 }
 
 #[derive(Deserialize)]
@@ -143,33 +131,8 @@ struct ExportRequest {
     #[serde(default)]
     include_audio: bool,
     #[serde(default)]
-    filter: Filter,
+    filter: ExportFilter,
     ids: Option<Vec<String>>,
-}
-
-// Materialize only explicit selections in a private, short-lived SQLite store.
-// Both selection modes then use exactly the same document and ZIP writers.
-fn selected_store(
-    state: &ConsoleState,
-    ids: &[String],
-    dir: &std::path::Path,
-) -> Result<HistoryStore, ApiError> {
-    let path = dir.join("selection.sqlite3");
-    let store = HistoryStore::open(path.clone()).map_err(ApiError::internal)?;
-    let db = rusqlite::Connection::open(path).map_err(ApiError::internal)?;
-    let source = rusqlite::types::ToSqlOutput::Borrowed(rusqlite::types::ValueRef::Text(
-        state.store.path().as_os_str().as_encoded_bytes(),
-    ));
-    db.execute("ATTACH DATABASE ?1 AS source", [source])
-        .map_err(ApiError::internal)?;
-    const COLUMNS: &str = "id,created_at,duration_seconds,raw_text,processing_mode,processed_text,final_text,status,character_count,asr_provider,asr_model,audio_path,app_id";
-    let sql = format!("INSERT INTO main.recognition_history ({COLUMNS}) SELECT {COLUMNS} FROM source.recognition_history WHERE id IN (SELECT value FROM json_each(?1))");
-    db.execute(
-        &sql,
-        [serde_json::to_string(ids).map_err(ApiError::internal)?],
-    )
-    .map_err(ApiError::internal)?;
-    Ok(store)
 }
 
 async fn export(
@@ -177,53 +140,37 @@ async fn export(
     Json(body): Json<ExportRequest>,
 ) -> Result<Response, ApiError> {
     blocking(move || {
-        let f = body.filter;
-        let filter = HistoryFilter {
-            text: f.q,
-            from: f.from,
-            to: f.to,
-            mode: f.mode,
-            app: f.app,
-            model: f.model,
-            audio: f.audio,
-        };
-        let now = OffsetDateTime::now_utc();
-        let result = match body.ids {
-            None => state
-                .store
-                .export(&filter, body.format, body.include_audio, now),
-            Some(ids) => {
-                let mut builder = tempfile::Builder::new();
-                builder.prefix(".history-export-");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    builder.permissions(std::fs::Permissions::from_mode(0o700));
-                }
-                let dir = builder
-                    .tempdir_in(data_dir(&state))
-                    .map_err(ApiError::internal)?;
-                selected_store(&state, &ids, dir.path())?.export(
-                    &filter,
-                    body.format,
-                    body.include_audio,
-                    now,
-                )
+        // Finish the archive before committing HTTP headers, including on 413.
+        let mut out = tempfile::spooled_tempfile(256 * 1024);
+        let (name, media_type) = state
+            .store
+            .export_selection(
+                &body.filter.fields,
+                body.ids.as_deref(),
+                body.format,
+                body.include_audio,
+                OffsetDateTime::now_utc(),
+                &mut out,
+            )
+            .map_err(error)?;
+        let length = out.stream_position().map_err(ApiError::internal)?;
+        let content = match out.into_inner() {
+            tempfile::SpooledData::InMemory(cursor) => axum::body::Body::from(cursor.into_inner()),
+            tempfile::SpooledData::OnDisk(mut file) => {
+                file.rewind().map_err(ApiError::internal)?;
+                super::file_body(tokio::fs::File::from_std(file), length)
             }
-        }
-        .map_err(error)?;
-        Ok((
-            [
-                (header::CONTENT_TYPE, result.media_type.to_owned()),
-                (header::CACHE_CONTROL, "no-store".into()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}\"", result.file_name),
-                ),
-            ],
-            result.bytes,
-        )
-            .into_response())
+        };
+        Response::builder()
+            .header(header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, media_type)
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            )
+            .body(content)
+            .map_err(ApiError::internal)
     })
     .await
 }

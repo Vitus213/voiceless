@@ -1,21 +1,19 @@
-use super::{ApiError, ApiResult, ConsoleState};
+use super::{blocking, ApiError, ApiResult, ConsoleState};
 use crate::{
-    meeting_capture::{Meeting, MeetingRuntime, MeetingState, TrackKind},
+    meeting_capture::{Meeting, MeetingRuntime, MeetingState, TrackKind, TrackView},
     meeting_review::{local_highlights, Destination, Error, Highlights, Review, SpeakerSource},
     transcription_jobs::Status,
 };
 use axum::{
-    body::{Body, Bytes},
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::Response,
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{io, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 pub(super) fn routes() -> Router<Arc<ConsoleState>> {
     Router::new()
@@ -62,13 +60,7 @@ fn error(e: Error) -> ApiError {
         _ => ApiError::internal(e),
     }
 }
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(ApiError::internal)?
-}
+
 async fn list(State(state): State<Arc<ConsoleState>>) -> ApiResult {
     blocking(move || {
         let mut items = vec![];
@@ -100,18 +92,47 @@ fn destination(config: &crate::config::ProcessingConfig) -> Option<Destination> 
         model: config.model.clone(),
     })
 }
-async fn view(State(state): State<Arc<ConsoleState>>, Path(id): Path<String>) -> ApiResult {
+#[derive(Serialize)]
+struct ReviewView {
+    review: Review,
+    jobs: Vec<serde_json::Value>,
+    tracks: Vec<TrackView>,
+    data_location: PathBuf,
+    destination: Option<Destination>,
+}
+
+async fn view(
+    State(state): State<Arc<ConsoleState>>,
+    Path(id): Path<String>,
+) -> ApiResult<ReviewView> {
     blocking(move || {
-        let m = meeting(&state,&id)?;
+        let m = meeting(&state, &id)?;
         let review = Review::load(&m).map_err(error)?;
-        let jobs: Vec<_> = state.daemon.as_ref().and_then(|d| d.jobs.get()).into_iter().flat_map(|queue| queue.list()).filter(|job| job.status == Status::Completed)
+        let jobs: Vec<_> = state
+            .daemon
+            .as_ref()
+            .and_then(|d| d.jobs.get())
+            .into_iter()
+            .flat_map(|queue| queue.list())
+            .filter(|job| job.status == Status::Completed)
             .filter_map(|job| {
                 let track = crate::meeting_review::track_for_job(&m, &job)?;
                 Some(json!({"id":job.id,"track":track.kind,"model":job.model}))
-            }).collect();
-        let provider = state.config().ok().and_then(|cfg| destination(&cfg.processing));
-        Ok(Json(json!({"review":review,"jobs":jobs,"tracks":m.tracks,"data_location":m.data_location,"destination":provider})))
-    }).await
+            })
+            .collect();
+        let provider = state
+            .config()
+            .ok()
+            .and_then(|cfg| destination(&cfg.processing));
+        Ok(Json(ReviewView {
+            review,
+            jobs,
+            tracks: m.tracks,
+            data_location: m.data_location,
+            destination: provider,
+        }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -148,11 +169,39 @@ struct Edit {
     speaker: Option<String>,
     confirm_speaker: bool,
 }
+fn apply_edits(review: &mut Review, edits: Vec<Edit>) -> Result<(), ApiError> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    // Older clients may repeat an ID. The last text and last confirmed label win independently.
+    let mut pending = HashMap::with_capacity(edits.len());
+    for edit in edits {
+        let (text, label) = pending.entry(edit.id).or_insert((String::new(), None));
+        *text = edit.text;
+        if edit.confirm_speaker {
+            *label = Some(edit.speaker.filter(|s| !s.trim().is_empty()));
+        }
+    }
+    for p in &mut review.paragraphs {
+        if let Some((text, label)) = pending.remove(&p.id) {
+            p.text = text;
+            if let Some(speaker) = label {
+                p.speaker = speaker;
+                p.speaker_source = SpeakerSource::Manual;
+            }
+            if pending.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    Err(ApiError::bad_request("Unknown paragraph"))
+}
+
 async fn change(
     State(state): State<Arc<ConsoleState>>,
     Path(id): Path<String>,
     Json(request): Json<Request>,
-) -> ApiResult {
+) -> ApiResult<Review> {
     blocking(move || {
         let m = meeting(&state,&id)?;
         let mut r = Review::load(&m).map_err(error)?;
@@ -166,14 +215,7 @@ async fn change(
             Action::Edit { title, paragraphs, highlights } => {
                 if title.trim().is_empty() { return Err(ApiError::bad_request("Enter a meeting title")); }
                 r.title = title;
-                for edit in paragraphs {
-                    let p = r.paragraphs.iter_mut().find(|p| p.id == edit.id).ok_or_else(|| ApiError::bad_request("Unknown paragraph"))?;
-                    p.text = edit.text;
-                    if edit.confirm_speaker {
-                        p.speaker = edit.speaker.filter(|s| !s.trim().is_empty());
-                        p.speaker_source = SpeakerSource::Manual;
-                    }
-                }
+                apply_edits(&mut r, paragraphs)?;
                 if let Some(text) = highlights {
                     r.highlights.as_mut().ok_or_else(|| ApiError::bad_request("Generate highlights first"))?.text = text;
                 }
@@ -195,7 +237,7 @@ async fn change(
             }
         }
         r.save(&m).map_err(error)?;
-        Ok(Json(json!(r)))
+        Ok(Json(r))
     }).await
 }
 async fn export(State(state): State<Arc<ConsoleState>>, Path(id): Path<String>) -> ApiResult {
@@ -224,64 +266,8 @@ async fn audio(
             })
     })
     .await?;
-    let mut file = tokio::fs::File::open(path)
+    let file = tokio::fs::File::open(path)
         .await
         .map_err(ApiError::internal)?;
-    let size = file.metadata().await.map_err(ApiError::internal)?.len();
-    let mut response = Response::builder()
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_TYPE, "audio/wav")
-        .header(header::CACHE_CONTROL, "private, no-store");
-    let (start, length) = if let Some(range) = headers.get(header::RANGE) {
-        let interval = range
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("bytes="))
-            .and_then(|s| s.split_once('-'))
-            .and_then(|(from, to)| {
-                if size == 0 {
-                    return None;
-                }
-                if from.is_empty() {
-                    let n = to.parse::<u64>().ok()?;
-                    return (n > 0).then_some((size.saturating_sub(n), size - 1));
-                }
-                let start = from.parse().ok()?;
-                let end = if to.is_empty() {
-                    size - 1
-                } else {
-                    to.parse::<u64>().ok()?.min(size - 1)
-                };
-                (start <= end).then_some((start, end))
-            });
-        let Some((start, end)) = interval else {
-            return response
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
-                .body(Body::empty())
-                .map_err(ApiError::internal);
-        };
-        response = response
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
-        (start, end - start + 1)
-    } else {
-        (0, size)
-    };
-    file.seek(io::SeekFrom::Start(start))
-        .await
-        .map_err(ApiError::internal)?;
-    let stream = futures_util::stream::try_unfold((file, length), |(mut file, left)| async move {
-        if left == 0 {
-            return Ok::<_, io::Error>(None);
-        }
-        let mut buf = vec![0; left.min(65536) as usize];
-        file.read_exact(&mut buf).await?;
-        let remaining = left - buf.len() as u64;
-        Ok(Some((Bytes::from(buf), (file, remaining))))
-    });
-    response
-        .header(header::CONTENT_LENGTH, length)
-        .body(Body::from_stream(stream))
-        .map_err(ApiError::internal)
+    super::audio::serve(file, &headers, super::audio::Source::Meeting).await
 }

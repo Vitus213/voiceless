@@ -73,6 +73,85 @@ async fn request_with_token(
 }
 
 #[tokio::test]
+async fn finalized_metrics_survive_lag_and_are_not_replaced_by_silence_or_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    std::fs::write(&path, "[audio]\npause_media = false\n").unwrap();
+    let file = Arc::new(load_revision(&path, true).unwrap());
+    let (shared, _commands) = DaemonShared::new(path, root.path().into(), "quick".into(), file);
+    let mut slow = shared.events.subscribe();
+    let start = |id| {
+        shared.publish_state(
+            State::Recording,
+            id,
+            None,
+            Some(("quick", SessionPurpose::Dictation)),
+        );
+        let mut sink = DaemonEventSink {
+            shared: shared.clone(),
+            session_id: id,
+            sequence: 0,
+        };
+        sink.emit(OutputEvent::Ready).unwrap();
+        sink
+    };
+    let mut sink = start(1);
+    for _ in 0..300 {
+        sink.emit(OutputEvent::Level(0.5)).unwrap();
+    }
+    assert!(matches!(
+        slow.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ));
+    shared.publish_state(State::Stopping, 1, None, None);
+    sink.emit(OutputEvent::Transcript(
+        crate::session::TranscriptSnapshot {
+            backend: "local-offline".into(),
+            confirmed_segments: Vec::new(),
+            authoritative_text: "你好 Rust".into(),
+            partial_text: String::new(),
+            is_final: true,
+        },
+    ))
+    .unwrap();
+    let mut live = shared.events.subscribe();
+    sink.emit(OutputEvent::Finalized { injection: None })
+        .unwrap();
+    let metrics = shared
+        .status()
+        .last_session
+        .expect("metrics available at finalization");
+    assert_eq!(
+        (metrics.backend.as_str(), metrics.chars),
+        ("local-offline", 7)
+    );
+    let mut next = || serde_json::from_str::<Value>(&live.try_recv().unwrap()).unwrap();
+    let finalized = next();
+    assert_eq!(finalized["type"], "finalized");
+    let event = next();
+    assert_eq!(event["type"], "session");
+    assert_eq!(
+        event["event_sequence"],
+        finalized["event_sequence"].as_u64().unwrap() + 1
+    );
+    assert_eq!(event["chars"], 7);
+    shared.publish_state(State::Idle, 1, Some(0), None);
+    let mut silent = start(2);
+    shared.publish_state(State::Stopping, 2, None, None);
+    silent
+        .emit(OutputEvent::Phase(SessionPhase::NoSpeech))
+        .unwrap();
+    silent
+        .emit(OutputEvent::Finalized { injection: None })
+        .unwrap();
+    shared.publish_state(State::Idle, 2, Some(0), None);
+    let mut cancelled = start(3);
+    cancelled.emit(OutputEvent::Cancelled).unwrap();
+    shared.publish_state(State::Idle, 3, Some(130), None);
+    assert_eq!(json!(shared.status().last_session), json!(metrics));
+}
+
+#[tokio::test]
 async fn concurrent_dbus_and_console_starts_share_one_session() {
     let (_bus, address) = private_bus().await;
     let connect = || async {
@@ -87,7 +166,7 @@ async fn concurrent_dbus_and_console_starts_share_one_session() {
     let root = tempfile::tempdir().expect("runtime directory");
     let config_path = root.path().join("config.toml");
     std::fs::write(&config_path, "[audio]\npause_media = false\n").unwrap();
-    let config = Arc::new(crate::console::settings::load_revision(&config_path, true).unwrap());
+    let config = Arc::new(load_revision(&config_path, true).unwrap());
     let (shared, commands) = DaemonShared::new(
         config_path.clone(),
         root.path().canonicalize().unwrap(),
@@ -96,6 +175,16 @@ async fn concurrent_dbus_and_console_starts_share_one_session() {
     );
     let mut events = shared.events.subscribe();
     register_controller(&server, &shared).await.unwrap();
+    // The bus name already exists but the listener has not published its port yet.
+    let wait = Duration::from_millis(50);
+    let discover =
+        crate::desktop::runtime::ensure_console(&connection, wait, None, &shared.data_dir);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), discover)
+            .await
+            .unwrap(),
+        Err(crate::desktop::runtime::RuntimeError::Timeout(wait))
+    );
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -468,7 +557,7 @@ async fn running_daemon<R: SessionRunner + Send + 'static>(runner: R) -> Running
     let root = tempfile::tempdir().expect("runtime directory");
     let config_path = root.path().join("config.toml");
     std::fs::write(&config_path, "[audio]\npause_media = false\n").unwrap();
-    let config = Arc::new(crate::console::settings::load_revision(&config_path, true).unwrap());
+    let config = Arc::new(load_revision(&config_path, true).unwrap());
     let (shared, commands) = DaemonShared::new(
         config_path,
         root.path().canonicalize().unwrap(),
@@ -483,18 +572,26 @@ async fn running_daemon<R: SessionRunner + Send + 'static>(runner: R) -> Running
         commands,
         server,
     ));
-    let console_shared = shared.clone();
-    tokio::spawn(async move { crate::console::serve_daemon(console_shared, "127.0.0.1", 0).await });
-    let url = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(url) = shared.console_url() {
-                break url;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the console publishes its address");
+    let url = {
+        let proxy = zbus::Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE)
+            .await
+            .unwrap();
+        let args = ();
+        let pending = proxy.call::<_, _, String>("ConsoleUrl", &args);
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut pending)
+                .await
+                .is_err(),
+            "a starting console must not be reported as disabled"
+        );
+        let console = shared.clone();
+        tokio::spawn(async move { crate::console::serve_daemon(console, "127.0.0.1", 0).await });
+        tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .expect("the console publishes its address")
+            .unwrap()
+    };
     let port: u16 = url
         .trim_start_matches("http://127.0.0.1:")
         .trim_end_matches('/')
@@ -647,7 +744,7 @@ async fn a_second_runtime_does_not_take_the_bus_name() {
     let root = tempfile::tempdir().expect("runtime directory");
     let config_path = root.path().join("config.toml");
     std::fs::write(&config_path, "[audio]\npause_media = false\n").unwrap();
-    let config = Arc::new(crate::console::settings::load_revision(&config_path, true).unwrap());
+    let config = Arc::new(load_revision(&config_path, true).unwrap());
     let data_dir = root.path().canonicalize().unwrap();
     let (first, _commands) = DaemonShared::new(
         config_path.clone(),

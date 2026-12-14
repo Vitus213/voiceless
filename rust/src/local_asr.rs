@@ -145,11 +145,7 @@ impl LocalStreamingRecognizer {
         // PCM16 -> f32 in [-1, 1], as Sherpa expects; the buffer is reused
         // so the per-chunk hot path does not allocate.
         self.samples.clear();
-        self.samples.reserve(pcm.len() / 2);
-        for bytes in pcm.chunks_exact(2) {
-            let sample = i16::from_le_bytes([bytes[0], bytes[1]]);
-            self.samples.push(f32::from(sample) / f32::from(i16::MAX));
-        }
+        self.samples.extend(crate::capture::pcm_samples(pcm));
         self.stream.accept_waveform(SAMPLE_RATE, &self.samples);
         Ok(self.decode_ready())
     }

@@ -59,6 +59,7 @@
 use base64::Engine as _;
 #[cfg(target_os = "linux")]
 use futures_util::StreamExt;
+use parking_lot::{Mutex, RwLock};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
@@ -78,13 +79,8 @@ mod apply;
 mod jobs;
 mod shortcuts;
 
-use crate::console::settings::{lock_revision, needs_engine_reload, ConfigFile};
+use crate::config::store::{load_revision, lock_revision, needs_engine_reload, ConfigFile};
 pub use apply::ConfigApplyStatus;
-
-tokio::task_local! {
-    /// Passed to the offline worker when this session opens its transport.
-    pub(crate) static OFFLINE_HANDOFF: (Arc<crate::transcription_jobs::PriorityHold>, std::time::Instant);
-}
 
 /// What a successful `Gateway::toggle`, `start` or `stop` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +88,7 @@ pub enum ActivateOutcome {
     /// A new session task was spawned; the gateway is now `Recording`.
     Started,
     /// A normal stop was requested; the gateway is now `Stopping` until the
-    /// task finishes and `Gateway::poll` reaps it.
+    /// task finishes and the gateway reaps it.
     Stopping,
     /// The previous completed result was delivered again by explicit request.
     Repasted,
@@ -160,16 +156,16 @@ impl State {
 /// Single-session state machine. Not synchronized: exactly one owner (the
 /// daemon's command loop, or a test) calls into it, which is what makes
 /// "one session at a time" a local invariant rather than a locking problem.
-/// The state only returns to `Idle` through `poll`.
+/// The state only returns to `Idle` when the session is reaped.
 pub struct Gateway<R: SessionRunner> {
     runner: R,
     state: State,
     last_session_id: u64,
-    shared: Option<std::sync::Arc<DaemonShared>>,
+    shared: Option<Arc<DaemonShared>>,
     practice_until: Option<std::time::Instant>,
     /// Control channel of the running session (`None` while idle).
     control_tx: Option<mpsc::Sender<ControlCommand>>,
-    /// The spawned session task; `Some` from start until `poll` reaps it.
+    /// The spawned session task; `Some` from start until reaped.
     task: Option<tokio::task::JoinHandle<Result<i32, String>>>,
 }
 
@@ -267,7 +263,7 @@ impl<R: SessionRunner> Gateway<R> {
     /// `Stop` and moves to `Stopping`. Rejected while idle or already
     /// stopping, so the coordinator receives at most one stop and injects at
     /// most once. The send is non-blocking; a full or closed control channel
-    /// is ignored because the task is reaped by `poll` either way.
+    /// is ignored because the task is reaped by the gateway either way.
     pub fn stop(&mut self) -> Result<ActivateOutcome, String> {
         if self.state != State::Recording {
             return Err(format!("cannot stop: session is {}", self.state.name()));
@@ -276,12 +272,12 @@ impl<R: SessionRunner> Gateway<R> {
             .control_tx
             .clone()
             .ok_or_else(|| "session without a control channel".to_owned())?;
+        self.begin_stopping();
         let _ = tx.try_send(ControlCommand::Stop);
-        self.state = State::Stopping;
         Ok(ActivateOutcome::Stopping)
     }
 
-    /// Current state (what `poll` last established plus any pending
+    /// Current state (the last completed task plus any pending
     /// start/stop/cancel transition).
     pub fn state(&self) -> State {
         self.state
@@ -300,10 +296,20 @@ impl<R: SessionRunner> Gateway<R> {
         if matches!(self.state, State::Idle) {
             return;
         }
+        self.begin_stopping();
         if let Some(tx) = &self.control_tx {
             let _ = tx.send(ControlCommand::Cancel).await;
         }
-        self.state = State::Stopping;
+    }
+
+    // A worker on another thread may finalize as soon as it receives Stop.
+    fn begin_stopping(&mut self) {
+        if self.state == State::Recording {
+            self.state = State::Stopping;
+            if let Some(shared) = &self.shared {
+                shared.publish_state(self.state, self.last_session_id, None, None);
+            }
+        }
     }
 
     /// Reap a finished session, returning its exit code. Returns `None`
@@ -316,8 +322,12 @@ impl<R: SessionRunner> Gateway<R> {
         if !task.is_finished() {
             return None;
         }
-        let finished = self.task.take().expect("task present");
-        let code = match finished.await {
+        Some(self.finish().await)
+    }
+
+    // Borrow the handle across await so a competing command cannot detach it.
+    async fn finish(&mut self) -> i32 {
+        let code = match self.task.as_mut().expect("active session").await {
             Ok(Ok(code)) => code,
             Ok(Err(message)) => {
                 eprintln!("Voiceless: session failed: {message}");
@@ -332,20 +342,16 @@ impl<R: SessionRunner> Gateway<R> {
             }
             Err(_) => 1,
         };
-        self.reset();
-        Some(code)
+        self.task = None;
+        self.state = State::Idle;
+        self.control_tx = None;
+        code
     }
 
     /// Whether a session task is currently running or finishing (i.e. not
-    /// yet reaped by `poll`).
+    /// yet reaped by the gateway).
     pub fn is_active(&self) -> bool {
         self.task.is_some()
-    }
-
-    /// Back to idle with no control channel; only called by `poll`.
-    fn reset(&mut self) {
-        self.state = State::Idle;
-        self.control_tx = None;
     }
 }
 
@@ -357,7 +363,7 @@ pub struct StreamRunner {
     /// `mode` and `inject` are overridden per session.
     pub options: crate::stream::StreamOptions,
     /// Source of the warm engine and the event broadcast for each session.
-    pub shared: std::sync::Arc<DaemonShared>,
+    pub shared: Arc<DaemonShared>,
 }
 
 impl SessionRunner for StreamRunner {
@@ -439,7 +445,7 @@ impl SessionRunner for StreamRunner {
                 crate::stream::run_with_config(options, control, env, config, &default_mode);
             match hold.as_ref().filter(|_| offline_only) {
                 Some(hold) => {
-                    OFFLINE_HANDOFF
+                    crate::offline_asr::OFFLINE_HANDOFF
                         .scope((hold.clone(), deadline), session)
                         .await
                 }
@@ -594,12 +600,7 @@ impl ControllerInterface {
 
     /// Last published session state, using the same snapshot as the console.
     fn status(&self) -> String {
-        self.shared
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .state
-            .to_owned()
+        self.shared.status.lock().state.to_owned()
     }
 
     /// Suspend dictation (`true`) or resume it; replies `paused` or `resumed`.
@@ -618,8 +619,14 @@ impl ControllerInterface {
 
     /// The loopback URL of the daemon's console (`http://127.0.0.1:PORT/`),
     /// or "" when it serves none: what a desktop window opens.
-    fn console_url(&self) -> String {
-        self.shared.console_url().unwrap_or_default()
+    async fn console_url(&self) -> String {
+        // The bus name is acquired before the warm engine and HTTP listener start.
+        let mut address = self.shared.console_url.subscribe();
+        let ready = address
+            .wait_for(Option::is_some)
+            .await
+            .expect("sender held by controller");
+        ready.clone().unwrap_or_default()
     }
 
     /// One session event as a JSON line (`stream --json` schema), plus
@@ -835,7 +842,7 @@ impl HotkeyMachine {
 /// The D-Bus controller uses the daemon's command queue and snapshot.
 #[cfg(target_os = "linux")]
 struct ControllerInterface {
-    shared: std::sync::Arc<DaemonShared>,
+    shared: Arc<DaemonShared>,
 }
 
 /// Engine state reported to the console (`/api/status` `engine`).
@@ -907,8 +914,7 @@ struct PortalShortcutStatus {
 pub struct SessionMetrics {
     /// Backend that produced the session's final transcript.
     pub backend: String,
-    /// Wall-clock seconds from the `recording` to the `stopping` state
-    /// transition; includes the connect/ready time before capture starts.
+    /// Seconds from capture readiness to the stop command.
     pub audio_seconds: f64,
     /// Milliseconds from the `stopping` transition to the `finalized` event.
     pub stop_to_final_ms: u64,
@@ -932,6 +938,26 @@ pub struct SessionView {
     pub devices: Option<Box<crate::offline_asr::EngineDevices>>,
     pub output: Option<crate::output::Trace>,
     pub config_revision: String,
+    #[serde(skip)]
+    ready_at: Option<std::time::Instant>,
+    #[serde(skip)]
+    stopped_at: Option<std::time::Instant>,
+}
+
+impl SessionView {
+    fn metrics(&self) -> Option<SessionMetrics> {
+        let text = self.transcript.as_ref().filter(|text| text.is_final)?;
+        let stop = self.stopped_at?;
+        Some(SessionMetrics {
+            backend: text.backend.clone(),
+            audio_seconds: stop.duration_since(self.ready_at?).as_secs_f64(),
+            stop_to_final_ms: stop.elapsed().as_millis() as u64,
+            chars: text.authoritative_text.chars().count(),
+            ended_at: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+        })
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1000,7 +1026,7 @@ struct AppliedConfig {
 
 /// What the daemon shares with the web console: the command channel, the
 /// event broadcast, the hot-swappable warm engine, status and recent logs.
-/// All methods are synchronous, lock briefly and tolerate poisoned locks,
+/// All methods are synchronous and lock briefly,
 /// so they are safe from axum handlers and the command loop alike.
 pub struct DaemonShared {
     /// Into the command loop; the console's session and reload endpoints
@@ -1021,14 +1047,14 @@ pub struct DaemonShared {
     pub(crate) jobs: std::sync::OnceLock<Arc<crate::transcription_jobs::JobQueue>>,
     pub(crate) meetings: std::sync::OnceLock<Arc<crate::meeting_capture::MeetingService>>,
     pub(crate) transcription_resource: crate::transcription_jobs::PriorityResource,
-    applied: std::sync::RwLock<AppliedConfig>,
+    applied: RwLock<AppliedConfig>,
     hotkey_generation: AtomicU64,
-    status: std::sync::Mutex<DaemonStatus>,
-    last_final_text: parking_lot::Mutex<Option<Arc<str>>>,
+    status: Mutex<DaemonStatus>,
+    last_final_text: Mutex<Option<Arc<str>>>,
     /// Last `LOG_LINES` log lines, oldest first.
-    logs: std::sync::Mutex<std::collections::VecDeque<String>>,
-    /// Where the console listens, once the daemon serves one (`set_console_url`).
-    console_url: std::sync::Mutex<Option<String>>,
+    logs: Mutex<std::collections::VecDeque<String>>,
+    /// None while starting, then the bound URL or an empty string if unavailable.
+    console_url: tokio::sync::watch::Sender<Option<String>>,
 }
 
 /// Whether the user has set up recognition: a credential for a cloud
@@ -1046,29 +1072,29 @@ impl DaemonShared {
         data_dir: std::path::PathBuf,
         default_mode: String,
         file: Arc<ConfigFile>,
-    ) -> (std::sync::Arc<Self>, mpsc::Receiver<DaemonCommand>) {
+    ) -> (Arc<Self>, mpsc::Receiver<DaemonCommand>) {
         let (events, _) = tokio::sync::broadcast::channel(256);
         let (commands, command_rx) = mpsc::channel(8);
         let mut random = [0u8; 16];
         getrandom::getrandom(&mut random).expect("generate runtime identifier");
         let config = &file.config;
         let configured = recognition_configured(config);
-        let shared = std::sync::Arc::new(Self {
+        let shared = Arc::new(Self {
             commands,
             events,
             config_path,
             data_dir,
             started: std::time::Instant::now(),
-            applied: std::sync::RwLock::new(AppliedConfig {
+            applied: RwLock::new(AppliedConfig {
                 file: file.clone(),
                 engine: None,
             }),
             hotkey_generation: AtomicU64::new(0),
-            last_final_text: parking_lot::Mutex::new(None),
+            last_final_text: Mutex::new(None),
             jobs: std::sync::OnceLock::new(),
             meetings: std::sync::OnceLock::new(),
             transcription_resource: crate::transcription_jobs::PriorityResource::default(),
-            status: std::sync::Mutex::new(DaemonStatus {
+            status: Mutex::new(DaemonStatus {
                 runtime_id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random),
                 event_sequence: 0,
                 session: None,
@@ -1090,8 +1116,10 @@ impl DaemonShared {
                 last_session: None,
             }),
             default_mode,
-            logs: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            console_url: std::sync::Mutex::new(None),
+            logs: Mutex::new(std::collections::VecDeque::new()),
+            console_url: tokio::sync::watch::Sender::new(
+                (!config.console.enabled).then(String::new),
+            ),
         });
         (shared, command_rx)
     }
@@ -1125,8 +1153,13 @@ impl DaemonShared {
                     devices: None,
                     output: None,
                     config_revision: status.config_apply.active_revision.clone(),
+                    ready_at: None,
+                    stopped_at: None,
                 });
             } else if let Some(session) = &mut status.session {
+                if state == State::Stopping {
+                    session.stopped_at = Some(std::time::Instant::now());
+                }
                 match exit_code {
                     Some(130) => session.phase = "cancelled",
                     Some(0) if session.phase != "no-speech" => session.phase = "completed",
@@ -1172,18 +1205,14 @@ impl DaemonShared {
     }
 
     pub(crate) fn has_instance(&self, runtime_id: &str) -> bool {
-        self.status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .runtime_id
-            == runtime_id
+        self.status.lock().runtime_id == runtime_id
     }
 
     /// Print a log line, keep it for `/api/logs` and broadcast it.
     pub fn log(&self, line: impl Into<String>) {
         let line = line.into();
         println!("{line}");
-        let mut logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        let mut logs = self.logs.lock();
         if logs.len() == LOG_LINES {
             logs.pop_front();
         }
@@ -1218,56 +1247,39 @@ impl DaemonShared {
     /// The console's loopback URL, once it listens.
     pub fn console_url(&self) -> Option<String> {
         self.console_url
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .borrow()
             .clone()
+            .filter(|url| !url.is_empty())
     }
 
     /// Remember where the console was bound (`console::serve_daemon`).
     pub fn set_console_url(&self, url: String) {
-        *self
-            .console_url
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(url);
+        self.console_url.send_replace(Some(url));
     }
 
     /// Copy of the retained log lines, oldest first.
     pub fn logs(&self) -> Vec<String> {
-        let logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        let logs = self.logs.lock();
         logs.iter().cloned().collect()
     }
 
     /// The current warm engine, if one is loaded (cloud backends and failed
     /// loads give `None`; sessions then load on demand).
-    pub fn warm(&self) -> Option<std::sync::Arc<crate::engine::WarmEngine>> {
-        self.applied
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .engine
-            .clone()
+    pub fn warm(&self) -> Option<Arc<crate::engine::WarmEngine>> {
+        self.applied.read().engine.clone()
     }
 
     fn applied_config(&self) -> AppliedConfig {
-        self.applied
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.applied.read().clone()
     }
 
     pub(crate) fn active_file(&self) -> Arc<ConfigFile> {
-        self.applied
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .file
-            .clone()
+        self.applied.read().file.clone()
     }
 
     fn install_config(&self, candidate: apply::Prepared) {
         let configured = recognition_configured(&candidate.file.config);
-        let mut applied = self
-            .applied
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut applied = self.applied.write();
         let previous = std::mem::replace(
             &mut *applied,
             AppliedConfig {
@@ -1348,10 +1360,7 @@ impl DaemonShared {
 
     /// Snapshot of the status for `/api/status`.
     pub fn status(&self) -> DaemonStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.status.lock().clone()
     }
 
     fn engine_status(&self) -> EngineStatus {
@@ -1364,43 +1373,26 @@ impl DaemonShared {
 
     /// Mutate the status under its lock.
     fn update<T>(&self, change: impl FnOnce(&mut DaemonStatus) -> T) -> T {
-        change(
-            &mut self
-                .status
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        )
+        change(&mut self.status.lock())
     }
 
     /// Load the config file at `config_path` (the one the console edits).
     /// A missing file yields the defaults; an unreadable or invalid one is
     /// an error, so a reload never silently falls back to defaults.
     pub fn config(&self) -> Result<crate::config::AppConfig, String> {
-        crate::config::AppConfig::load_optional(Some(&self.config_path))
-            .or_else(|error| {
-                if self.config_path.exists() {
-                    Err(error)
-                } else {
-                    Ok(crate::config::AppConfig::default())
-                }
-            })
-            .map_err(|error| error.to_string())
+        crate::config::AppConfig::load_or_default(&self.config_path).map_err(|e| e.to_string())
     }
 }
 
 struct DaemonEventSink {
-    shared: std::sync::Arc<DaemonShared>,
+    shared: Arc<DaemonShared>,
     session_id: u64,
     sequence: u64,
 }
 
 impl EventSink for DaemonEventSink {
     fn emit(&mut self, event: OutputEvent) -> std::io::Result<()> {
-        let mut status = self
-            .shared
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut status = self.shared.status.lock();
         if status.session_id != Some(self.session_id) {
             return Ok(());
         }
@@ -1415,7 +1407,10 @@ impl EventSink for DaemonEventSink {
         }
         if let Some(session) = &mut status.session {
             match event {
-                OutputEvent::Ready if recording => session.phase = "recording",
+                OutputEvent::Ready if recording => {
+                    session.phase = "recording";
+                    session.ready_at = Some(std::time::Instant::now());
+                }
                 OutputEvent::BackendSelected(backend) => session.backend_selection = Some(backend),
                 OutputEvent::DevicesLoaded(devices) => session.devices = Some(devices),
                 OutputEvent::Output(trace) => session.output = Some(*trace),
@@ -1429,6 +1424,12 @@ impl EventSink for DaemonEventSink {
                 OutputEvent::Finalized { injection } => {
                     session.phase = "completed";
                     session.injection = injection;
+                    if let Some(metrics) = session.metrics() {
+                        let mut event = serde_json::to_value(&metrics)?;
+                        event["type"] = "session".into();
+                        status.last_session = Some(metrics);
+                        self.shared.publish_locked(&mut status, event)?;
+                    }
                 }
                 OutputEvent::Cancelled => {
                     session.phase = "cancelled";
@@ -1445,11 +1446,7 @@ impl EventSink for DaemonEventSink {
     }
 
     fn retain_final_text(&mut self, text: &str) {
-        let status = self
-            .shared
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let status = self.shared.status.lock();
         if status.session.as_ref().is_some_and(|session| {
             session.id == self.session_id && session.purpose == SessionPurpose::Dictation
         }) {
@@ -1470,13 +1467,13 @@ async fn prune_history(owner: std::sync::Weak<DaemonShared>) {
         let directory = shared.data_dir.clone();
         let config_path = shared.config_path.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let file = crate::console::settings::load_revision(&config_path, false)
-                .map_err(|e| e.to_string())?;
-            let policy = RetentionPolicy::of(&file.config.history);
             let database = directory.join("history.sqlite3");
             if !database.exists() && !directory.join("recovery").exists() {
                 return Ok(());
             }
+            let config = crate::config::AppConfig::load_or_default(&config_path)
+                .map_err(|e| e.to_string())?;
+            let policy = RetentionPolicy::of(&config.history);
             let store = crate::history::HistoryStore::open(database).map_err(|e| e.to_string())?;
             let recovery = RecoveryStore::new(directory.join("recovery"));
             let report = apply_policy(
@@ -1515,7 +1512,7 @@ pub async fn serve(options: crate::stream::StreamOptions) -> Result<(), String> 
         .clone()
         .unwrap_or_else(crate::config::default_config_path);
     let file = Arc::new(
-        crate::console::settings::load_revision(&config_path, options.config_path.is_some())
+        load_revision(&config_path, options.config_path.is_some())
             .map_err(|error| error.to_string())?,
     );
     let config = &file.config;
@@ -1568,7 +1565,6 @@ pub async fn serve(options: crate::stream::StreamOptions) -> Result<(), String> 
         )),
     }
     tokio::spawn(prune_history(Arc::downgrade(&shared)));
-    tokio::spawn(track_sessions(shared.clone()));
     #[cfg(target_os = "linux")]
     if config.console.enabled {
         let console = shared.clone();
@@ -1577,6 +1573,7 @@ pub async fn serve(options: crate::stream::StreamOptions) -> Result<(), String> 
         // and the daemon keeps serving D-Bus and the hotkey.
         tokio::spawn(async move {
             if let Err(error) = crate::console::serve_daemon(console.clone(), &host, port).await {
+                console.set_console_url(String::new());
                 console.log(format!("Voiceless: console unavailable: {error}"));
             }
         });
@@ -1722,83 +1719,10 @@ fn start_hotkey(
     Ok(vec![listener, forwarder])
 }
 
-/// Derive per-session metrics from the event stream: audio length (record
-/// to stop), stop-to-final latency and character count; published as
-/// `{"type":"session",...}` and in the status.
-///
-/// Runs for the daemon's lifetime as a broadcast subscriber. Timestamps are
-/// taken when the `state` events are observed here, not when the gateway
-/// changed state, and a lagged receiver skips events, so the numbers are
-/// indicative (what the console's live page shows), not a benchmark.
-async fn track_sessions(shared: std::sync::Arc<DaemonShared>) {
-    let mut events = shared.events.subscribe();
-    let mut recording_at: Option<std::time::Instant> = None;
-    let mut stopping_at: Option<std::time::Instant> = None;
-    let mut result = None;
-    loop {
-        let line = match events.recv().await {
-            Ok(line) => line,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        };
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        match event["type"].as_str() {
-            Some("state") => match event["state"].as_str() {
-                Some("recording") => {
-                    // Audio starts at `ready` (after connect/model load),
-                    // not at the state event; reset until it arrives.
-                    recording_at = None;
-                    stopping_at = None;
-                    result = None;
-                }
-                Some("stopping") => stopping_at = Some(std::time::Instant::now()),
-                _ => {}
-            },
-            Some("ready") => recording_at = Some(std::time::Instant::now()),
-            Some("transcript") if event["transcript"]["is_final"] == true => {
-                let transcript = &event["transcript"];
-                if let (Some(backend), Some(text)) = (
-                    transcript["backend"].as_str(),
-                    transcript["authoritative_text"].as_str(),
-                ) {
-                    result = Some((backend.to_owned(), text.chars().count()));
-                }
-            }
-            Some("finalized") => {
-                // A session that ends without passing through `stopping`
-                // (error, capture ended by itself) has no stop latency.
-                let (Some(recording), Some(stopping), Some((backend, chars))) =
-                    (recording_at, stopping_at, result.take())
-                else {
-                    continue;
-                };
-                let metrics = SessionMetrics {
-                    backend,
-                    audio_seconds: stopping.duration_since(recording).as_secs_f64(),
-                    stop_to_final_ms: stopping.elapsed().as_millis() as u64,
-                    chars,
-                    ended_at: time::OffsetDateTime::now_utc()
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .unwrap_or_default(),
-                };
-                let mut payload = serde_json::to_value(&metrics).unwrap_or_default();
-                payload["type"] = "session".into();
-                shared.update(|status| {
-                    status.last_session = Some(metrics);
-                    let _ = shared.publish_locked(status, payload);
-                });
-            }
-            _ => {}
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 async fn register_controller(
     connection: &zbus::Connection,
-    shared: &std::sync::Arc<DaemonShared>,
+    shared: &Arc<DaemonShared>,
 ) -> Result<(), String> {
     connection
         .object_server()
@@ -1829,7 +1753,7 @@ async fn register_controller(
 /// Publish each transition before replying to its caller.
 async fn serve_with_gateway<R>(
     mut gateway: Gateway<R>,
-    shared: std::sync::Arc<DaemonShared>,
+    shared: Arc<DaemonShared>,
     mut command_rx: mpsc::Receiver<DaemonCommand>,
     #[cfg(target_os = "linux")] connection: zbus::Connection,
 ) -> Result<(), String>
@@ -1873,35 +1797,7 @@ where
     // Only announce transitions once the gateway has acted.
     let mut published = State::Idle;
     loop {
-        if gateway.state() == State::Idle {
-            if let Some(candidate) = apply_queue.next(&shared).await {
-                let _writers = match lock_revision(&shared.config_path, &candidate.file.revision) {
-                    Ok(writers) => writers,
-                    Err(error) => {
-                        shared.publish_apply("failed", None, Some(error));
-                        continue;
-                    }
-                };
-                let candidate_config = &candidate.file.config;
-                if crate::hotkey::configured_keys(&config.config.hotkey)
-                    != crate::hotkey::configured_keys(&candidate_config.hotkey)
-                {
-                    let tasks = match start_hotkey(&shared, &candidate_config.hotkey, true) {
-                        Ok(tasks) => tasks,
-                        Err(error) => {
-                            shared.publish_apply("failed", None, Some(error));
-                            continue;
-                        }
-                    };
-                    for task in std::mem::replace(&mut hotkey_tasks, tasks) {
-                        task.abort();
-                    }
-                }
-                hotkey = shortcuts::Gestures::new(&candidate_config.hotkey);
-                config = candidate.file.clone();
-                shared.install_config(candidate);
-            }
-        }
+        let idle = gateway.state() == State::Idle;
         let mut response = None;
         let mut exit_code = None;
         tokio::select! {
@@ -2010,14 +1906,37 @@ where
                     session_id: gateway.session_id(),
                 })));
             },
-            // Reaping tick: the gateway only returns to idle through `poll`,
-            // and nothing wakes this loop when a session task ends on its
-            // own, so it is polled every 20 ms (bounds the idle latency).
-            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
-                if let Some(code) = gateway.poll().await {
-                    exit_code = Some(code);
-                    shared.log(format!("session finished with exit code {code}"));
+            code = gateway.finish(), if !idle => {
+                exit_code = Some(code);
+                shared.log(format!("session finished with exit code {code}"));
+            }
+            candidate = apply_queue.next(&shared), if idle && apply_queue.is_pending() => {
+                let Some(candidate) = candidate else { continue };
+                let _writers = match lock_revision(&shared.config_path, &candidate.file.revision) {
+                    Ok(writers) => writers,
+                    Err(error) => {
+                        shared.publish_apply("failed", None, Some(error));
+                        continue;
+                    }
+                };
+                let candidate_config = &candidate.file.config;
+                if crate::hotkey::configured_keys(&config.config.hotkey)
+                    != crate::hotkey::configured_keys(&candidate_config.hotkey)
+                {
+                    let tasks = match start_hotkey(&shared, &candidate_config.hotkey, true) {
+                        Ok(tasks) => tasks,
+                        Err(error) => {
+                            shared.publish_apply("failed", None, Some(error));
+                            continue;
+                        }
+                    };
+                    for task in std::mem::replace(&mut hotkey_tasks, tasks) {
+                        task.abort();
+                    }
                 }
+                hotkey = shortcuts::Gestures::new(&candidate_config.hotkey);
+                config = candidate.file.clone();
+                shared.install_config(candidate);
             }
         }
         // Publish a transition at most once per loop iteration. Side effects
@@ -2052,8 +1971,8 @@ where
                 _ => {}
             }
             published = gateway.state();
-            // Starting is published before spawning the session worker.
-            if published != State::Recording {
+            // The gateway publishes start and stop before notifying the worker.
+            if published == State::Idle {
                 shared.publish_state(published, gateway.last_session_id, exit_code, None);
             }
         }

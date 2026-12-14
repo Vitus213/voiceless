@@ -60,12 +60,12 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use flate2::Crc;
+use flate2::CrcWriter;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -118,6 +118,12 @@ pub enum RetentionError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     History(#[from] HistoryError),
+}
+
+impl From<rusqlite::Error> for RetentionError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::History(error.into())
+    }
 }
 
 /// How long text, recordings and failed sessions' recordings are kept.
@@ -412,13 +418,6 @@ struct Recording {
     created_at: String,
 }
 
-/// One file of a ZIP archive.
-struct ZipEntry {
-    name: String,
-    data: Vec<u8>,
-    modified: OffsetDateTime,
-}
-
 /// What a policy removes right now from `store` (recordings under `audio_dir`) and from `recovery`.
 pub fn preview(
     store: &HistoryStore,
@@ -479,9 +478,7 @@ pub fn apply(
         return Ok(Applied::Changed(changed()?));
     }
     let connection = store.connect()?;
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .map_err(database)?;
+    connection.execute_batch("BEGIN IMMEDIATE")?;
     let plan = plan(&connection, &snapshot.cutoffs)?;
     if text_digest(&plan.text) != snapshot.text || audio_digest(&plan.audio) != snapshot.audio {
         // Dropping the connection rolls the transaction back.
@@ -489,7 +486,7 @@ pub fn apply(
         return Ok(Applied::Changed(changed()?));
     }
     let mut report = remove_library(&connection, &snapshot.cutoffs, audio_dir)?;
-    connection.execute_batch("COMMIT").map_err(database)?;
+    connection.execute_batch("COMMIT")?;
     drop(connection);
     report.absorb(recovery.remove(&expired));
     Ok(Applied::Removed(report))
@@ -507,11 +504,9 @@ pub fn apply_policy(
     policy.check()?;
     let cutoffs = policy.cutoffs(now)?;
     let connection = store.connect()?;
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .map_err(database)?;
+    connection.execute_batch("BEGIN IMMEDIATE")?;
     let mut report = remove_library(&connection, &cutoffs, audio_dir)?;
-    connection.execute_batch("COMMIT").map_err(database)?;
+    connection.execute_batch("COMMIT")?;
     drop(connection);
     report.absorb(recovery.prune(cutoffs.recovery.as_deref(), policy.failed_audio_mb)?);
     Ok(report)
@@ -521,22 +516,17 @@ impl HistoryStore {
     /// What the library holds: rows, their characters, and the recordings still on disk.
     pub fn retention_usage(&self) -> Result<RetentionUsage, HistoryError> {
         let connection = self.connect()?;
-        let (records, characters) = connection
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(character_count), 0) FROM recognition_history",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .map_err(database)?;
+        let (records, characters) = connection.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(character_count), 0) FROM recognition_history",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
         let mut statement = connection
-            .prepare("SELECT audio_path FROM recognition_history WHERE audio_path IS NOT NULL")
-            .map_err(database)?;
-        let paths = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(database)?;
+            .prepare("SELECT audio_path FROM recognition_history WHERE audio_path IS NOT NULL")?;
+        let paths = statement.query_map([], |row| row.get::<_, String>(0))?;
         let (mut recordings, mut audio_bytes) = (0, 0);
         for path in paths {
-            if let Some(bytes) = file_bytes(&path.map_err(database)?) {
+            if let Some(bytes) = file_bytes(&path?) {
                 recordings += 1;
                 audio_bytes += bytes;
             }
@@ -563,89 +553,98 @@ impl HistoryStore {
         audio: bool,
         now: OffsetDateTime,
     ) -> Result<Exported, RetentionError> {
-        let conditions = filter.conditions()?;
-        let connection = self.connect()?;
+        let mut out = io::Cursor::new(Vec::new());
+        let (file_name, media_type) =
+            self.export_selection(filter, None, format, audio, now, &mut out)?;
+        Ok(Exported {
+            file_name,
+            media_type,
+            bytes: out.into_inner(),
+        })
+    }
+
+    pub(crate) fn export_selection(
+        &self,
+        filter: &HistoryFilter,
+        ids: Option<&[String]>,
+        format: ExportFormat,
+        audio: bool,
+        now: OffsetDateTime,
+        out: &mut (impl Write + Seek),
+    ) -> Result<(String, &'static str), RetentionError> {
+        let name = format!("voiceless-history-{}", digits(now));
+        let document =
+            |writer: &mut dyn Write| self.write_document(filter, ids, format, audio, writer);
+        if audio {
+            zip(out, format, now, document)?;
+            Ok((format!("{name}.zip"), "application/zip"))
+        } else {
+            document(out)?;
+            Ok((
+                format!("{name}.{}", format.extension()),
+                format.media_type(),
+            ))
+        }
+    }
+
+    fn write_document(
+        &self,
+        filter: &HistoryFilter,
+        ids: Option<&[String]>,
+        format: ExportFormat,
+        audio: bool,
+        out: &mut dyn Write,
+    ) -> Result<Vec<Recording>, RetentionError> {
         let mut values = Vec::new();
-        let clause = conditions_sql(&conditions, None, &mut values);
+        let mut clause = conditions_sql(&filter.conditions()?, None, &mut values);
+        if let Some(ids) = ids {
+            clause.push_str(if clause.is_empty() {
+                " WHERE "
+            } else {
+                " AND "
+            });
+            clause.push_str("id IN (SELECT value FROM json_each(?))");
+            values.push(serde_json::to_string(ids).map_err(io::Error::other)?.into());
+        }
+        let connection = self.connect()?;
         let sql = format!(
             "SELECT {COLUMNS} FROM recognition_history{clause} ORDER BY created_at DESC, id DESC"
         );
-        let mut statement = connection.prepare(&sql).map_err(database)?;
-        let rows = statement
-            .query_map(rusqlite::params_from_iter(values), record_from_row)
-            .map_err(database)?;
-        let mut document = Vec::new();
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(values), record_from_row)?;
+        let mut document = io::BufWriter::new(out);
         match format {
             ExportFormat::Text => {}
-            ExportFormat::Markdown => document.extend_from_slice(b"# Voiceless history\n\n"),
-            ExportFormat::Csv => document.extend_from_slice(CSV_HEADER.as_bytes()),
-            ExportFormat::Json => document.push(b'['),
+            ExportFormat::Markdown => document.write_all(b"# Voiceless history\n\n")?,
+            ExportFormat::Csv => document.write_all(CSV_HEADER.as_bytes())?,
+            ExportFormat::Json => document.write_all(b"[")?,
         }
         let mut recordings = Vec::new();
-        let mut exported = 0_i64;
-        for row in rows {
-            let record = row.map_err(database)?;
-            let index = exported + 1;
-            let recording = if audio {
-                record
-                    .audio_path
-                    .as_deref()
-                    .filter(|path| Path::new(path).is_file())
-                    .map(|path| Recording {
-                        name: match compact(&record.created_at) {
-                            Some(stamp) => format!("audio/{index:04}-{stamp}.wav"),
-                            None => format!("audio/{index:04}.wav"),
-                        },
-                        path: path.to_owned(),
-                        created_at: record.created_at.clone(),
-                    })
-            } else {
-                None
-            };
-            let file = recording.as_ref().map(|recording| recording.name.as_str());
-            write_record(&mut document, &record, format, file, index == 1)
-                .map_err(RetentionError::Io)?;
-            if let Some(recording) = recording {
-                recordings.push(recording);
+        for (i, row) in rows.enumerate() {
+            let record = row?;
+            let index = i + 1;
+            let file = record
+                .audio_path
+                .as_deref()
+                .filter(|path| audio && Path::new(path).is_file())
+                .map(|_| match compact(&record.created_at) {
+                    Some(stamp) => format!("audio/{index:04}-{stamp}.wav"),
+                    None => format!("audio/{index:04}.wav"),
+                });
+            write_record(&mut document, &record, format, file.as_deref(), i == 0)?;
+            if let (Some(name), Some(path)) = (file, record.audio_path) {
+                recordings.push(Recording {
+                    name,
+                    path,
+                    created_at: record.created_at,
+                });
             }
-            exported = index;
         }
         if format == ExportFormat::Json {
-            document.extend_from_slice(b"]\n");
+            document.write_all(b"]\n")?;
         }
-        let name = format!("voiceless-history-{}", digits(now));
-        if !audio {
-            return Ok(Exported {
-                file_name: format!("{name}.{}", format.extension()),
-                media_type: format.media_type(),
-                bytes: document,
-            });
-        }
-        let mut total = document.len() as u64;
-        for recording in &recordings {
-            total += file_bytes(&recording.path).unwrap_or(0);
-        }
-        if total > MAX_EXPORT_BYTES {
-            return Err(RetentionError::TooLarge { total });
-        }
-        let mut entries = vec![ZipEntry {
-            name: format!("history.{}", format.extension()),
-            data: document,
-            modified: now,
-        }];
-        for recording in recordings {
-            let modified = OffsetDateTime::parse(&recording.created_at, &Rfc3339).unwrap_or(now);
-            entries.push(ZipEntry {
-                name: recording.name,
-                data: fs::read(&recording.path)?,
-                modified,
-            });
-        }
-        Ok(Exported {
-            file_name: format!("{name}.zip"),
-            media_type: "application/zip",
-            bytes: zip(&entries),
-        })
+        document.flush()?;
+        Ok(recordings)
     }
 }
 
@@ -682,60 +681,51 @@ fn expiring_rows(
     where_clause: &str,
     values: impl rusqlite::Params,
 ) -> Result<Vec<ExpiringRow>, HistoryError> {
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT id, created_at, character_count, audio_path
+    let mut statement = connection.prepare(&format!(
+        "SELECT id, created_at, character_count, audio_path
              FROM recognition_history WHERE {where_clause} ORDER BY created_at, id"
-        ))
-        .map_err(database)?;
-    let rows = statement
-        .query_map(values, |row| {
-            Ok(ExpiringRow {
-                id: row.get(0)?,
-                created_at: row.get(1)?,
-                characters: row.get(2)?,
-                audio_path: row.get(3)?,
-            })
+    ))?;
+    let rows = statement.query_map(values, |row| {
+        Ok(ExpiringRow {
+            id: row.get(0)?,
+            created_at: row.get(1)?,
+            characters: row.get(2)?,
+            audio_path: row.get(3)?,
         })
-        .map_err(database)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(database)
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(HistoryError::from)
 }
 
 /// The text of the newest [`SAMPLES`] rows before `cutoff`, newest first.
 fn samples(connection: &Connection, cutoff: &str) -> Result<Vec<ExpiringSample>, HistoryError> {
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT id, created_at, final_text FROM recognition_history
+    let mut statement = connection.prepare(&format!(
+        "SELECT id, created_at, final_text FROM recognition_history
              WHERE created_at < ?1 AND created_at GLOB {STAMPED}
              ORDER BY created_at DESC, id DESC LIMIT ?2"
-        ))
-        .map_err(database)?;
-    let rows = statement
-        .query_map(params![whole_second(cutoff), SAMPLES], |row| {
-            Ok(ExpiringSample {
-                id: row.get(0)?,
-                created_at: row.get(1)?,
-                text: row.get(2)?,
-            })
+    ))?;
+    let rows = statement.query_map(params![whole_second(cutoff), SAMPLES], |row| {
+        Ok(ExpiringSample {
+            id: row.get(0)?,
+            created_at: row.get(1)?,
+            text: row.get(2)?,
         })
-        .map_err(database)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(database)
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(HistoryError::from)
 }
 
 /// Every recording path a row stores and the rows that store it.
 fn reference_counts(connection: &Connection) -> Result<HashMap<String, i64>, HistoryError> {
-    let mut statement = connection
-        .prepare(
-            "SELECT audio_path, COUNT(*) FROM recognition_history
+    let mut statement = connection.prepare(
+        "SELECT audio_path, COUNT(*) FROM recognition_history
              WHERE audio_path IS NOT NULL GROUP BY audio_path",
-        )
-        .map_err(database)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
-        .map_err(database)?;
-    rows.collect::<Result<HashMap<_, _>, _>>().map_err(database)
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    rows.collect::<Result<HashMap<_, _>, _>>()
+        .map_err(HistoryError::from)
 }
 
 /// How many of `rows` store each recording path.
@@ -843,15 +833,13 @@ fn remove_library(
     }
     for chunk in plan.text.chunks(DELETE_CHUNK) {
         let ids: Vec<String> = chunk.iter().map(|row| row.id.clone()).collect();
-        connection
-            .execute(
-                &format!(
-                    "DELETE FROM recognition_history WHERE id IN ({})",
-                    placeholders(ids.len())
-                ),
-                rusqlite::params_from_iter(&ids),
-            )
-            .map_err(database)?;
+        connection.execute(
+            &format!(
+                "DELETE FROM recognition_history WHERE id IN ({})",
+                placeholders(ids.len())
+            ),
+            rusqlite::params_from_iter(&ids),
+        )?;
         report.records += ids.len() as i64;
     }
     // Counted again now that the deleted rows no longer reference theirs.
@@ -868,12 +856,10 @@ fn remove_library(
         }
         report.uncouple(outcome);
         // Every row that stores this path is in the selection.
-        connection
-            .execute(
-                "UPDATE recognition_history SET audio_path = NULL WHERE audio_path = ?1",
-                params![path],
-            )
-            .map_err(database)?;
+        connection.execute(
+            "UPDATE recognition_history SET audio_path = NULL WHERE audio_path = ?1",
+            params![path],
+        )?;
     }
     Ok(report)
 }
@@ -977,10 +963,6 @@ fn file_bytes(path: &str) -> Option<u64> {
     fs::metadata(path).ok().map(|metadata| metadata.len())
 }
 
-fn database(error: rusqlite::Error) -> HistoryError {
-    HistoryError::Database(error.to_string())
-}
-
 /// One record of the document: `file` names its recording in the archive,
 /// when it has one there; `first` opens whatever the format starts with.
 fn write_record<W: Write>(
@@ -1072,73 +1054,92 @@ fn digits(time: OffsetDateTime) -> String {
     )
 }
 
-/// A ZIP archive of `entries`, each stored as it is: recordings are PCM
-/// and barely compress. Every name is ASCII and every entry below 4 GiB,
-/// so no extension is needed.
-fn zip(entries: &[ZipEntry]) -> Vec<u8> {
-    let mut out = Vec::new();
+/// Write stored ZIP entries once. Seek back to fill in the local header so
+/// readers can use the sizes and CRC without scanning for a data descriptor.
+fn zip(
+    out: &mut (impl Write + Seek),
+    format: ExportFormat,
+    now: OffsetDateTime,
+    document: impl FnOnce(&mut dyn Write) -> Result<Vec<Recording>, RetentionError>,
+) -> Result<(), RetentionError> {
     let mut directory = Vec::new();
-    for entry in entries {
-        let mut crc = Crc::new();
-        crc.update(&entry.data);
-        let (crc, size, name) = (crc.sum(), entry.data.len() as u32, entry.name.len() as u16);
-        let offset = out.len() as u32;
-        let (date, time) = dos(entry.modified);
-        // Local file header.
-        put32(&mut out, 0x0403_4b50);
-        put16(&mut out, 20);
-        put16(&mut out, 0);
-        put16(&mut out, 0);
-        put16(&mut out, time);
-        put16(&mut out, date);
-        put32(&mut out, crc);
-        put32(&mut out, size);
-        put32(&mut out, size);
-        put16(&mut out, name);
-        put16(&mut out, 0);
-        out.extend_from_slice(entry.name.as_bytes());
-        out.extend_from_slice(&entry.data);
-        // Central directory header.
-        put32(&mut directory, 0x0201_4b50);
-        put16(&mut directory, 0x031e);
-        put16(&mut directory, 20);
-        put16(&mut directory, 0);
-        put16(&mut directory, 0);
-        put16(&mut directory, time);
-        put16(&mut directory, date);
-        put32(&mut directory, crc);
-        put32(&mut directory, size);
-        put32(&mut directory, size);
-        put16(&mut directory, name);
-        put16(&mut directory, 0);
-        put16(&mut directory, 0);
-        put16(&mut directory, 0);
-        put16(&mut directory, 0);
-        // A regular file its owner reads and writes.
-        put32(&mut directory, 0o100_600 << 16);
-        put32(&mut directory, offset);
-        directory.extend_from_slice(entry.name.as_bytes());
+    let (recordings, mut total) = zip_entry(
+        out,
+        &mut directory,
+        &format!("history.{}", format.extension()),
+        now,
+        document,
+    )?;
+    let count = u16::try_from(recordings.len() + 1)
+        .map_err(|_| RetentionError::Policy("too many recordings for one ZIP archive".into()))?;
+    let expected = recordings.iter().fold(total, |n, r| {
+        n.saturating_add(file_bytes(&r.path).unwrap_or(0))
+    });
+    if expected > MAX_EXPORT_BYTES {
+        return Err(RetentionError::TooLarge { total: expected });
     }
-    let (start, length) = (out.len() as u32, directory.len() as u32);
-    out.extend_from_slice(&directory);
-    // End of the central directory.
-    put32(&mut out, 0x0605_4b50);
-    put16(&mut out, 0);
-    put16(&mut out, 0);
-    put16(&mut out, entries.len() as u16);
-    put16(&mut out, entries.len() as u16);
-    put32(&mut out, length);
-    put32(&mut out, start);
-    put16(&mut out, 0);
-    out
+    for recording in recordings {
+        let modified = OffsetDateTime::parse(&recording.created_at, &Rfc3339).unwrap_or(now);
+        zip_entry(out, &mut directory, &recording.name, modified, |writer| {
+            // Enforce the limit even if a file grew after the metadata check.
+            let mut file = File::open(recording.path)?.take(MAX_EXPORT_BYTES - total + 1);
+            total += io::copy(&mut file, writer)?;
+            if total > MAX_EXPORT_BYTES {
+                return Err(RetentionError::TooLarge { total });
+            }
+            Ok(())
+        })?;
+    }
+    let start = out.stream_position()? as u32;
+    out.write_all(&directory)?;
+    out.write_all(b"PK\x05\x06")?;
+    for field in [0, 0, count, count] {
+        out.write_all(&field.to_le_bytes())?;
+    }
+    out.write_all(&(directory.len() as u32).to_le_bytes())?;
+    out.write_all(&start.to_le_bytes())?;
+    out.write_all(&[0; 2])?;
+    Ok(())
 }
 
-fn put16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn zip_entry<T>(
+    out: &mut (impl Write + Seek),
+    directory: &mut Vec<u8>,
+    name: &str,
+    modified: OffsetDateTime,
+    write: impl FnOnce(&mut dyn Write) -> Result<T, RetentionError>,
+) -> Result<(T, u64), RetentionError> {
+    let offset = out.stream_position()?;
+    let start = out.seek(SeekFrom::Current(30 + name.len() as i64))?;
+    let mut writer = CrcWriter::new(&mut *out);
+    let result = write(&mut writer)?;
+    let crc = writer.crc().sum();
+    let end = out.stream_position()?;
+    let size = end - start;
+    if size > MAX_EXPORT_BYTES {
+        return Err(RetentionError::TooLarge { total: size });
+    }
+    let (date, time) = dos(modified);
+    directory.extend_from_slice(b"PK\x01\x02\x1e\x03");
+    let shared = directory.len();
+    for field in [20, 0, 0, time, date] {
+        directory.extend_from_slice(&field.to_le_bytes());
+    }
+    for field in [crc, size as u32, size as u32] {
+        directory.extend_from_slice(&field.to_le_bytes());
+    }
+    directory.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    directory.extend_from_slice(&[0; 2]);
+    out.seek(SeekFrom::Start(offset))?;
+    out.write_all(b"PK\x03\x04")?;
+    out.write_all(&directory[shared..])?;
+    out.write_all(name.as_bytes())?;
+    out.seek(SeekFrom::Start(end))?;
+    directory.extend_from_slice(&[0; 6]); // comment length, disk, internal attributes
+    directory.extend_from_slice(&(0o100_600u32 << 16).to_le_bytes());
+    directory.extend_from_slice(&(offset as u32).to_le_bytes());
+    directory.extend_from_slice(name.as_bytes());
+    Ok((result, size))
 }
 
 /// The DOS date and time of `time`, clamped to what a ZIP can hold (1980 to 2107).

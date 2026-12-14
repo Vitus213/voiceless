@@ -47,14 +47,22 @@ pub(super) async fn list(State(state): State<Arc<ConsoleState>>) -> ApiResult {
     })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct SegmentRange {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
 pub(super) async fn get(
     State(state): State<Arc<ConsoleState>>,
     Path(id): Path<String>,
-) -> ApiResult {
-    let view = queue(&state)?.get(&id).map_err(queue_error)?;
-    serde_json::to_value(view)
+    Query(range): Query<SegmentRange>,
+) -> ApiResult<crate::transcription_jobs::JobView> {
+    queue(&state)?
+        .get_segments(&id, range.offset, range.limit.unwrap_or(usize::MAX))
         .map(Json)
-        .map_err(ApiError::internal)
+        .map_err(queue_error)
 }
 
 #[derive(Deserialize)]

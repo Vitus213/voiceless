@@ -20,7 +20,7 @@
 //! from the header. All durations the queue reports are these counts.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read};
 use std::mem::size_of;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
@@ -181,7 +181,7 @@ pub(crate) fn detect(path: &Path) -> Result<Option<MediaDecoder>, MediaError> {
         return Ok(None);
     }
     // Decided by content, not by the file name: a renamed file still decodes.
-    let wav = read == header.len() && &header[..4] == b"RIFF" && &header[8..12] == b"WAVE";
+    let wav = read == header.len() && crate::wav::is_wave(&header);
     Ok(Some(if wav {
         MediaDecoder::Wav
     } else {
@@ -235,10 +235,7 @@ pub(crate) fn open_stream(
 }
 
 fn wav_media(path: &Path) -> Result<Media, MediaError> {
-    let file = File::open(path).map_err(MediaError::Read)?;
-    let file_len = file.metadata().map_err(MediaError::Read)?.len();
-    let mut reader = BufReader::new(file);
-    let header = WavHeader::read(&mut reader, file_len)?;
+    let (header, _) = WavHeader::open(File::open(path)?)?;
     let frames = header.data_bytes / header.frame_bytes;
     let rate = u128::from(header.rate);
     let duration_samples = ((frames as u128 * u128::from(SAMPLE_RATE) + rate / 2) / rate) as u64;
@@ -346,109 +343,97 @@ struct WavHeader {
     rate: u32,
     /// Bytes of one sample of every channel.
     frame_bytes: u64,
-    data_offset: u64,
     data_bytes: u64,
 }
 
 impl WavHeader {
-    /// Walk the chunk list of a RIFF/WAVE file of `file_len` bytes up to
-    /// its `data` chunk. Extra chunks (`LIST`, `fact`) are skipped.
-    fn read(reader: &mut (impl BufRead + Seek), file_len: u64) -> Result<Self, MediaError> {
-        let damaged = |detail: String| MediaError::Damaged {
+    fn open(file: File) -> Result<(Self, BufReader<File>), MediaError> {
+        use crate::wav::Error;
+        let len = file.metadata()?.len();
+        let mut reader = BufReader::new(file);
+        let damaged = |detail: &str| MediaError::Damaged {
             seconds: 0.0,
             detail: format!("the WAV file is invalid: {detail}"),
         };
-        let io_error = |error: io::Error| {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                damaged("the file ends before its chunks are complete".to_owned())
-            } else {
-                MediaError::Read(error)
+        let h = crate::wav::read(&mut reader, len).map_err(|error| match error {
+            Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                damaged("the file ends before its chunks are complete")
             }
+            Error::Io(e) => MediaError::Read(e),
+            Error::NotWave => damaged("it does not start with RIFF and WAVE"),
+            Error::ShortFormat => damaged("the fmt chunk is shorter than 16 bytes"),
+            Error::MissingFormat => damaged("the data chunk comes before the fmt chunk"),
+            Error::MissingData => damaged("it has no data chunk"),
+        })?;
+        let tag = h.subformat.unwrap_or(h.tag);
+        let format = SampleFormat::of(tag, h.bits).ok_or_else(|| {
+            MediaError::Unsupported(format!(
+                "the WAV file holds compressed audio (format {tag}, {}-bit)",
+                h.bits
+            ))
+        })?;
+        if h.channels == 0 || h.rate == 0 {
+            return Err(damaged("the fmt chunk names no channel or no sample rate"));
+        }
+        // Streaming writers and DashScope TTS use known placeholder sizes.
+        let data_bytes = match (h.riff_size, h.declared) {
+            (_, 0 | 0xffff_ffff) => h.available,
+            (0x7fff_ffbf, 0x7fff_ff9b) => h.declared.min(h.available),
+            _ => h.declared,
         };
-        let mut riff = [0_u8; 12];
-        reader.read_exact(&mut riff).map_err(io_error)?;
-        if &riff[..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
-            return Err(damaged("it does not start with RIFF and WAVE".to_owned()));
+        let frame_bytes = u64::from(h.channels) * format.bytes();
+        if data_bytes > h.available || data_bytes % frame_bytes != 0 {
+            return Err(damaged(
+                "the data chunk ends before its PCM frames are complete",
+            ));
         }
-        let riff_size = u32::from_le_bytes(riff[4..8].try_into().unwrap());
-        // RIFF tag, channels, sample rate and bits per sample of the fmt chunk.
-        let mut fmt: Option<(u16, u16, u32, u16)> = None;
-        let mut offset = 12_u64;
-        loop {
-            reader
-                .seek(SeekFrom::Start(offset))
-                .map_err(MediaError::Read)?;
-            let mut chunk = [0_u8; 8];
-            reader.read_exact(&mut chunk).map_err(io_error)?;
-            let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
-            let body = offset + 8;
-            match &chunk[..4] {
-                b"fmt " => {
-                    if size < 16 {
-                        return Err(damaged("the fmt chunk is shorter than 16 bytes".to_owned()));
-                    }
-                    // WAVE_FORMAT_EXTENSIBLE carries its details up to byte 40.
-                    let length = size.min(40) as usize;
-                    let mut fields = [0_u8; 40];
-                    reader.read_exact(&mut fields[..length]).map_err(io_error)?;
-                    let mut tag = u16::from_le_bytes([fields[0], fields[1]]);
-                    // Its subformat GUID starts with the tag it stands for.
-                    if tag == 0xFFFE && length >= 26 {
-                        tag = u16::from_le_bytes([fields[24], fields[25]]);
-                    }
-                    fmt = Some((
-                        tag,
-                        u16::from_le_bytes([fields[2], fields[3]]),
-                        u32::from_le_bytes([fields[4], fields[5], fields[6], fields[7]]),
-                        u16::from_le_bytes([fields[14], fields[15]]),
-                    ));
-                }
-                b"data" => {
-                    let (tag, channels, rate, bits) = fmt.ok_or_else(|| {
-                        damaged("the data chunk comes before the fmt chunk".to_owned())
-                    })?;
-                    let format = SampleFormat::of(tag, bits).ok_or_else(|| {
-                        MediaError::Unsupported(format!(
-                            "the WAV file holds compressed audio (format {tag}, {bits}-bit)"
-                        ))
-                    })?;
-                    if channels == 0 || rate == 0 {
-                        return Err(damaged(
-                            "the fmt chunk names no channel or no sample rate".to_owned(),
-                        ));
-                    }
-                    let available = file_len.saturating_sub(body);
-                    // Some streaming encoders leave data length unspecified.
-                    // DashScope TTS uses the same two placeholder lengths together.
-                    let data_bytes = match (riff_size, size) {
-                        (_, 0 | 0xffff_ffff) => available,
-                        (0x7fff_ffbf, 0x7fff_ff9b) if size > available => available,
-                        _ => size,
-                    };
-                    let frame_bytes = u64::from(channels) * format.bytes();
-                    if data_bytes > available || data_bytes % frame_bytes != 0 {
-                        return Err(damaged(
-                            "the data chunk ends before its PCM frames are complete".to_owned(),
-                        ));
-                    }
-                    return Ok(Self {
-                        format,
-                        channels,
-                        rate,
-                        frame_bytes,
-                        data_offset: body,
-                        data_bytes,
-                    });
-                }
-                _ => {}
-            }
-            // Chunks are padded to an even size.
-            offset = body + size + (size & 1);
-            if offset >= file_len {
-                return Err(damaged("it has no data chunk".to_owned()));
-            }
-        }
+        Ok((
+            Self {
+                format,
+                channels: h.channels,
+                rate: h.rate,
+                frame_bytes,
+                data_bytes,
+            },
+            reader,
+        ))
     }
+}
+
+/// Summarize a retained mono PCM16 recording without resampling or retaining audio.
+pub(crate) fn waveform(
+    file: File,
+    buckets: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<(f32, f32)>, MediaError> {
+    let (header, mut reader) = WavHeader::open(file)?;
+    if header.channels != 1 || header.format != SampleFormat::Pcm16 {
+        return Err(MediaError::Unsupported("expected mono PCM16".into()));
+    }
+    let samples = header.data_bytes / 2;
+    let buckets = buckets.min(samples);
+    let mut peaks = Vec::with_capacity(buckets as usize);
+    let mut buffer = [0; 16 * 1024];
+    let mut consumed = 0;
+    for bucket in 1..=buckets {
+        let end = bucket * samples / buckets * 2;
+        let (mut low, mut high) = (0, 0);
+        while consumed < end {
+            if cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
+            let count = (end - consumed).min(buffer.len() as u64) as usize;
+            reader.read_exact(&mut buffer[..count])?;
+            for pair in buffer[..count].chunks_exact(2) {
+                let value = i16::from_le_bytes([pair[0], pair[1]]);
+                low = low.min(value);
+                high = high.max(value);
+            }
+            consumed += count as u64;
+        }
+        peaks.push((f32::from(low) / 32768., f32::from(high) / 32768.));
+    }
+    Ok(peaks)
 }
 
 /// An uncompressed WAV read block by block. Channels are mixed to mono
@@ -465,24 +450,22 @@ pub(crate) struct WavSource {
     mono: Vec<f32>,
     /// Decoded samples not handed out yet.
     ready: Vec<f32>,
+    position: usize,
     flushed: bool,
 }
 
 impl WavSource {
     pub(crate) fn open(path: &Path, skip: u64) -> Result<Self, MediaError> {
-        let file = File::open(path).map_err(MediaError::Read)?;
-        let file_len = file.metadata().map_err(MediaError::Read)?.len();
-        let mut reader = BufReader::new(file);
-        let header = WavHeader::read(&mut reader, file_len)?;
+        let (header, mut reader) = WavHeader::open(File::open(path)?)?;
         // A resumed run starts at a 16 kHz sample: in the file that is the
         // frame of the original rate that contains it.
         let frames = header.data_bytes / header.frame_bytes;
         let skip_frames = ((skip as u128 * u128::from(header.rate)) / u128::from(SAMPLE_RATE))
             .min(frames as u128) as u64;
         let skipped = skip_frames * header.frame_bytes;
-        reader
-            .seek(SeekFrom::Start(header.data_offset + skipped))
-            .map_err(MediaError::Read)?;
+        if skipped > 0 {
+            reader.seek_relative(skipped as i64)?;
+        }
         let resampler = if header.rate == SAMPLE_RATE {
             None
         } else {
@@ -506,6 +489,7 @@ impl WavSource {
             raw: vec![0_u8; (RAW_BLOCK_BYTES / frame).max(1) * frame],
             mono: Vec::new(),
             ready: Vec::new(),
+            position: 0,
             flushed: false,
         })
     }
@@ -524,19 +508,21 @@ impl WavSource {
         }
         self.remaining -= got as u64;
         let channels = usize::from(self.header.channels);
-        self.mono.clear();
+        let mono = if self.resampler.is_some() {
+            &mut self.mono
+        } else {
+            &mut self.ready
+        };
+        mono.clear();
         for samples in self.raw[..got].chunks_exact(frame) {
             let mut mixed = 0.0_f32;
             for sample in samples.chunks_exact(frame / channels) {
                 mixed += self.header.format.sample(sample);
             }
-            self.mono.push(mixed / channels as f32);
+            mono.push(mixed / channels as f32);
         }
-        match &self.resampler {
-            Some(resampler) => self
-                .ready
-                .extend_from_slice(&resampler.resample(&self.mono, false)),
-            None => self.ready.extend_from_slice(&self.mono),
+        if let Some(resampler) = &self.resampler {
+            self.ready = resampler.resample(&self.mono, false);
         }
         Ok(())
     }
@@ -544,21 +530,22 @@ impl WavSource {
 
 impl PcmSource for WavSource {
     fn read(&mut self, out: &mut [f32]) -> Result<usize, MediaError> {
-        while self.ready.is_empty() && !self.flushed {
+        while self.position == self.ready.len() && !self.flushed {
+            self.position = 0;
+            self.ready.clear();
             if self.remaining == 0 {
-                // End of the data: let the resampler produce what it still holds.
                 self.flushed = true;
                 if let Some(resampler) = &self.resampler {
-                    let tail = resampler.resample(&[], true);
-                    self.ready.extend_from_slice(&tail);
+                    self.ready = resampler.resample(&[], true);
                 }
             } else {
                 self.fill()?;
             }
         }
-        let count = self.ready.len().min(out.len());
-        out[..count].copy_from_slice(&self.ready[..count]);
-        self.ready.drain(..count);
+        let remaining = &self.ready[self.position..];
+        let count = remaining.len().min(out.len());
+        out[..count].copy_from_slice(&remaining[..count]);
+        self.position += count;
         Ok(count)
     }
 }

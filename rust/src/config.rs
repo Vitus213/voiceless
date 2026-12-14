@@ -41,12 +41,15 @@
 //! biasing and phonetic correction: `AppConfig::local_engine` and
 //! `AppConfig::doubao_engine` merge it into the engine-specific lists.
 
+use crate::text::vocabulary::merge_hotwords;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use thiserror::Error;
+
+pub(crate) mod store;
 
 // Defaults the README key reference repeats; keep both in sync.
 const DEFAULT_REALTIME_ENDPOINT: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
@@ -478,16 +481,6 @@ impl AppConfig {
     }
 }
 
-/// Append the entries of `extra` that `target` lacks, keeping order and
-/// never duplicating a word the engine already biases.
-fn merge_hotwords(target: &mut Vec<String>, extra: &[String]) {
-    for word in extra {
-        if !target.contains(word) {
-            target.push(word.clone());
-        }
-    }
-}
-
 impl LocalConfig {
     /// True for ids the offline module classifies as GGUF (`-gguf` suffix);
     /// an unknown id counts as non-GGUF here and fails `validate` later.
@@ -500,6 +493,8 @@ impl LocalConfig {
 
     /// Prepare a file job or history request using the selected model's device and segment limits.
     pub(crate) fn select_file_model(&mut self, model: &str) {
+        self.fast_preview = false;
+        self.denoise = false;
         if self.model != model {
             model.clone_into(&mut self.model);
         }
@@ -526,10 +521,14 @@ impl LocalConfig {
     /// `cuda` in CUDA builds, `auto` in Vulkan builds and `cpu` otherwise.
     /// Sherpa-ONNX defaults to `cpu`.
     pub fn device(&self) -> String {
+        self.device_name().to_owned()
+    }
+
+    pub(crate) fn device_name(&self) -> &str {
         if let Some(provider) = &self.provider {
-            return provider.clone();
+            return provider;
         }
-        let default = if !self.is_gguf() {
+        if !self.is_gguf() {
             "cpu"
         } else if cfg!(feature = "cuda") {
             "cuda"
@@ -537,8 +536,7 @@ impl LocalConfig {
             "auto"
         } else {
             "cpu"
-        };
-        default.to_owned()
+        }
     }
 
     /// The configured segment cap in seconds, or the model family's default
@@ -815,6 +813,16 @@ impl AppConfig {
         Self::from_toml(&read_private_text(path)?)
     }
 
+    /// Only a missing file may fall back to the defaults.
+    pub(crate) fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        match Self::load(path) {
+            Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
+            result => result,
+        }
+    }
+
     /// Cross-field checks after deserialization. The first failure wins and
     /// becomes `ConfigError::Invalid` naming the offending `section.key`:
     ///
@@ -977,9 +985,8 @@ fn parse_error_detail(input: &str, reason: &str, offset: Option<usize>) -> Strin
     }
 }
 
-/// Read the bytes and check permissions on the same open file. The console
-/// uses these exact bytes for both its revision and the parsed config.
-pub(crate) fn read_private_text(path: &Path) -> Result<String, ConfigError> {
+/// Check permissions on the same open file used for parsing and revisions.
+fn read_private_text(path: &Path) -> Result<String, ConfigError> {
     let mut file = fs::File::open(path)?;
     let mut input = String::new();
     file.read_to_string(&mut input)?;
@@ -1010,9 +1017,12 @@ fn contains_credentials(text: &str) -> bool {
         })
 }
 
-/// Apply a JSON settings patch with the console's locked, validated writer.
+/// Apply a JSON settings patch through the shared, locked writer.
 pub fn patch(path: &Path, body: &serde_json::Value) -> Result<(), String> {
-    crate::console::settings::patch_cli(path, body)
+    store::STORE
+        .save(path, body)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Path to the Voiceless configuration in the current user's settings directory.
@@ -1023,9 +1033,5 @@ pub fn default_config_path() -> PathBuf {
 /// Load the Voiceless XDG config file when present, otherwise defaults.
 /// Missing default files are valid. Unreadable or invalid files are errors.
 pub fn load_default_config() -> Result<AppConfig, ConfigError> {
-    let path = default_config_path();
-    if !path.exists() {
-        return Ok(AppConfig::default());
-    }
-    AppConfig::load(&path)
+    AppConfig::load_or_default(&default_config_path())
 }

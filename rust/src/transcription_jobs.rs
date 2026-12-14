@@ -17,7 +17,7 @@ pub use job::{
 pub use media::{
     media_support, Ffmpeg, MediaDecoder, MediaSupport, QueueOptions, FFMPEG_FORMATS, NATIVE_FORMATS,
 };
-pub(crate) use media::{PcmSource, WavSource};
+pub(crate) use media::{waveform, PcmSource, WavSource};
 pub use queue::{Claim, ImportRequest, ImportSource, JobLease, JobQueue, QueueError, Workers};
 pub use recognize::{Recognition, RuntimeRecognition, SegmentRecognizer};
 pub use resource::{PriorityHold, PriorityResource, SharedResource};

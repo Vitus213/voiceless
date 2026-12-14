@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -83,12 +84,7 @@ pub(crate) fn effective<'a>(
                 rules: config.rules.clone(),
                 scopes: Vec::new(),
             });
-            combine(
-                &mut text.hotwords,
-                &scope.terms.hotwords,
-                String::as_str,
-                None,
-            );
+            merge_hotwords(&mut text.hotwords, &scope.terms.hotwords);
             combine(
                 &mut text.replacements,
                 &scope.terms.replacements,
@@ -160,10 +156,12 @@ impl Terms {
         if incoming.hotwords.len() + incoming.replacements.len() + incoming.rules.len() > 1024 {
             return Err("import at most 1024 vocabulary entries at a time".to_owned());
         }
-        incoming
-            .hotwords
-            .iter_mut()
-            .for_each(|word| *word = word.trim().to_owned());
+        for word in &mut incoming.hotwords {
+            let trimmed = word.trim();
+            if trimmed.len() != word.len() {
+                *word = trimmed.to_owned();
+            }
+        }
         incoming.validate()?;
         let mut stats = MergeReport::default();
         combine(
@@ -188,14 +186,31 @@ impl Terms {
     }
 }
 
+pub(crate) fn merge_hotwords(target: &mut Vec<String>, incoming: &[String]) {
+    combine(target, incoming, String::as_str, None);
+}
+
 fn combine<T: Clone + PartialEq>(
     entries: &mut Vec<T>,
     incoming: &[T],
     key: impl Fn(&T) -> &str,
     mut report: Option<(&mut MergeReport, &'static str)>,
 ) {
+    if incoming.is_empty() {
+        return;
+    }
+    // Borrow only from incoming so entries can grow or change in place. Reverse
+    // traversal leaves the first configured occurrence in charge of each key.
+    let mut positions: HashMap<_, _> = incoming.iter().map(|item| (key(item), None)).collect();
+    for (i, entry) in entries.iter().enumerate().rev() {
+        if let Some(position) = positions.get_mut(key(entry)) {
+            *position = Some(i);
+        }
+    }
     for item in incoming {
-        if let Some(previous) = entries.iter_mut().find(|entry| key(entry) == key(item)) {
+        let position = positions.get_mut(key(item)).expect("indexed incoming key");
+        if let Some(i) = *position {
+            let previous = &mut entries[i];
             if let Some((report, kind)) = &mut report {
                 if previous == item {
                     report.duplicates += 1;
@@ -206,13 +221,97 @@ fn combine<T: Clone + PartialEq>(
                     });
                 }
             } else if previous != item {
-                *previous = item.clone();
+                previous.clone_from(item);
             }
         } else {
+            *position = Some(entries.len());
             entries.push(item.clone());
             if let Some((report, _)) = &mut report {
                 report.added += 1;
             }
         }
     }
+}
+
+/// Replacement pairs turning `original` into `corrected`: each changed span
+/// of a character diff, widened with unchanged neighbours to at least three
+/// characters so the rule does not fire on every occurrence of one
+/// character (`峰` → `丰` would; `张三峰` → `张三丰` does not).
+///
+/// The first 2,000 characters are compared. Equal prefixes align exactly.
+/// On a mismatch we only need one bit per cell to reconstruct the chosen
+/// path. Ties skip the original character, preserving suggestion order.
+pub(crate) fn suggest_replacements(original: &str, corrected: &str) -> Vec<TextReplacement> {
+    let a: Vec<char> = original.chars().take(2_000).collect();
+    let b: Vec<char> = corrected.chars().take(2_000).collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let width = b.len() - prefix;
+    let mut row = vec![0u16; width + 1];
+    let mut skip = vec![0u64; ((a.len() - prefix) * width).div_ceil(64)];
+    for (i, x) in a[prefix..].iter().enumerate().rev() {
+        let mut diagonal = 0;
+        for (j, y) in b[prefix..].iter().enumerate().rev() {
+            let below = row[j];
+            if x == y {
+                row[j] = diagonal + 1;
+            } else if below >= row[j + 1] {
+                let bit = i * width + j;
+                skip[bit / 64] |= 1 << (bit % 64);
+            } else {
+                row[j] = row[j + 1];
+            }
+            diagonal = below;
+        }
+    }
+    let is_word = |ch: char| ch.is_alphanumeric();
+    let mut suggestions = Vec::new();
+    let (mut previous_a, mut previous_b) = (prefix, prefix);
+    let (mut i, mut j) = (prefix, prefix);
+    loop {
+        while i < a.len() && j < b.len() && a[i] != b[j] {
+            let bit = (i - prefix) * width + (j - prefix);
+            if skip[bit / 64] & (1 << (bit % 64)) != 0 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        let trailing = i == a.len() || j == b.len();
+        let (match_a, match_b) = if trailing { (a.len(), b.len()) } else { (i, j) };
+        if match_a > previous_a || match_b > previous_b {
+            let (mut start_a, mut start_b) = (previous_a, previous_b);
+            let (mut end_a, mut end_b) = (match_a, match_b);
+            // Widen with shared context (equal on both sides) up to 3 chars.
+            while (end_a - start_a) < 3
+                && start_a > 0
+                && start_b > 0
+                && a[start_a - 1] == b[start_b - 1]
+                && is_word(a[start_a - 1])
+            {
+                start_a -= 1;
+                start_b -= 1;
+            }
+            while (end_a - start_a) < 3
+                && end_a < a.len()
+                && end_b < b.len()
+                && a[end_a] == b[end_b]
+                && is_word(a[end_a])
+            {
+                end_a += 1;
+                end_b += 1;
+            }
+            let from: String = a[start_a..end_a].iter().collect();
+            let to: String = b[start_b..end_b].iter().collect();
+            if !from.trim().is_empty() && from != to {
+                suggestions.push(TextReplacement { from, to });
+            }
+        }
+        if trailing {
+            break;
+        }
+        i += 1;
+        j += 1;
+        (previous_a, previous_b) = (i, j);
+    }
+    suggestions
 }

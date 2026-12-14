@@ -402,7 +402,7 @@ async fn open_transport(
             )
             .await
             .map_err(StreamError::from)?;
-            Ok(AnyTransport::Cloud(CloudTransport(session)))
+            Ok(AnyTransport::Cloud(session))
         }
         "doubao-realtime" => {
             if !config.doubao.has_credentials() {
@@ -413,7 +413,7 @@ async fn open_transport(
             )
             .await
             .map_err(StreamError::from)?;
-            Ok(AnyTransport::Doubao(DoubaoTransport(session)))
+            Ok(AnyTransport::Doubao(session))
         }
         "local-streaming" => {
             let directory = config.asr.local_model_dir.as_deref();
@@ -441,92 +441,44 @@ fn open_local_offline(
     config: &AppConfig,
     warm: Option<&crate::engine::WarmEngine>,
     hotwords: &[String],
-) -> Result<OfflineTransportAdapter, OpenError> {
-    let local = if matches!(
-        crate::offline_asr::OfflineFamily::for_model(&config.local.model),
-        Ok(crate::offline_asr::OfflineFamily::SenseVoice)
-    ) {
-        config.local_engine()
-    } else {
-        config.local_engine_with_hotwords(hotwords)
-    };
+) -> Result<crate::offline_asr::OfflineTransport, OpenError> {
+    let local = config.local_engine_with_hotwords(hotwords);
     let denoise_model = local
         .denoise
         .then(|| {
-            resolve_managed_model(&crate::models::gtcrn_spec())
+            crate::models::installed_model_dir(crate::models::GTCRN)
                 .map(|dir| dir.join("gtcrn_simple.onnx"))
                 .map_err(OpenError::Model)
         })
         .transpose()?;
-    // A warm engine was verified at daemon start: skip the per-session hash
-    // check of ~1-2 GB of model files, which would delay capture.
-    let warm = warm.and_then(|engine| {
-        engine
-            .offline_for(&local)
-            .map(|(decoder, vad_model)| (decoder, engine.preview_decoder(), vad_model))
-    });
-    let (warm_decoders, model_dirs, vad_model) = match warm {
-        Some((decoder, preview, vad_model)) => (Some((decoder, preview)), None, vad_model),
-        None => {
-            // A catalog model or an imported one, verified through its
-            // pointer.
-            let model_dir =
-                crate::models::installed_model_dir(&local.model).map_err(OpenError::Model)?;
-            let vad_dir = resolve_managed_model(&crate::models::silero_vad_spec())
-                .map_err(OpenError::Model)?;
-            let preview_dir = local
-                .preview_model()
-                .map(crate::models::installed_model_dir)
-                .transpose()
-                .map_err(OpenError::Model)?;
-            (
-                None,
-                Some((model_dir, preview_dir)),
-                vad_dir.join("silero_vad.onnx"),
-            )
-        }
-    };
-    // Without a warm engine the model loads on the worker, so capture
-    // starts at once either way.
+    let models = crate::engine::OfflineModels::resolve(&local, warm).map_err(OpenError::Model)?;
     let transport = crate::offline_asr::OfflineTransport::start(move || {
-        use crate::offline_asr::{create_decoder, create_session_vad, OfflineFamily};
-        let (decoder, preview) = match (warm_decoders, model_dirs) {
-            (Some(decoders), _) => decoders,
-            (None, Some((model_dir, preview_dir))) => {
-                let decoder = create_decoder(
-                    OfflineFamily::for_model(&local.model)?,
-                    &model_dir,
-                    &crate::engine::offline_options(&local),
-                )?;
-                let preview = preview_dir
-                    .as_deref()
-                    .map(|path| crate::engine::create_preview_decoder(path, local.num_threads))
-                    .transpose()?;
-                (decoder, preview)
-            }
-            (None, None) => unreachable!("cold sessions resolve the model directories"),
-        };
-        let vad = create_session_vad(&vad_model, local.segment_limit(), denoise_model.is_some())?;
+        let loaded = models.load(&local, None)?;
+        let vad = crate::offline_asr::create_session_vad(
+            &loaded.vad_model,
+            local.segment_limit(),
+            denoise_model.is_some(),
+        )?;
         let recognizer = crate::offline_asr::SegmentedRecognizer::new(
-            decoder,
+            loaded.recognizer,
             vad,
             Duration::from_millis(local.partial_interval_ms),
         )
-        .with_preview(preview);
+        .with_preview(loaded.preview);
         match denoise_model {
             Some(path) => recognizer.with_denoiser(&path),
             None => Ok(recognizer),
         }
     });
-    Ok(OfflineTransportAdapter(transport))
+    Ok(transport)
 }
 
 /// The transport of whichever backend opened.
 enum AnyTransport {
-    Cloud(CloudTransport),
-    Doubao(DoubaoTransport),
+    Cloud(RealtimeSession),
+    Doubao(crate::doubao::DoubaoSession),
     Local(LocalTransport),
-    Offline(OfflineTransportAdapter),
+    Offline(crate::offline_asr::OfflineTransport),
 }
 
 impl BackendTransport for AnyTransport {
@@ -535,7 +487,7 @@ impl BackendTransport for AnyTransport {
             AnyTransport::Cloud(transport) => transport.send_audio(pcm).await,
             AnyTransport::Doubao(transport) => transport.send_audio(pcm).await,
             AnyTransport::Local(transport) => transport.send_audio(pcm).await,
-            AnyTransport::Offline(transport) => transport.send_audio(pcm).await,
+            AnyTransport::Offline(transport) => transport.send_audio(pcm),
         }
     }
 
@@ -553,7 +505,7 @@ impl BackendTransport for AnyTransport {
             AnyTransport::Cloud(transport) => transport.finish().await,
             AnyTransport::Doubao(transport) => transport.finish().await,
             AnyTransport::Local(transport) => transport.finish().await,
-            AnyTransport::Offline(transport) => transport.finish().await,
+            AnyTransport::Offline(transport) => transport.finish(),
         }
     }
 
@@ -562,7 +514,7 @@ impl BackendTransport for AnyTransport {
             AnyTransport::Cloud(transport) => transport.cancel().await,
             AnyTransport::Doubao(transport) => transport.cancel().await,
             AnyTransport::Local(transport) => transport.cancel().await,
-            AnyTransport::Offline(transport) => transport.cancel().await,
+            AnyTransport::Offline(transport) => transport.cancel(),
         }
     }
 }
@@ -719,12 +671,6 @@ fn remove_audio(audio_path: Option<&str>, audio_dir: Option<&std::path::Path>) {
     }
 }
 
-/// Resolve the managed streaming model freshly through the pointer and
-/// re-verify its payload; a corrupted install is never reused.
-fn resolve_managed_model(spec: &crate::models::ModelSpec) -> Result<std::path::PathBuf, String> {
-    crate::models::installed_model_dir(&spec.id)
-}
-
 /// Session parameters from config and CLI: backend id, injection, mode
 /// and the retention directory. Bounds and timeouts stay at the
 /// coordinator defaults; `run_with_env` adjusts them per backend.
@@ -749,7 +695,7 @@ pub(crate) fn backend_model(config: &AppConfig, backend: &str) -> String {
         "cloud-realtime" => config.cloud.realtime_model.clone(),
         "doubao-realtime" => config.doubao.resource_id.clone(),
         "local-streaming" => config.asr.local_model_dir.as_ref().map_or_else(
-            || crate::models::streaming_paraformer_spec().id,
+            || crate::models::PARAFORMER.to_owned(),
             |dir| dir.display().to_string(),
         ),
         "local-offline" => config.local.model.clone(),
@@ -863,91 +809,16 @@ impl AudioCapture for PwCapture<'_> {
     }
 }
 
-/// DashScope realtime WebSocket (`realtime::RealtimeSession`) behind the
-/// trait; `finish` sends `session.finish` once, `cancel` closes the socket.
-struct CloudTransport(RealtimeSession);
-
-impl BackendTransport for CloudTransport {
-    async fn send_audio(&self, pcm: &[u8]) -> io::Result<()> {
-        self.0.send_audio(pcm).await
-    }
-
-    async fn next_event(&self) -> io::Result<RealtimeEvent> {
-        self.0.next_event().await
-    }
-
-    async fn finish(&mut self) -> io::Result<()> {
-        self.0.finish().await
-    }
-
-    async fn cancel(&mut self) -> io::Result<()> {
-        self.0.cancel().await
-    }
-}
-
-/// `local-offline` worker thread (`offline_asr::OfflineTransport`).
-/// `send_audio`, `finish` and `cancel` are synchronous channel sends, so
-/// the session never waits on a decode; `Ready` is queued immediately and
-/// a model-load failure arrives later as an `Error` event.
-struct OfflineTransportAdapter(crate::offline_asr::OfflineTransport);
-
-impl BackendTransport for OfflineTransportAdapter {
-    async fn send_audio(&self, pcm: &[u8]) -> io::Result<()> {
-        self.0.send_audio(pcm)
-    }
-
-    async fn next_event(&self) -> io::Result<RealtimeEvent> {
-        self.0.next_event().await
-    }
-
-    async fn finish(&mut self) -> io::Result<()> {
-        self.0.finish()
-    }
-
-    async fn cancel(&mut self) -> io::Result<()> {
-        self.0.cancel()
-    }
-}
-
-/// Volcengine Doubao WebSocket (`doubao::DoubaoSession`); it buffers
-/// chunks into 100 ms packets and `finish` flushes the remainder as the
-/// last packet.
-struct DoubaoTransport(crate::doubao::DoubaoSession);
-
-impl BackendTransport for DoubaoTransport {
-    async fn send_audio(&self, pcm: &[u8]) -> io::Result<()> {
-        self.0.send_audio(pcm).await
-    }
-
-    async fn next_event(&self) -> io::Result<RealtimeEvent> {
-        self.0.next_event().await
-    }
-
-    async fn finish(&mut self) -> io::Result<()> {
-        self.0.finish().await
-    }
-
-    async fn cancel(&mut self) -> io::Result<()> {
-        self.0.cancel().await
-    }
-}
-
-/// Local streaming backend exposed through the same event boundary. The
-/// recognizer is synchronous; it reports Ready immediately and drains
-/// decoded events before each await. Decoding happens inline in
-/// `send_audio` on the runtime thread (Sherpa-ONNX online models are
-/// cheap per 32 ms chunk); `next_event` polls the queue every 2 ms.
+/// The online decoder is synchronous. The coordinator has one event reader,
+/// so a notification can wake it whenever the queue ceases to be empty.
 struct LocalTransport {
     state: parking_lot::Mutex<LocalTransportState>,
+    ready: tokio::sync::Notify,
 }
 
 struct LocalTransportState {
     recognizer: crate::local_asr::LocalStreamingRecognizer,
-    /// Decoded events not yet handed to the coordinator.
-    pending: std::collections::VecDeque<io::Result<RealtimeEvent>>,
-    /// `Ready` is delivered exactly once, on the first `next_event`.
-    ready_sent: bool,
-    /// Set by `finish` and `cancel`; audio is refused afterwards.
+    pending: std::collections::VecDeque<RealtimeEvent>,
     finished: bool,
 }
 
@@ -956,10 +827,10 @@ impl LocalTransport {
         Self {
             state: parking_lot::Mutex::new(LocalTransportState {
                 recognizer,
-                pending: std::collections::VecDeque::new(),
-                ready_sent: false,
+                pending: [RealtimeEvent::Ready].into(),
                 finished: false,
             }),
+            ready: tokio::sync::Notify::new(),
         }
     }
 }
@@ -973,34 +844,24 @@ impl BackendTransport for LocalTransport {
                 "local session already finished",
             ));
         }
-        match state.recognizer.accept_pcm(pcm) {
-            Ok(events) => {
-                for event in events {
-                    state.pending.push_back(Ok(event));
-                }
-                Ok(())
-            }
-            Err(error) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                error.to_string(),
-            )),
+        let events = state
+            .recognizer
+            .accept_pcm(pcm)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        if !events.is_empty() {
+            state.pending.extend(events);
+            self.ready.notify_one();
         }
+        Ok(())
     }
 
     async fn next_event(&self) -> io::Result<RealtimeEvent> {
         loop {
             {
                 let mut state = self.state.lock();
-                if !state.ready_sent {
-                    state.ready_sent = true;
-                    return Ok(RealtimeEvent::Ready);
-                }
                 if let Some(event) = state.pending.pop_front() {
-                    return event;
+                    return Ok(event);
                 }
-                // Nothing left after finish: report EOF so a recognizer
-                // that never produced `Finished` fails the session instead
-                // of hanging until the flush deadline.
                 if state.finished {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1008,29 +869,25 @@ impl BackendTransport for LocalTransport {
                     ));
                 }
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            self.ready.notified().await;
         }
     }
 
     async fn finish(&mut self) -> io::Result<()> {
-        let mut state = self.state.lock();
-        if state.finished {
-            return Ok(());
+        let state = self.state.get_mut();
+        if !state.finished {
+            state.finished = true;
+            let events = state
+                .recognizer
+                .finish()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            state.pending.extend(events);
         }
-        state.finished = true;
-        match state.recognizer.finish() {
-            Ok(events) => {
-                for event in events {
-                    state.pending.push_back(Ok(event));
-                }
-                Ok(())
-            }
-            Err(error) => Err(io::Error::other(error.to_string())),
-        }
+        Ok(())
     }
 
     async fn cancel(&mut self) -> io::Result<()> {
-        self.state.lock().finished = true;
+        self.state.get_mut().finished = true;
         Ok(())
     }
 }

@@ -39,7 +39,9 @@
 //! retries.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use transcribe_cpp::{
     backend_available, devices, Backend, DeviceType, Feature, Model, ModelOptions, Role,
@@ -71,16 +73,16 @@ pub struct GgufIdentity {
     pub max_audio_ms: i64,
 }
 
-/// A loaded GGUF model with one warmed-up transcribe.cpp session. `Send +
-/// Sync` through the mutex, so the daemon shares it as `Arc<dyn Decoder>`
-/// between the live session and console jobs; decodes serialise on the
-/// mutex. Dropping it frees the model (and its VRAM), which is why
-/// `OfflineTransport` joins its worker before the process exits.
+/// Each vocabulary has its own run options. Decodes serialize on the single
+/// native session even when old and new settings are live at the same time.
 pub struct GgufDecoder {
-    /// One session per model: sessions decode one segment at a time.
+    model: Arc<ResidentModel>,
+    options: Mutex<RunOptions>,
+}
+
+struct ResidentModel {
     session: Mutex<Session>,
-    /// Per-run options shared by every decode (vocabulary from hotwords).
-    options: RunOptions,
+    vocabulary: bool,
     /// The model accepts a text prompt; set from `Feature::ContextPrompt`.
     context_prompt: bool,
     /// Asked from the model after the load; see `Decoder::device`.
@@ -117,51 +119,57 @@ impl GgufDecoder {
         .map_err(failed)?;
         let identity = identity_of(&model, path)?;
         let device = reported_device(&model, requested, path)?;
-        // Hotwords only make sense for models with a vocabulary input;
-        // passing them to another model would be an engine error.
-        let run = RunOptions {
-            vocabulary: if model.supports(Feature::Vocabulary) {
-                options.hotwords.clone()
-            } else {
-                Vec::new()
-            },
-            ..RunOptions::default()
-        };
-        let context_prompt = model.supports(Feature::ContextPrompt);
-        let mut session = model.session().map_err(failed)?;
-        // First run pays kernel and buffer setup; do it before any session.
-        session.run(&vec![0.0; 16_000], &run).map_err(failed)?;
-        Ok(Self {
-            session: Mutex::new(session),
-            options: run,
-            context_prompt,
+        let resident = Arc::new(ResidentModel {
+            vocabulary: model.supports(Feature::Vocabulary),
+            context_prompt: model.supports(Feature::ContextPrompt),
+            session: Mutex::new(model.session().map_err(failed)?),
             device,
             identity,
+        });
+        Self::prepare(resident, &options.hotwords).map_err(failed)
+    }
+
+    fn prepare(model: Arc<ResidentModel>, words: &[String]) -> Result<Self, transcribe_cpp::Error> {
+        let mut options = RunOptions::default();
+        if model.vocabulary {
+            options.vocabulary = words.to_vec();
+        }
+        // Validate new options before they can replace a working configuration.
+        model.session.lock().run(&[0.0; 16_000], &options)?;
+        Ok(Self {
+            model,
+            options: Mutex::new(options),
         })
     }
 
     /// What the loaded model is, as the engine reported it after the load.
     pub fn identity(&self) -> &GgufIdentity {
-        &self.identity
+        &self.model.identity
     }
 }
 
 impl Decoder for GgufDecoder {
-    /// Decode one segment (16 kHz mono f32), conditioning on `context` as
-    /// the prompt when the model supports it. Blocking, serialised on the
-    /// session mutex. Returns trimmed text, or `""` after logging a decode
-    /// error to stderr; a poisoned mutex is reused rather than propagated,
-    /// so one panicking decode does not disable the warm engine.
+    fn with_vocabulary(
+        self: Arc<Self>,
+        words: &[String],
+    ) -> Result<Arc<dyn Decoder>, OfflineAsrError> {
+        if !self.model.vocabulary {
+            return Ok(self);
+        }
+        let decoder = Self::prepare(self.model.clone(), words).map_err(|error| {
+            OfflineAsrError::EngineUnavailable(format!("cannot prepare GGUF vocabulary: {error}"))
+        })?;
+        Ok(Arc::new(decoder))
+    }
+
     fn decode(&self, samples: &[f32], context: &str) -> String {
-        let mut options = self.options.clone();
-        if self.context_prompt && !context.is_empty() {
+        let mut options = self.options.lock();
+        if self.model.context_prompt && !context.is_empty() {
             options.prompt = Some(context.to_owned());
         }
-        let mut session = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match session.run(samples, &options) {
+        let result = self.model.session.lock().run(samples, &options);
+        options.prompt = None;
+        match result {
             Ok(transcript) => transcript.text.trim().to_owned(),
             Err(error) => {
                 eprintln!("Voiceless: GGUF decode failed: {error}");
@@ -171,7 +179,7 @@ impl Decoder for GgufDecoder {
     }
 
     fn device(&self) -> &InferenceDevice {
-        &self.device
+        &self.model.device
     }
 }
 

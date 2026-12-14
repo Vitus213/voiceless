@@ -40,18 +40,20 @@
 //! `build.rs` locates the Vite output. These files are embedded with
 //! `include_str!` so the console works offline with just the binary.
 
+mod audio;
 mod jobs;
 mod library;
 mod meeting_review;
 mod meetings;
 mod retention;
 mod revisions;
-pub(crate) mod settings;
+mod settings;
 mod web;
 
 pub use web::open_web;
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -94,6 +96,7 @@ pub struct ConsoleState {
     port: u16,
     /// Background model installs in flight (`library::Installs`).
     installs: library::Installs,
+    gpu: GpuReadings,
 }
 
 impl ConsoleState {
@@ -113,11 +116,7 @@ impl ConsoleState {
     /// key, or a file holding an API key while readable by other users
     /// (`AppConfig::load` refuses such files, as the CLI does).
     fn config(&self) -> Result<crate::config::AppConfig, ApiError> {
-        if self.config_path.exists() {
-            crate::config::AppConfig::load(&self.config_path).map_err(ApiError::internal)
-        } else {
-            Ok(crate::config::AppConfig::default())
-        }
+        crate::config::AppConfig::load_or_default(&self.config_path).map_err(ApiError::internal)
     }
 }
 
@@ -149,9 +148,31 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// JSON body on success, `ApiError` otherwise: the type of every JSON
-/// handler.
-type ApiResult = Result<Json<Value>, ApiError>;
+type ApiResult<T = Value> = Result<Json<T>, ApiError>;
+
+/// Keep synchronous storage and CPU work off the HTTP executor.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(ApiError::internal)?
+}
+
+/// Read only when the client is ready. A short file fails the transfer.
+fn file_body(file: tokio::fs::File, length: u64) -> axum::body::Body {
+    use tokio::io::AsyncReadExt;
+    let stream = futures_util::stream::try_unfold((file, length), |(mut file, left)| async move {
+        if left == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let count = left.min(64 * 1024);
+        let mut buf = vec![0; count as usize];
+        file.read_exact(&mut buf).await?;
+        Ok(Some((buf, (file, left - count))))
+    });
+    axum::body::Body::from_stream(stream)
+}
 
 /// Console served by the daemon: full API, including live control.
 ///
@@ -214,7 +235,7 @@ pub(crate) async fn start_native(
     }
     let app = router(state, config.enabled);
     Ok(tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
+        if let Err(error) = serve_http(listener, app).await {
             daemon.log(format!("Voiceless control server stopped: {error}"));
         }
     }))
@@ -298,9 +319,22 @@ async fn serve_when_ready(
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let state = server_state(address, daemon, store_path, config_path, token)?;
     ready(address);
-    axum::serve(listener, router(state, true))
+    serve_http(listener, router(state, true))
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    use axum::serve::ListenerExt;
+
+    // A small streamed body or SSE event can follow the headers in a separate
+    // write. Don't wait for the peer's delayed ACK on the loopback connection.
+    let listener = listener.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            eprintln!("Voiceless: cannot set TCP_NODELAY: {error}");
+        }
+    });
+    axum::serve(listener, app).await
 }
 
 fn server_state(
@@ -324,6 +358,7 @@ fn server_state(
         token,
         port,
         installs: library::Installs::default(),
+        gpu: GpuReadings::default(),
     }))
 }
 
@@ -365,6 +400,7 @@ fn router(state: Arc<ConsoleState>, show_console: bool) -> Router {
         .route("/records/export", get(library::export_records))
         .route("/records/facets", get(library::record_facets))
         .route("/records/{id}", delete(library::delete_record))
+        .route("/records/{id}/waveform", get(library::waveform))
         .route("/records/{id}/retranscribe", post(library::retranscribe))
         .merge(revisions::routes())
         .route("/jobs", get(jobs::list).post(jobs::submit))
@@ -500,22 +536,19 @@ async fn require_token(
     request: Request,
     next: Next,
 ) -> Response {
-    let header_token = request
+    // Prefer the header. Query tokens are hex and need no percent decoding.
+    let token_ok = request
         .headers()
         .get("x-voiceless-token")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    // Naive query split: the token is hex, so no percent-decoding is needed.
-    let query_token = request.uri().query().and_then(|query| {
-        query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("token="))
-            .map(str::to_owned)
-    });
-    // The header wins when both are present.
-    let token_ok = header_token
-        .or(query_token)
-        .is_some_and(|given| same_token(&given, &state.token));
+        .or_else(|| {
+            request
+                .uri()
+                .query()?
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("token="))
+        })
+        .is_some_and(|given| same_token(given, &state.token));
     if !token_ok {
         return ApiError(
             StatusCode::FORBIDDEN,
@@ -576,20 +609,32 @@ async fn index(State(state): State<Arc<ConsoleState>>) -> Response {
         .into_response()
 }
 
-/// `GET /api/status` (console API "Live session", the `Status` object):
-/// the daemon's `DaemonStatus` (`state`, `mode`, `backend`,
-/// `fallback_backend`, `engine`, `hotkey`, `last_session`) plus
-/// `daemon: true`, `default_mode`, `gpu` from `nvidia-smi`,
-/// `uptime_seconds` and the crate `version`. 200, or 503 without a daemon.
-/// Each call spawns `nvidia-smi` (up to 2 s); the page polls this every
-/// 5 s on the live page and every 15 s elsewhere.
+/// Only the hardware reading may be stale. Concurrent clients wait on the
+/// same probe and read their own session snapshot after it completes.
+#[derive(Default)]
+struct GpuReadings(tokio::sync::Mutex<Option<(std::time::Instant, Value)>>);
+
+impl GpuReadings {
+    async fn sample(&self, probe: impl Future<Output = Vec<Value>>) -> Value {
+        let mut cached = self.0.lock().await;
+        if let Some((at, value)) = &*cached {
+            if at.elapsed() < Duration::from_secs(5) {
+                return value.clone();
+            }
+        }
+        let value = Value::Array(probe.await);
+        *cached = Some((std::time::Instant::now(), value.clone()));
+        value
+    }
+}
+
 async fn status(State(state): State<Arc<ConsoleState>>) -> ApiResult {
     let daemon = state.daemon()?;
-    let status = daemon.status();
-    let mut body = serde_json::to_value(&status).map_err(ApiError::internal)?;
+    let gpu = state.gpu.sample(gpus()).await;
+    let mut body = serde_json::to_value(daemon.status()).map_err(ApiError::internal)?;
     body["daemon"] = json!(true);
     body["default_mode"] = json!(daemon.default_mode);
-    body["gpu"] = json!(gpus().await);
+    body["gpu"] = gpu;
     body["uptime_seconds"] = json!(daemon.started.elapsed().as_secs());
     body["version"] = json!(env!("CARGO_PKG_VERSION"));
     Ok(Json(body))
@@ -606,6 +651,7 @@ async fn gpus() -> Vec<Value> {
     let output = tokio::time::timeout(
         Duration::from_secs(2),
         tokio::process::Command::new("nvidia-smi")
+            .kill_on_drop(true)
             .args([
                 "--query-gpu=name,memory.used,memory.total",
                 "--format=csv,noheader,nounits",
@@ -616,6 +662,9 @@ async fn gpus() -> Vec<Value> {
     let Ok(Ok(output)) = output else {
         return Vec::new();
     };
+    if !output.status.success() {
+        return Vec::new();
+    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
@@ -626,6 +675,28 @@ async fn gpus() -> Vec<Value> {
             Some(json!({"name": name, "memory_used_mib": used, "memory_total_mib": total}))
         })
         .collect()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn concurrent_status_requests_share_even_an_empty_gpu_sample_until_expiry() {
+    let cache = GpuReadings::default();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let probe = || async {
+        let index = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        if index == 0 {
+            vec![]
+        } else {
+            vec![json!({"name": "GPU"})]
+        }
+    };
+    let (first, second) = tokio::join!(cache.sample(probe()), cache.sample(probe()));
+    assert_eq!(first, json!([]));
+    assert_eq!(second, first);
+    cache.0.lock().await.as_mut().unwrap().0 -= Duration::from_secs(6);
+    assert_eq!(cache.sample(probe()).await, json!([{"name": "GPU"}]));
+    assert_eq!(calls.into_inner(), 2);
 }
 
 /// `GET /api/events?token=` (console API "Live session"):

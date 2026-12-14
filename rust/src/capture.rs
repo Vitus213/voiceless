@@ -53,6 +53,12 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Bytes per chunk: 32 ms of 16 kHz mono PCM16 (0.032 * 16000 * 2).
 pub const CHUNK_BYTES: usize = 1_024;
 
+/// Convert complete PCM16 LE samples using the recognizers' original scaling.
+pub(crate) fn pcm_samples(pcm: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
+    pcm.chunks_exact(2)
+        .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / f32::from(i16::MAX))
+}
+
 #[cfg(not(target_os = "linux"))]
 pub use crate::desktop::audio::RawCapture;
 

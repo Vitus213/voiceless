@@ -23,15 +23,18 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::{ApiError, ApiResult, ConsoleState};
+use super::{blocking, ApiError, ApiResult, ConsoleState};
 use crate::history::typing_stats::{load_typing_stats, TypingDayStats};
-use crate::history::{HistoryError, HistoryFilter, HistoryRecord, HistoryStats, HistoryStore};
+use crate::history::{
+    HistoryError, HistoryFacets, HistoryFilter, HistoryRecord, HistoryStats, HistoryStore,
+    HistoryTotals,
+};
 use crate::models::{
     catalog, default_cache_dir, default_data_dir, import_filename, model_info, HttpDownloader,
     ImportedModel, ModelError, ModelManager, ModelSpec,
@@ -136,7 +139,7 @@ fn model_json(
 /// engine's report in the status. Works without a daemon (`in_use` is
 /// then always false); 500 only when the store cannot list the imported
 /// models.
-pub async fn list_models(State(state): State<Arc<ConsoleState>>) -> ApiResult {
+pub async fn list_models(State(state): State<Arc<ConsoleState>>) -> ApiResult<Vec<Value>> {
     let in_use = models_in_use(&state);
     // Snapshot the map so the lock is not held across the filesystem probes.
     let installs = state
@@ -161,7 +164,7 @@ pub async fn list_models(State(state): State<Arc<ConsoleState>>) -> ApiResult {
         .await
         .map_err(ApiError::internal)?
         .map_err(|error| ApiError::internal(format!("cannot list imported models: {error}")))?;
-    Ok(Json(json!(models)))
+    Ok(Json(models))
 }
 
 /// `POST /api/models/{id}/install` (console API "Models"): starts a
@@ -460,66 +463,44 @@ pub(super) fn disk_error(error: io::Error) -> ApiError {
     ApiError::internal(error)
 }
 
-/// A `HistoryRecord` as the API's `HistoryRecord` JSON plus `has_audio`,
-/// which checks that the referenced WAV still exists (the row keeps its
-/// `audio_path` even after the file was removed by hand).
-pub(super) fn record_json(record: &HistoryRecord) -> Value {
-    let mut value = serde_json::to_value(record).unwrap_or_default();
-    value["has_audio"] = json!(record
-        .audio_path
-        .as_deref()
-        .is_some_and(|path| Path::new(path).is_file()));
-    value
+#[derive(serde::Serialize)]
+pub(super) struct Record<'a, T = HistoryRecord> {
+    #[serde(flatten)]
+    record: &'a T,
+    has_audio: bool,
 }
 
-/// Query parameters of `GET /api/records` and `GET /api/records/export`:
-/// `limit` and `cursor` page the former, the other six select the rows.
-#[derive(serde::Deserialize)]
-pub struct Page {
-    /// Page size; default 200, clamped to 1..=1000.
-    limit: Option<i64>,
-    /// Opaque `next_cursor` from the previous page.
-    cursor: Option<String>,
-    /// `q`: substring of the raw or final text.
-    #[serde(rename = "q")]
-    text: Option<String>,
-    /// `from`: created at or after this RFC 3339 time, on a whole second.
-    from: Option<String>,
-    /// `to`: created before such a time.
-    to: Option<String>,
-    /// `mode`: exact `processing_mode`.
-    mode: Option<String>,
-    /// `app`: exact `app_id`.
-    app: Option<String>,
-    /// `model`: exact `asr_model`.
-    model: Option<String>,
-    /// `audio`: `with` or `without` a saved recording.
-    audio: Option<String>,
-}
-
-impl Page {
-    /// The rows selected, as the store takes them: a parameter that is
-    /// missing or blank selects anything.
-    fn filter(&self) -> HistoryFilter {
-        HistoryFilter {
-            text: self.text.clone().unwrap_or_default(),
-            from: self.from.clone(),
-            to: self.to.clone(),
-            mode: self.mode.clone(),
-            app: self.app.clone(),
-            model: self.model.clone(),
-            audio: self.audio.clone(),
-        }
+fn with_audio<'a, T>(record: &'a T, path: Option<&str>) -> Record<'a, T> {
+    Record {
+        record,
+        has_audio: path.is_some_and(|path| Path::new(path).is_file()),
     }
 }
 
-/// A failure of the history store as the API error it is: 400 for a
-/// filter it rejects, 500 for everything else (a database failure, a
-/// cursor that does not decode or was issued for another filter).
-fn history_error(error: HistoryError) -> ApiError {
-    match error {
-        HistoryError::Filter(message) => ApiError::bad_request(message),
-        error => ApiError::internal(error),
+pub(super) fn record_json(record: &HistoryRecord) -> Record<'_> {
+    with_audio(record, record.audio_path.as_deref())
+}
+
+#[derive(serde::Deserialize)]
+pub struct Page {
+    #[serde(default)]
+    preview: bool,
+    #[serde(default)]
+    recent: bool,
+    limit: Option<i64>,
+    cursor: Option<String>,
+    #[serde(flatten)]
+    filter: HistoryFilter,
+}
+
+impl From<HistoryError> for ApiError {
+    fn from(error: HistoryError) -> Self {
+        match error {
+            HistoryError::Filter(message) => Self::bad_request(message),
+            HistoryError::NotFound(_) => Self(StatusCode::NOT_FOUND, error.to_string()),
+            HistoryError::Conflict(_) => Self(StatusCode::CONFLICT, error.to_string()),
+            _ => Self::internal(error),
+        }
     }
 }
 
@@ -529,84 +510,70 @@ async fn on_store<T: Send + 'static>(
     state: Arc<ConsoleState>,
     work: impl FnOnce(&HistoryStore) -> Result<T, HistoryError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(move || work(&state.store))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(history_error)
+    blocking(move || work(&state.store).map_err(ApiError::from)).await
 }
 
-/// `GET /api/records?limit=&cursor=&q=&from=&to=&mode=&app=&model=&audio=`
-/// (console API "History"): the rows the filter selects, newest first,
-/// `{"records": [HistoryRecord + has_audio], "next_cursor"}` where
-/// `next_cursor` is `null` on the last page. Without the filter
-/// parameters it lists every row as before. `limit` defaults to 200 and is
-/// clamped to 1..=1000. `q` is a substring of the raw or final text, ASCII
-/// letter case ignored; `from` is inclusive and `to` exclusive, both an
-/// RFC 3339 time on a whole second; `mode`, `app` and `model` compare for
-/// equality; `audio` is `with` or `without`. A cursor belongs to the
-/// filter it was issued for and is refused under another. 400 for a filter
-/// value the store rejects, 500 for database errors and for a cursor that
-/// does not decode.
+/// Serialize borrowed rows on the storage worker. This keeps filesystem
+/// probes and large page encoding off the async executor without a JSON tree.
 pub async fn records(
     State(state): State<Arc<ConsoleState>>,
     Query(page): Query<Page>,
-) -> ApiResult {
-    let filter = page.filter();
-    let limit = page.limit.unwrap_or(200).clamp(1, 1_000);
-    let cursor = page.cursor;
-    let page = on_store(state, move |store| {
-        store.search(&filter, limit, cursor.as_deref())
+) -> Result<Response, ApiError> {
+    use axum::response::IntoResponse;
+    fn response<T: serde::Serialize>(
+        page: crate::history::HistoryPage<T>,
+        map: fn(&T) -> Record<'_, T>,
+    ) -> Response {
+        Json(crate::history::HistoryPage {
+            records: page.records.iter().map(map).collect(),
+            next_cursor: page.next_cursor,
+        })
+        .into_response()
+    }
+    on_store(state, move |store| {
+        let limit = page.limit.unwrap_or(200).clamp(1, 1_000);
+        let cursor = page.cursor.as_deref();
+        Ok(if page.preview {
+            response(store.previews(&page.filter, limit, cursor)?, |row| {
+                with_audio(row, row.audio_path.as_deref())
+            })
+        } else if page.recent {
+            Json(store.recent(&page.filter, limit, cursor)?).into_response()
+        } else {
+            response(store.search(&page.filter, limit, cursor)?, record_json)
+        })
     })
-    .await?;
-    Ok(Json(json!({
-        "records": page.records.iter().map(record_json).collect::<Vec<_>>(),
-        "next_cursor": page.next_cursor,
-    })))
+    .await
 }
 
-/// `GET /api/records/facets` (console API "History"): what the search's
-/// menus offer, `{"modes": [{"value", "records"}], "apps": [...],
-/// "models": [...]}`: every `processing_mode`, `app_id` and `asr_model`
-/// the library holds, each with the rows carrying it, the most frequent
-/// first and by value among equals. 500 on database errors.
-pub async fn record_facets(State(state): State<Arc<ConsoleState>>) -> ApiResult {
-    let facets = on_store(state, |store| store.facets()).await?;
-    Ok(Json(
-        serde_json::to_value(facets).map_err(ApiError::internal)?,
-    ))
+pub async fn record_facets(State(state): State<Arc<ConsoleState>>) -> ApiResult<HistoryFacets> {
+    on_store(state, HistoryStore::facets).await.map(Json)
 }
 
-/// `GET /api/records/export?q=&from=&to=&mode=&app=&model=&audio=` (console
-/// API "History"): every row the filter selects, in the order the list
-/// shows and chosen by the same parameters, as `{"csv", "exported"}`.
-/// The CSV is one header line and one line per record with the fields of
-/// `HistoryRecord` in order (`id,created_at,…,audio_path,app_id`): a field
-/// with a comma, a quote or a line break is quoted with its quotes
-/// doubled, NULL fields are empty. `limit` and `cursor` mean nothing here.
-/// 400 for a filter value the store rejects, 500 on database errors.
+#[derive(serde::Serialize)]
+pub(super) struct CsvExport {
+    csv: String,
+    exported: i64,
+}
+
 pub async fn export_records(
     State(state): State<Arc<ConsoleState>>,
     Query(query): Query<Page>,
-) -> ApiResult {
-    let filter = query.filter();
-    let (csv, exported) = on_store(state, move |store| {
+) -> ApiResult<CsvExport> {
+    on_store(state, move |store| {
         let mut csv = Vec::new();
-        let exported = store.write_csv(&mut csv, &filter)?;
-        Ok((csv, exported))
+        let exported = store.write_csv(&mut csv, &query.filter)?;
+        Ok(CsvExport {
+            csv: String::from_utf8(csv).expect("CSV writer emits UTF-8"),
+            exported,
+        })
     })
-    .await?;
-    let csv = String::from_utf8(csv).map_err(ApiError::internal)?;
-    Ok(Json(json!({ "csv": csv, "exported": exported })))
+    .await
+    .map(Json)
 }
 
-/// `GET /api/totals` (console API "History"):
-/// `{"records", "characters", "duration_seconds"}` over the whole
-/// database. 500 on database errors.
-pub async fn totals(State(state): State<Arc<ConsoleState>>) -> ApiResult {
-    Ok(Json(
-        serde_json::to_value(state.store.totals().map_err(ApiError::internal)?)
-            .map_err(ApiError::internal)?,
-    ))
+pub async fn totals(State(state): State<Arc<ConsoleState>>) -> ApiResult<HistoryTotals> {
+    on_store(state, HistoryStore::totals).await.map(Json)
 }
 
 #[derive(serde::Deserialize)]
@@ -651,88 +618,63 @@ fn is_record_id(id: &str) -> bool {
         })
 }
 
-/// Look a record up by id; a malformed id and an unknown one are the same
-/// 404 `no such record`, a database error 500.
-pub(super) fn find_record(state: &ConsoleState, id: &str) -> Result<HistoryRecord, ApiError> {
-    let not_found = || ApiError(StatusCode::NOT_FOUND, "no such record".to_owned());
+pub(super) fn check_record_id(id: &str) -> Result<(), ApiError> {
     if !is_record_id(id) {
-        return Err(not_found());
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such record".into()));
     }
-    state
-        .store
-        .get(id)
-        .map_err(ApiError::internal)?
-        .ok_or_else(not_found)
+    Ok(())
 }
 
-/// The recording of a record, with `Range` support so the player can seek.
-///
-/// `GET /api/audio/{id}?token=` (console API "History"): the record's WAV
-/// as `audio/wav`. The id may carry a `.wav` suffix (the page adds one so
-/// the browser infers the type). Responses: 200 whole file with
-/// `Accept-Ranges: bytes`; 206 with `Content-Range` for a single
-/// `bytes=a-b` range (an open end `a-` or an end past EOF is clipped);
-/// 416 with `Content-Range: bytes */len` when the start is past EOF;
-/// multi-range and suffix (`bytes=-n`) requests fall back to the whole
-/// file; 404 for an unknown id or a record saved without audio; 410 when
-/// the row has a path but the file is gone. The whole file is read into
-/// memory (recordings are ~115 KB per minute) and only the path stored in
-/// the record is opened.
+fn recording(state: &ConsoleState, id: &str) -> Result<std::fs::File, ApiError> {
+    check_record_id(id)?;
+    let path = state.store.recording_path(id)?;
+    std::fs::File::open(path).map_err(|_| ApiError(StatusCode::GONE, "audio file is gone".into()))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct WaveformQuery {
+    buckets: Option<u64>,
+}
+
+pub(super) async fn waveform(
+    State(state): State<Arc<ConsoleState>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<WaveformQuery>,
+) -> Result<Response, ApiError> {
+    use axum::response::IntoResponse;
+    let buckets = query.buckets.unwrap_or(900);
+    if !(1..=900).contains(&buckets) {
+        return Err(ApiError::bad_request("expected 1 to 900 waveform buckets"));
+    }
+    // Keep scrolling through many recordings from occupying the blocking pool.
+    static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let slot = SCANS.acquire().await.expect("preview semaphore stays open");
+    let (cancel, _request) = tokio::sync::oneshot::channel::<()>();
+    blocking(move || {
+        let _slot = slot;
+        let file = recording(&state, &id)?;
+        let peaks = crate::transcription_jobs::waveform(file, buckets, || cancel.is_closed())
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "cannot read waveform".into(),
+                )
+            })?;
+        Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(peaks)).into_response())
+    })
+    .await
+}
+
+/// The history player accepts one absolute range. Unlike meeting tracks,
+/// suffix and multipart requests fall back to the whole recording.
 pub async fn audio(
     State(state): State<Arc<ConsoleState>>,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let id = id.strip_suffix(".wav").unwrap_or(&id);
-    let record = find_record(&state, id)?;
-    let path = record.audio_path.ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            "record has no saved audio".to_owned(),
-        )
-    })?;
-    let bytes = std::fs::read(&path)
-        .map_err(|_| ApiError(StatusCode::GONE, "audio file is gone".to_owned()))?;
-    let length = bytes.len() as u64;
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("bytes="))
-        .and_then(|value| value.split_once('-'))
-        .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok())));
-    Ok(match range {
-        // A reversed range (`bytes=50-10`) must not reach the slice below:
-        // `start..=end` with `end < start` would panic the handler task.
-        Some((start, end)) if start < length && !matches!(end, Some(end) if end < start) => {
-            let end = end.map_or(length - 1, |end| end.min(length - 1));
-            (
-                StatusCode::PARTIAL_CONTENT,
-                [
-                    (header::CONTENT_TYPE, "audio/wav".to_owned()),
-                    (header::ACCEPT_RANGES, "bytes".to_owned()),
-                    (
-                        header::CONTENT_RANGE,
-                        format!("bytes {start}-{end}/{length}"),
-                    ),
-                ],
-                bytes[start as usize..=end as usize].to_vec(),
-            )
-                .into_response()
-        }
-        Some(_) => (
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            [(header::CONTENT_RANGE, format!("bytes */{length}"))],
-        )
-            .into_response(),
-        None => (
-            [
-                (header::CONTENT_TYPE, "audio/wav".to_owned()),
-                (header::ACCEPT_RANGES, "bytes".to_owned()),
-            ],
-            bytes,
-        )
-            .into_response(),
-    })
+    let file = blocking(move || recording(&state, id.strip_suffix(".wav").unwrap_or(&id))).await?;
+    let file = tokio::fs::File::from_std(file);
+    super::audio::serve(file, &headers, super::audio::Source::History).await
 }
 
 /// `DELETE /api/records/{id}` (console API "History"): removes the row and
@@ -743,14 +685,14 @@ pub async fn delete_record(
     State(state): State<Arc<ConsoleState>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult {
-    // Existence check first so an unknown id is 404 rather than a silent
-    // no-op; `HistoryStore::delete` removes the recording with the row.
-    find_record(&state, &id)?;
-    state
-        .store
-        .delete(std::slice::from_ref(&id))
-        .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "ok": true })))
+    blocking(move || {
+        check_record_id(&id)?;
+        if state.store.delete(&[id])? == 0 {
+            return Err(ApiError(StatusCode::NOT_FOUND, "no such record".into()));
+        }
+        Ok(Json(json!({ "ok": true })))
+    })
+    .await
 }
 
 struct DecodedRecording {
@@ -851,16 +793,23 @@ pub async fn retranscribe(
     use crate::history::revisions::{RevisionDraft, RevisionKind};
 
     let daemon = state.daemon()?.clone();
-    let record = find_record(&state, &id)?;
-    let path = record
-        .audio_path
-        .filter(|p| Path::new(p).is_file())
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::NOT_FOUND,
-                "record has no saved audio".to_owned(),
-            )
-        })?;
+    let (id, path, cleaner) = blocking({
+        let state = state.clone();
+        move || {
+            check_record_id(&id)?;
+            let path = state.store.recording_path(&id)?;
+            if !Path::new(&path).is_file() {
+                return Err(ApiError(
+                    StatusCode::NOT_FOUND,
+                    "record has no saved audio".into(),
+                ));
+            }
+            let cleaner = crate::text::TextCleaner::new(&state.config()?.text)
+                .map_err(ApiError::bad_request)?;
+            Ok((id, path, cleaner))
+        }
+    })
+    .await?;
     let active = daemon.active_file();
     let model = body.map_or_else(
         || active.config.local.model.clone(),
@@ -874,11 +823,8 @@ pub async fn retranscribe(
         return Err(ApiError::bad_request("choose an installed offline model"));
     }
     crate::offline_asr::OfflineFamily::for_model(&model).map_err(ApiError::bad_request)?;
-    let cleaner =
-        crate::text::TextCleaner::new(&state.config()?.text).map_err(ApiError::bad_request)?;
-    let mut config = active.config.clone();
-    config.local.select_file_model(&model);
-    config.asr.streaming_backend = "local-offline".to_owned();
+    let mut local = active.config.local_engine();
+    local.select_file_model(&model);
     // At most one history request retains a cold model between decoder units.
     static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let slot = SLOT.try_acquire().map_err(|_| {
@@ -896,23 +842,8 @@ pub async fn retranscribe(
         let source = WavSource::open(Path::new(&path), 0).map_err(ApiError::bad_request)?;
         let engine = {
             let _unit = resource.unit(&cancelled).ok_or_else(request_ended)?;
-            match daemon
-                .warm()
-                .filter(|engine| engine.matches_config(&config))
-            {
-                Some(warm) => warm,
-                None => {
-                    config.local.fast_preview = false;
-                    config.local.denoise = false;
-                    Arc::new(
-                        crate::engine::WarmEngine::load(&config)
-                            .map_err(ApiError::bad_request)?
-                            .ok_or_else(|| {
-                                ApiError::bad_request("cannot load selected offline model")
-                            })?,
-                    )
-                }
-            }
+            crate::engine::WarmEngine::load_offline(local, daemon.warm().as_deref())
+                .map_err(ApiError::bad_request)?
         };
         let decoded = decode_file(&engine, source, resource, &cancelled)?;
         Ok((
@@ -924,31 +855,31 @@ pub async fn retranscribe(
     .await
     .map_err(ApiError::internal)??;
     drop(request);
-    let cleaned = cleaner.clean(&text);
-    if cleaned.trim().is_empty() {
-        return Err(ApiError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "no speech recognized".to_owned(),
-        ));
-    }
-    let draft = RevisionDraft {
-        kind: RevisionKind::Retranscription,
-        raw_text: text,
-        processed_text: Some(cleaned.clone()),
-        final_text: cleaned,
-        asr_provider: Some("local-offline".to_owned()),
-        asr_model: Some(model.clone()),
-        device: Some(device.clone()),
-    };
-    let (record, revision) = state
-        .store
-        .propose_revision(&id, &draft, false, None)
-        .map_err(super::revisions::history_error)?;
-    Ok(Json(
-        json!({ "ok": true, "text": draft.raw_text, "cleaned": draft.final_text,
+    blocking(move || {
+        let cleaned = cleaner.clean(&text);
+        if cleaned.trim().is_empty() {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no speech recognized".to_owned(),
+            ));
+        }
+        let draft = RevisionDraft {
+            kind: RevisionKind::Retranscription,
+            raw_text: text,
+            processed_text: Some(cleaned.clone()),
+            final_text: cleaned,
+            asr_provider: Some("local-offline".to_owned()),
+            asr_model: Some(model.clone()),
+            device: Some(device.clone()),
+        };
+        let (record, revision) = state.store.propose_with(&id, false, None, |_| draft)?;
+        Ok(Json(
+            json!({ "ok": true, "text": revision.raw_text, "cleaned": revision.final_text,
         "seconds": seconds, "engine": format!("{model} ({device})"),
         "record": record_json(&record), "revision": revision }),
-    ))
+        ))
+    })
+    .await
 }
 
 /// `POST /api/corrections` (console API "History"): body `{"original",
@@ -956,122 +887,14 @@ pub async fn retranscribe(
 /// `suggest_replacements`. Pure computation, no daemon or database;
 /// missing fields count as empty strings. Always 200.
 pub async fn corrections(Json(body): Json<Value>) -> ApiResult {
-    let original = body["original"].as_str().unwrap_or_default();
-    let corrected = body["corrected"].as_str().unwrap_or_default();
-    let suggestions: Vec<Value> = suggest_replacements(original, corrected)
-        .into_iter()
-        .map(|(from, to)| json!({"from": from, "to": to}))
-        .collect();
-    Ok(Json(json!({ "ok": true, "suggestions": suggestions })))
-}
-
-/// Replacement pairs turning `original` into `corrected`: each changed span
-/// of a character diff, widened with unchanged neighbours to at least three
-/// characters so the rule does not fire on every occurrence of one
-/// character (`峰` → `丰` would; `张三峰` → `张三丰` does not).
-///
-/// Both inputs are capped at 2 000 chars (the LCS table is O(n·m) `u16`
-/// cells). Widening only consumes alphanumeric context, so punctuation and
-/// spaces bound a suggestion. Spans whose `from` is blank are dropped (an
-/// insertion with no context has nothing to match), as are no-op pairs.
-/// Each suggestion is a candidate `[text] replacements` entry; the page
-/// may turn same-length Chinese ones into hotwords instead.
-pub fn suggest_replacements(original: &str, corrected: &str) -> Vec<(String, String)> {
-    let a: Vec<char> = original.chars().take(2_000).collect();
-    let b: Vec<char> = corrected.chars().take(2_000).collect();
-    // LCS table, then walk it into aligned (a_index, b_index) matches.
-    let mut lcs = vec![vec![0_u16; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            lcs[i][j] = if a[i] == b[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-    let mut matches = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            matches.push((i, j));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    // Sentinel so the trailing changed span (after the last match) is emitted.
-    matches.push((a.len(), b.len()));
-    let is_word = |ch: char| ch.is_alphanumeric();
-    let mut suggestions = Vec::new();
-    let (mut previous_a, mut previous_b) = (0, 0);
-    for (match_a, match_b) in matches {
-        if match_a > previous_a || match_b > previous_b {
-            let (mut start_a, mut start_b) = (previous_a, previous_b);
-            let (mut end_a, mut end_b) = (match_a, match_b);
-            // Widen with shared context (equal on both sides) up to 3 chars.
-            while (end_a - start_a) < 3
-                && start_a > 0
-                && start_b > 0
-                && a[start_a - 1] == b[start_b - 1]
-                && is_word(a[start_a - 1])
-            {
-                start_a -= 1;
-                start_b -= 1;
-            }
-            while (end_a - start_a) < 3
-                && end_a < a.len()
-                && end_b < b.len()
-                && a[end_a] == b[end_b]
-                && is_word(a[end_a])
-            {
-                end_a += 1;
-                end_b += 1;
-            }
-            let from: String = a[start_a..end_a].iter().collect();
-            let to: String = b[start_b..end_b].iter().collect();
-            if !from.trim().is_empty() && from != to {
-                suggestions.push((from, to));
-            }
-        }
-        previous_a = match_a + 1;
-        previous_b = match_b + 1;
-    }
-    suggestions
-}
-
-/// Character error rate between two transcripts, ignoring punctuation,
-/// whitespace and letter case.
-///
-/// Levenshtein distance over the normalised characters (single-row DP)
-/// divided by the reference length. Empty reference: 0.0 if the hypothesis
-/// is empty too, else 1.0. Can exceed 1.0 when the hypothesis is much
-/// longer than the reference.
-pub fn cer(reference: &str, hypothesis: &str) -> f64 {
-    let normalize = |text: &str| -> Vec<char> {
-        text.chars()
-            .filter(|ch| ch.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    let (reference, hypothesis) = (normalize(reference), normalize(hypothesis));
-    if reference.is_empty() {
-        return if hypothesis.is_empty() { 0.0 } else { 1.0 };
-    }
-    let mut row: Vec<usize> = (0..=hypothesis.len()).collect();
-    for (i, r) in reference.iter().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-        for (j, h) in hypothesis.iter().enumerate() {
-            let substitution = diagonal + usize::from(r != h);
-            diagonal = row[j + 1];
-            row[j + 1] = substitution.min(row[j] + 1).min(row[j + 1] + 1);
-        }
-    }
-    row[hypothesis.len()] as f64 / reference.len() as f64
+    blocking(move || {
+        let suggestions = crate::text::vocabulary::suggest_replacements(
+            body["original"].as_str().unwrap_or_default(),
+            body["corrected"].as_str().unwrap_or_default(),
+        );
+        Ok(Json(json!({"ok": true, "suggestions": suggestions})))
+    })
+    .await
 }
 
 /// `POST /api/benchmark` (console API "Diagnostics"): body `{"limit": 10}`
@@ -1095,33 +918,19 @@ pub async fn benchmark(
         .and_then(|Json(body)| body["limit"].as_u64())
         .unwrap_or(10)
         .clamp(1, 50) as usize;
-    let page = state.store.query(500, None).map_err(ApiError::internal)?;
-    let samples: Vec<HistoryRecord> = page
-        .records
-        .into_iter()
-        .filter(|record| {
-            record
-                .audio_path
-                .as_deref()
-                .is_some_and(|path| Path::new(path).is_file())
-        })
-        .take(limit)
-        .collect();
-    if samples.is_empty() {
-        return Err(ApiError(
-            StatusCode::NOT_FOUND,
-            "no history records with saved audio".to_owned(),
-        ));
-    }
     let description = engine.describe();
     let resource = state.daemon()?.transcription_resource.clone();
     let (cancel, request) = tokio::sync::oneshot::channel::<()>();
-    let results = tokio::task::spawn_blocking(move || {
-        let mut results = Vec::with_capacity(samples.len());
-        for record in samples {
+    let results = blocking(move || {
+        let page = state.store.query(500, None)?;
+        let mut results = Vec::with_capacity(limit);
+        for record in page.records {
             let Some(path) = record.audio_path.as_deref() else {
                 continue;
             };
+            if !Path::new(path).is_file() {
+                continue;
+            }
             let decoded = WavSource::open(Path::new(path), 0)
                 .map_err(ApiError::bad_request)
                 .and_then(|source| decode_file(&engine, source, &resource, &|| cancel.is_closed()));
@@ -1138,24 +947,32 @@ pub async fn benchmark(
                     "rtf": decode_seconds / audio_seconds.max(0.01),
                     "reference": record.raw_text,
                     "text": text,
-                    "cer": cer(&record.raw_text, &text),
+                    "cer": crate::benchmark::replay_cer(&record.raw_text, &text),
                 }),
                 Err(error) if cancel.is_closed() => return Err(error),
                 Err(error) => json!({ "id": record.id, "error": error.1 }),
             };
             results.push(row);
+            if results.len() == limit {
+                break;
+            }
+        }
+        if results.is_empty() {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                "no history records with saved audio".into(),
+            ));
         }
         Ok(results)
     })
-    .await
-    .map_err(ApiError::internal)??;
+    .await?;
     drop(request);
     let mean = |field: &str| {
-        let values: Vec<f64> = results
+        let (sum, count) = results
             .iter()
             .filter_map(|row| row[field].as_f64())
-            .collect();
-        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+            .fold((0.0, 0), |(sum, count), value| (sum + value, count + 1));
+        (count != 0).then(|| sum / f64::from(count))
     };
     Ok(Json(json!({
         "ok": true,

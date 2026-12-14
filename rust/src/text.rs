@@ -28,10 +28,12 @@
 //! syllable has too many homophones to rewrite safely and non-Chinese
 //! characters have no pinyin. Other hotwords still bias the recognizers.
 
+use std::sync::LazyLock;
+
 use pinyin::ToPinyin;
 use regex::Regex;
 
-use crate::config::TextConfig;
+use crate::config::{TextConfig, TextReplacement};
 
 pub(crate) mod vocabulary;
 pub use vocabulary::{ScopedVocabulary, Terms};
@@ -43,24 +45,22 @@ pub struct TextCleaner {
     remove_fillers: bool,
     strip_trailing_period: bool,
     /// `(from, to)` literal pairs in config order.
-    replacements: Vec<(String, String)>,
+    replacements: Vec<TextReplacement>,
     /// Compiled `(pattern, replacement)` pairs in config order.
     rules: Vec<(Regex, String)>,
     /// Only the hotwords eligible for phonetic correction.
     hotwords: Vec<Hotword>,
     /// `[text].hotword_threshold`, validated to 0.5..=1.0.
     threshold: f32,
-    /// Matches "呃" runs (plus one trailing pause mark) anywhere.
-    filler: Regex,
-    /// Matches "嗯" runs only as a standalone interjection.
-    lone_filler: Regex,
 }
+
+static FILLER: LazyLock<Regex> = LazyLock::new(|| Regex::new("呃+[，、,]?").expect("static regex"));
+static LONE_FILLER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("(^|[。！？，、])嗯+[，。、,]").expect("static regex"));
 
 /// A hotword eligible for phonetic correction: its characters and their
 /// tone-less pinyin syllables, one per character.
 struct Hotword {
-    /// The word as configured (what gets inserted).
-    text: String,
     /// `text` as characters; its length is the window size.
     chars: Vec<char>,
     /// Plain pinyin per character, same length as `chars`.
@@ -103,28 +103,16 @@ impl TextCleaner {
                 // characters; other hotwords only bias the recognizer.
                 syllables
                     .filter(|syllables| syllables.len() >= 2)
-                    .map(|syllables| Hotword {
-                        text: word.clone(),
-                        chars,
-                        syllables,
-                    })
+                    .map(|syllables| Hotword { chars, syllables })
             })
             .collect();
         Ok(Self {
             remove_fillers: config.remove_fillers,
             strip_trailing_period: config.strip_trailing_period,
-            replacements: config
-                .replacements
-                .iter()
-                .map(|replacement| (replacement.from.clone(), replacement.to.clone()))
-                .collect(),
+            replacements: config.replacements.clone(),
             rules,
             hotwords,
             threshold: config.hotword_threshold,
-            // "呃" is a filler wherever it appears; drop a comma it leaves.
-            filler: Regex::new("呃+[，、,]?").expect("static regex"),
-            // "嗯" only as a standalone interjection (it can mean "yes").
-            lone_filler: Regex::new("(^|[。！？，、])嗯+[，。、,]").expect("static regex"),
         })
     }
 
@@ -144,14 +132,14 @@ impl TextCleaner {
         use crate::output::Step;
         match step {
             Step::Fillers if self.remove_fillers => {
-                let cleaned = self.filler.replace_all(text, "");
+                let cleaned = FILLER.replace_all(text, "");
                 // Keep the punctuation preceding an isolated 嗯.
-                let cleaned = self.lone_filler.replace_all(&cleaned, "$1");
+                let cleaned = LONE_FILLER.replace_all(&cleaned, "$1");
                 *text = tidy_punctuation(&cleaned);
             }
             Step::Hotwords if !self.hotwords.is_empty() => *text = self.correct_hotwords(text),
             Step::Replace => {
-                for (from, to) in &self.replacements {
+                for TextReplacement { from, to } in &self.replacements {
                     if !from.is_empty() && text.contains(from.as_str()) {
                         *text = text.replace(from.as_str(), to);
                     }
@@ -186,31 +174,10 @@ impl TextCleaner {
     /// Replace spans that sound like a hotword (same pinyin syllable count,
     /// similarity ≥ threshold) with the hotword, left to right.
     ///
-    /// Algorithm:
-    /// 1. Map every character of `text` to its tone-less pinyin syllable
-    ///    once (`None` for a non-Chinese character), so each comparison
-    ///    below is a slice lookup.
-    /// 2. Walk the text by character. At each position consider every
-    ///    hotword that still fits; the window is exactly as long as the
-    ///    hotword, so a hotword only ever replaces a span of its own length
-    ///    (no insertions or deletions).
-    /// 3. A window that already spells the hotword scores 2.0, above any
-    ///    phonetic score: the correct spelling is kept and consumed, which
-    ///    also stops a shorter hotword from rewriting part of it.
-    /// 4. Otherwise `similarity` averages the per-syllable scores; a window
-    ///    containing a non-Chinese character never matches, and scores
-    ///    below the threshold are dropped.
-    /// 5. The best-scoring hotword wins (ties go to the last one in config
-    ///    order, as `Iterator::max_by` returns the last maximum) and the
-    ///    cursor jumps past the window; with no candidate the character is
-    ///    copied and the cursor moves one step. Replaced spans therefore
-    ///    never overlap and the output is never rescanned.
+    /// Exact spelling outranks phonetic matches. Ties go to the last
+    /// configured word. A replacement is consumed once and never rescanned.
     fn correct_hotwords(&self, text: &str) -> String {
-        if self.hotwords.is_empty() {
-            return text.to_owned();
-        }
         let chars: Vec<char> = text.chars().collect();
-        // Step 1: syllables of the transcript, aligned with `chars`.
         let syllables: Vec<Option<&'static str>> = chars
             .iter()
             .map(|ch| ch.to_pinyin().map(|pinyin| pinyin.plain()))
@@ -221,24 +188,20 @@ impl TextCleaner {
             let best = self
                 .hotwords
                 .iter()
-                // Step 2: only hotwords whose window fits before the end.
                 .filter(|word| index + word.chars.len() <= chars.len())
                 .filter_map(|word| {
                     let span = &chars[index..index + word.chars.len()];
-                    // Step 3: exact spelling beats every phonetic candidate.
                     if span == word.chars.as_slice() {
                         return Some((word, 2.0)); // already correct: keep it
                     }
-                    // Step 4: mean syllable similarity against the threshold.
                     let window = &syllables[index..index + word.chars.len()];
                     let score = similarity(window, &word.syllables)?;
                     (score >= self.threshold).then_some((word, score))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
-            // Step 5: emit the winner and skip its span, or copy one char.
             match best {
                 Some((word, _)) => {
-                    out.push_str(&word.text);
+                    out.extend(&word.chars);
                     index += word.chars.len();
                 }
                 None => {
@@ -280,41 +243,26 @@ fn similarity(window: &[Option<&'static str>], target: &[&'static str]) -> Optio
     Some(total / target.len() as f32)
 }
 
-/// Collapse the confusable pinyin distinctions speakers and recognizers
-/// blur: retroflex initials, n/l, f/h, and front/back nasal finals.
-///
-/// Both syllables are normalized and then compared for equality, so the
-/// mapping only has to be consistent, not phonetically meaningful (`hua`
-/// becomes `fua`, which is no syllable, yet `hua` and `fa` still differ).
-/// Each rule runs once, in order, on the current string; a syllable has at
-/// most one initial and one final, so the rules never interact.
-fn normalize(syllable: &str) -> String {
-    let mut s = syllable.to_owned();
-    // Retroflex vs. dental initials (zh/z, ch/c, sh/s): the merger of many
-    // southern Mandarin accents.
-    for (from, to) in [("zh", "z"), ("ch", "c"), ("sh", "s")] {
-        if let Some(rest) = s.strip_prefix(from) {
-            s = format!("{to}{rest}");
-        }
+/// Compare an initial and a borrowed final without allocating strings in
+/// the hotword × transcript loop. The pinyin table supplies plain syllables.
+fn normalize(syllable: &str) -> (char, &str) {
+    let syllable = if ["ang", "eng", "ing"]
+        .iter()
+        .any(|ending| syllable.ends_with(ending))
+    {
+        &syllable[..syllable.len() - 1]
+    } else {
+        syllable
+    };
+    let mut chars = syllable.chars();
+    let initial = chars.next().expect("nonempty pinyin syllable");
+    let rest = chars.as_str();
+    match initial {
+        'z' | 'c' | 's' => (initial, rest.strip_prefix('h').unwrap_or(rest)),
+        'l' => ('n', rest),
+        'h' if !rest.is_empty() => ('f', rest),
+        _ => (initial, rest),
     }
-    // n/l initial merger (南/兰); both sides are mapped to `n`.
-    if let Some(rest) = s.strip_prefix('l') {
-        s = format!("n{rest}");
-    }
-    // h/f initial merger (湖/福); a bare `h` is left alone.
-    if let Some(rest) = s.strip_prefix('h') {
-        if !rest.is_empty() {
-            s = format!("f{rest}");
-        }
-    }
-    // Front/back nasal finals (an/ang, en/eng, in/ing), e.g. 问 `wen` heard
-    // as 翁 `weng`.
-    for (from, to) in [("ang", "an"), ("eng", "en"), ("ing", "in")] {
-        if let Some(stem) = s.strip_suffix(from) {
-            s = format!("{stem}{to}");
-        }
-    }
-    s
 }
 
 /// Fix punctuation left behind by removed fillers.

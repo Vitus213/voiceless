@@ -103,6 +103,7 @@ pub mod benchmark;
 pub mod benchmark_cmd;
 /// `pw-record` capture and the WAV-mirroring recorder decorator.
 pub mod capture;
+mod cloud_socket;
 /// Strict `config.toml` loading, validation and persistence.
 pub mod config;
 /// Loopback web console served by the daemon or `history serve`.
@@ -131,11 +132,7 @@ pub mod gguf_asr;
 pub mod history;
 /// `voiceless history` subcommands.
 pub mod history_cmd;
-/// evdev push-to-talk key listener.
-#[cfg(target_os = "linux")]
-pub mod hotkey;
-#[cfg(not(target_os = "linux"))]
-#[path = "desktop/native_hotkey.rs"]
+/// Shortcut bindings and platform input listeners.
 pub mod hotkey;
 /// Stop-to-inject latency gate (trial runner and percentiles).
 pub mod latency;
@@ -182,3 +179,4 @@ pub mod transcription_jobs;
 /// Versioned application installation and manager-aware updates.
 #[cfg(target_os = "linux")]
 pub mod update;
+mod wav;

@@ -145,6 +145,48 @@ fn send(fixture: &Fixture, method: &str, path: &str, body: Value) -> Result<Valu
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_edits_preserve_request_order_and_reject_partial_saves() {
+    let fixture = start().await;
+    let id = "abcdef01-2345-6789-abcd-ef0123456789";
+    let dir = fixture._root.path().join("meetings").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = json!({
+        "version":1, "id":id, "state":"completed", "pid":1, "started_at":"2026-01-01T00:00:00Z",
+        "tracks":[{"kind":"microphone","node":"mic","label":"Mic","status":"finalized","committed_bytes":4}]
+    });
+    std::fs::write(dir.join("meeting.json"), journal.to_string()).unwrap();
+    let paragraphs: Vec<_> = ["first", "last"].map(|s| json!({"id":s,"track":"microphone","start":0,"end":1,"text":s,"original":s,"speaker_source":"unknown"})).into();
+    let original = json!({"meeting_id":id,"revision":1,"title":"Draft","sources":[],"paragraphs":paragraphs,"highlights":null});
+    std::fs::write(dir.join("review.json"), original.to_string()).unwrap();
+    let path = format!("/api/meetings/{id}/review");
+    let edit = |target| {
+        json!({"action":"edit","revision":1,"title":"Edited","paragraphs":[
+            {"id":"last","text":"interim","confirm_speaker":true,"speaker":"Robin"},
+            {"id":target,"text":"opening","confirm_speaker":false},
+            {"id":"last","text":"closing","confirm_speaker":false}
+        ]})
+    };
+    assert_eq!(
+        send(&fixture, "POST", &path, edit("unknown"))
+            .unwrap_err()
+            .0,
+        400
+    );
+    let unchanged = get(&fixture, &path);
+    assert_eq!(unchanged["review"]["revision"], 1);
+    assert_eq!(unchanged["review"]["paragraphs"][1]["text"], "last");
+    let saved = send(&fixture, "POST", &path, edit("first")).unwrap();
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["paragraphs"][0]["text"], "opening");
+    assert_eq!(saved["paragraphs"][1]["text"], "closing");
+    assert_eq!(saved["paragraphs"][1]["speaker"], "Robin");
+    assert_eq!(get(&fixture, &path)["review"], saved);
+    assert_eq!(
+        send(&fixture, "POST", &path, edit("first")).unwrap_err().0,
+        409
+    );
+}
 async fn web_at(port: u16) -> std::process::Output {
     let root = tempdir().unwrap();
     tokio::time::timeout(
@@ -303,6 +345,372 @@ async fn history_records_audio_and_delete() {
     )
     .unwrap();
     assert_eq!(get(&fixture, "/api/totals")["records"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_model_read_returns_only_the_validated_cloud_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = start().await;
+    let url = format!("{}/api/config?cloud_model_only=true", fixture.base);
+    let request = || ureq::get(&url).set("X-Voiceless-Token", TOKEN);
+    assert_eq!(status(ureq::get(&url).call()), 403);
+    let expected = get(&fixture, "/api/config")["cloud"]["model"].clone();
+    let response = request().call().unwrap();
+    assert_eq!(response.header("Cache-Control"), Some("private, no-store"));
+    let body: Value = serde_json::from_reader(response.into_reader()).unwrap();
+    assert_eq!(body, json!({"cloud":{"model":expected}}));
+    std::fs::set_permissions(&fixture.config_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(status(request().call()), 500);
+    std::fs::set_permissions(&fixture.config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        &fixture.config_path,
+        "[asr]\nstreaming_backend = 'invalid'\n",
+    )
+    .unwrap();
+    assert_eq!(status(request().call()), 500);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_revalidation_follows_file_edits_and_errors() {
+    let fixture = start().await;
+    let request =
+        || ureq::get(&format!("{}/api/config", fixture.base)).set("X-Voiceless-Token", TOKEN);
+    let original = get(&fixture, "/api/config");
+    let tag = original["revision"].to_string();
+    for condition in [&tag, &format!("\"old\", W/{tag}"), "*"] {
+        let response = request().set("If-None-Match", condition).call().unwrap();
+        assert_eq!(response.status(), 304);
+        assert_eq!(response.header("ETag"), Some(tag.as_str()));
+        assert_eq!(response.header("Cache-Control"), Some("private, no-store"));
+        assert!(response.into_string().unwrap().is_empty());
+    }
+    let saved = send(
+        &fixture,
+        "PUT",
+        "/api/config",
+        json!({"revision":original["revision"],"fields":{"local.num_threads":6}}),
+    )
+    .unwrap();
+    assert_eq!(saved["config"]["local"]["num_threads"], 6);
+    std::fs::write(&fixture.config_path, "[local]\nnum_threads = 7\n").unwrap();
+    let updated = request().set("If-None-Match", &tag).call().unwrap();
+    assert_eq!(updated.status(), 200);
+    let next = updated.header("ETag").unwrap().to_owned();
+    let config: Value = serde_json::from_str(&updated.into_string().unwrap()).unwrap();
+    assert_ne!(next, tag);
+    assert_eq!(next, config["revision"].to_string());
+    assert_eq!(config["local"]["num_threads"], 7);
+    assert_eq!(config["cloud"]["api_key"], "");
+    std::fs::write(&fixture.config_path, "[invalid").unwrap();
+    assert!(status(request().set("If-None-Match", "*").call()) >= 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_previews_bound_text_but_keep_search_details_and_exports_complete() {
+    let fixture = start().await;
+    let store = HistoryStore::open(fixture._root.path().join("history.sqlite3")).unwrap();
+    let prefix = "语".repeat(241);
+    let text = format!("{prefix} finalneedle");
+    for _ in 0..2 {
+        store
+            .insert(
+                &HistoryEntry {
+                    raw_text: "rawneedle".into(),
+                    processed_text: Some("processed".into()),
+                    final_text: text.clone(),
+                    processing_mode: "quick".into(),
+                    status: "completed".into(),
+                    backend: "local-offline".into(),
+                    model: None,
+                    duration_seconds: None,
+                    audio_path: None,
+                },
+                "local-offline",
+            )
+            .unwrap();
+    }
+    let regular = get(&fixture, "/api/records?limit=1&q=finalneedle");
+    let recent = get(&fixture, "/api/records?limit=1&recent=true&q=finalneedle");
+    assert_eq!(recent["next_cursor"], regular["next_cursor"]);
+    let result = &recent["records"][0];
+    assert_eq!(result["final_text"], text);
+    for key in [
+        "id",
+        "created_at",
+        "duration_seconds",
+        "processing_mode",
+        "character_count",
+        "asr_provider",
+    ] {
+        assert_eq!(result.get(key), regular["records"][0].get(key), "{key}");
+    }
+    for key in [
+        "raw_text",
+        "processed_text",
+        "app_id",
+        "audio_path",
+        "has_audio",
+    ] {
+        assert!(result.get(key).is_none(), "unexpected {key}");
+    }
+    let preview = get(&fixture, "/api/records?limit=1&preview=true&q=finalneedle");
+    let row = &preview["records"][0];
+    assert_eq!(row["preview"], prefix);
+    assert_eq!(row["has_audio"], false);
+    for key in ["processing_mode", "app_id", "asr_provider"] {
+        assert_eq!(row.get(key), regular["records"][0].get(key), "{key}");
+    }
+    for key in ["raw_text", "processed_text", "final_text", "audio_path"] {
+        assert!(row.get(key).is_none(), "unexpected {key}");
+    }
+    assert_eq!(preview["next_cursor"], regular["next_cursor"]);
+    assert_eq!(
+        get(
+            &fixture,
+            "/api/records?limit=1&recent=true&preview=true&q=finalneedle"
+        ),
+        preview
+    );
+    let cursor = preview["next_cursor"].as_str().unwrap();
+    let older = get(
+        &fixture,
+        &format!("/api/records?limit=1&preview=true&q=finalneedle&cursor={cursor}"),
+    );
+    assert_ne!(older["records"][0]["id"], row["id"]);
+    assert_eq!(older["records"][0]["preview"], prefix);
+    let matches = get(&fixture, "/api/records?preview=true&q=rawneedle");
+    assert_eq!(matches["records"].as_array().unwrap().len(), 2);
+    let id = row["id"].as_str().unwrap();
+    let detail = get(
+        &fixture,
+        &format!("/api/records/{id}/revisions?include_record=true"),
+    );
+    assert_eq!(detail["record"], regular["records"][0]);
+    assert_eq!(detail["revisions"], json!([]));
+    let exported = send(
+        &fixture,
+        "POST",
+        "/api/history/export",
+        json!({"format":"json","ids":[id]}),
+    )
+    .unwrap();
+    assert_eq!(exported[0]["final_text"], text);
+    assert_eq!(exported[0]["raw_text"], "rawneedle");
+    assert_eq!(exported[0]["processed_text"], "processed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_exports_intersect_filters_and_never_expand_an_empty_selection() {
+    let fixture = start().await;
+    let records = get(
+        &fixture,
+        &format!("/api/records?token={TOKEN}&mode=quick&limit=1"),
+    );
+    assert_eq!(records["records"][0]["id"], fixture.record_id);
+    let export = |ids: Value, mode: &str| {
+        send(
+            &fixture,
+            "POST",
+            "/api/history/export",
+            json!({
+                "format": "json", "ids": ids, "filter": {"mode": mode}
+            }),
+        )
+        .unwrap()
+    };
+    let ids = json!([fixture.record_id, fixture.record_id, "missing"]);
+    let selected = export(ids.clone(), "quick");
+    assert_eq!(selected.as_array().unwrap().len(), 1);
+    assert_eq!(selected[0]["final_text"], "我去找张三峰");
+    assert_eq!(export(ids, "other"), json!([]));
+    assert_eq!(export(json!([]), "quick"), json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_access_is_independent_of_damaged_transcript_text() {
+    let fixture = start().await;
+    let db = rusqlite::Connection::open(fixture._root.path().join("history.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE recognition_history SET raw_text = CAST(x'ff' AS TEXT)",
+        [],
+    )
+    .unwrap();
+    let request =
+        |path: &str| ureq::get(&format!("{}{path}", fixture.base)).set("X-Voiceless-Token", TOKEN);
+    let audio_status = |id: &str| {
+        status(
+            request(&format!("/api/audio/{id}"))
+                .set("Range", "bytes=0-43")
+                .call(),
+        )
+    };
+    let id = &fixture.record_id;
+    assert_eq!(status(request("/api/records").call()), 500);
+    assert_eq!(audio_status(id), 206);
+    let peaks = get(&fixture, &format!("/api/records/{id}/waveform?buckets=1"));
+    assert_eq!(
+        serde_json::from_value::<[(f32, f32); 1]>(peaks).unwrap(),
+        [(0.0, 511.0 / 32768.0)]
+    );
+    assert_eq!(audio_status("unknown"), 404);
+    assert_eq!(audio_status("00000000-0000-0000-0000-000000000000"), 404);
+    db.execute("UPDATE recognition_history SET audio_path = NULL", [])
+        .unwrap();
+    assert_eq!(audio_status(id), 404);
+    assert_eq!(
+        status(request(&format!("/api/records/{id}/waveform")).call()),
+        404
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waveform_preview_covers_padded_metadata_tail_and_expiry() {
+    let fixture = start().await;
+    let path = fixture._root.path().join("sample.wav");
+    let route = format!("/api/records/{}/waveform", fixture.record_id);
+    let url = format!("{}{route}", fixture.base);
+    let request = |query: &str| ureq::get(&format!("{url}{query}")).set("X-Voiceless-Token", TOKEN);
+    assert_eq!(status(ureq::get(&url).call()), 403);
+    let mut wav = b"RIFF\0\0\0\0WAVEJUNK\x01\0\0\0x\0".to_vec();
+    wav.extend_from_slice(&wav_header(400, 16_000)[12..]);
+    for _ in 0..100 {
+        wav.extend_from_slice(&i16::MIN.to_le_bytes());
+        wav.extend_from_slice(&16384_i16.to_le_bytes());
+    }
+    let riff_size = (wav.len() as u32 - 8).to_le_bytes();
+    wav[4..8].copy_from_slice(&riff_size);
+    std::fs::write(&path, wav).unwrap();
+    assert_eq!(
+        get(&fixture, &format!("{route}?buckets=100")),
+        json!(vec![(-1.0, 0.5); 100])
+    );
+    let mut samples = wav_header(40_002, 16_000).to_vec();
+    samples.resize(44 + 40_000, 0);
+    samples.extend_from_slice(&i16::MIN.to_le_bytes());
+    std::fs::write(&path, samples).unwrap();
+    assert_eq!(
+        get(&fixture, &format!("{route}?buckets=2")),
+        json!([[0.0, 0.0], [-1.0, 0.0]])
+    );
+    let response = request("").call().unwrap();
+    assert_eq!(response.header("Cache-Control"), Some("private, no-store"));
+    assert_eq!(
+        serde_json::from_str::<Vec<(f32, f32)>>(&response.into_string().unwrap())
+            .unwrap()
+            .len(),
+        900
+    );
+    for query in ["?buckets=0", "?buckets=901"] {
+        assert_eq!(status(request(query).call()), 400);
+    }
+    std::fs::write(&path, b"damaged WAV").unwrap();
+    assert_eq!(status(request("").call()), 422);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status(request("").call()), 410);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_zip_delivers_complete_audio_and_rejects_excess_before_download() {
+    use std::io::Read;
+    use voiceless::history::retention::MAX_EXPORT_BYTES;
+
+    let fixture = start().await;
+    let path = fixture._root.path().join("sample.wav");
+    let audio = wav_bytes().repeat(1025);
+    std::fs::write(&path, &audio).unwrap();
+    let body = json!({"format":"txt", "include_audio":true}).to_string();
+    let export = || {
+        ureq::post(&format!("{}/api/history/export", fixture.base))
+            .set("X-Voiceless-Token", TOKEN)
+            .set("Content-Type", "application/json")
+    };
+    let archive = || {
+        let response = export().send_string(&body).unwrap();
+        assert_eq!(response.header("Content-Type"), Some("application/zip"));
+        let len = response
+            .header("Content-Length")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut bytes = Vec::new();
+        response.into_reader().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), len);
+        bytes
+    };
+    let bytes = archive();
+    let directory = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    assert_eq!(&bytes[directory - audio.len()..directory], audio);
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(MAX_EXPORT_BYTES)
+        .unwrap();
+    assert_eq!(status(export().send_string(&body)), 413);
+    std::fs::remove_file(path).unwrap();
+    let expired = archive();
+    assert!(!expired.windows(6).any(|w| w == b"audio/"));
+    let text = "我去找张三峰".as_bytes();
+    assert!(expired.windows(text.len()).any(|w| w == text));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrections_preserve_context_at_the_unicode_input_limit() {
+    let fixture = start().await;
+    let prefix = "界".repeat(1997);
+    let result = send(
+        &fixture,
+        "POST",
+        "/api/corrections",
+        json!({
+            "original": format!("{prefix}张三峰旧"), "corrected": format!("{prefix}张三丰新")
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        result["suggestions"],
+        json!([{"from":"张三峰", "to":"张三丰"}])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_ranges_preserve_bytes_across_chunks_and_handle_expiry() {
+    use std::io::Read;
+
+    let fixture = start().await;
+    let path = fixture._root.path().join("sample.wav");
+    let bytes = wav_bytes().repeat(140);
+    std::fs::write(&path, &bytes).unwrap();
+    let url = format!(
+        "{}/api/audio/{}.wav?token={TOKEN}",
+        fixture.base, fixture.record_id
+    );
+    let request = |range: &str| ureq::get(&url).set("Range", range);
+    for (range, code, expected) in [
+        ("bytes=1-3,8-10", 200, &bytes[..]),
+        ("bytes=-4", 200, &bytes[..]),
+        ("bytes=65535-131073", 206, &bytes[65535..=131073]),
+        ("bytes=131072-", 206, &bytes[131072..]),
+        ("bytes=131072-999999", 206, &bytes[131072..]),
+    ] {
+        let reply = request(range).call().unwrap();
+        assert_eq!(reply.status(), code, "{range}");
+        assert_eq!(reply.header("Cache-Control"), Some("private, no-store"));
+        assert_eq!(
+            reply
+                .header("Content-Length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            expected.len()
+        );
+        let mut data = Vec::new();
+        reply.into_reader().read_to_end(&mut data).unwrap();
+        assert_eq!(data.as_slice(), expected, "{range}");
+    }
+    std::fs::write(&path, []).unwrap();
+    assert_eq!(status(request("bytes=0-").call()), 416);
+    assert_eq!(ureq::get(&url).call().unwrap().status(), 200);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status(request("bytes=0-").call()), 410);
 }
 
 /// Reading masks the secret and reports `has_api_key`; writing `""` keeps
@@ -597,6 +1005,60 @@ async fn text_preview_uses_the_unsaved_rules() {
     )
     .unwrap_err();
     assert_eq!(code, 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vocabulary_preserves_import_conflicts_and_scoped_rule_order() {
+    let f = start().await;
+    let merged = send(
+        &f,
+        "POST",
+        "/api/text/vocabulary/merge",
+        json!({
+            "base": {"replacements": [{"from":"x","to":"first"},{"from":"x","to":"second"}]},
+            "incoming": {
+                "hotwords": [" alpha ", "alpha"],
+                "replacements": [{"from":"x","to":"first"},{"from":"x","to":"second"},
+                    {"from":"z","to":"ok"},{"from":"z","to":"conflict"}],
+                "rules": [{"pattern":"^q","replace":"new"},{"pattern":"^q","replace":"other"}]
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        merged["terms"],
+        json!({"hotwords":["alpha"],
+        "replacements":[{"from":"x","to":"first"},{"from":"x","to":"second"},{"from":"z","to":"ok"}],
+        "rules":[{"pattern":"^q","replace":"new"}]})
+    );
+    assert_eq!(
+        merged["report"],
+        json!({"added":3,"duplicates":2,"conflicts":[
+        {"kind":"replacement","key":"x"},{"kind":"replacement","key":"z"},{"kind":"regex","key":"^q"}]})
+    );
+    let config = json!({
+        "replacements":[{"from":"a","to":"global"},{"from":"both","to":"done"}],
+        "scopes":[
+            {"mode":"quick","project":"docs","terms":{"replacements":[{"from":"a","to":"both"}]}},
+            {"project":"docs","terms":{"replacements":[{"from":"a","to":"project"}]}},
+            {"mode":"quick","terms":{"replacements":[{"from":"a","to":"mode"}]}}
+        ]
+    });
+    for (mode, project, expected) in [
+        ("quick", "docs", "done"),
+        ("quick", "other", "mode"),
+        ("other", "docs", "project"),
+        ("other", "other", "global"),
+    ] {
+        let result = send(
+            &f,
+            "POST",
+            "/api/text/preview",
+            json!({"text":"a","mode":mode,"project":project,"config":config}),
+        )
+        .unwrap();
+        assert_eq!(result["text"], expected);
+    }
 }
 
 /// Custom mode create/update/delete round-trips and deleting a built-in is

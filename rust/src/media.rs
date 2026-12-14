@@ -118,13 +118,14 @@ fn cue_file(cue: Cue) -> std::io::Result<PathBuf> {
 }
 
 /// 16 kHz mono PCM16 WAV: each frequency for `each`, with short fades so
-/// the tone does not click. Pure (no I/O); the 44-byte header is written by
-/// hand to avoid a WAV dependency for two tiny files.
+/// the tone does not click.
 fn tone_wav(frequencies: &[f64], each: Duration) -> Vec<u8> {
-    const RATE: u32 = 16_000;
+    use crate::capture::{wav_header, SAMPLE_RATE as RATE};
     let per_tone = (RATE as f64 * each.as_secs_f64()) as usize;
     let fade = per_tone / 8;
-    let mut pcm = Vec::with_capacity(per_tone * frequencies.len() * 2);
+    let data_bytes = per_tone * frequencies.len() * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes);
+    wav.extend_from_slice(&wav_header(data_bytes as u64, RATE));
     for frequency in frequencies {
         for index in 0..per_tone {
             // Linear fade-in/out over the first and last eighth of each tone,
@@ -132,23 +133,9 @@ fn tone_wav(frequencies: &[f64], each: Duration) -> Vec<u8> {
             let envelope = (index.min(per_tone - index) as f64 / fade as f64).min(1.0);
             let phase = 2.0 * std::f64::consts::PI * frequency * index as f64 / RATE as f64;
             let sample = (phase.sin() * envelope * 0.4 * f64::from(i16::MAX)) as i16;
-            pcm.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&sample.to_le_bytes());
         }
     }
-    let mut wav = Vec::with_capacity(44 + pcm.len());
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16_u32.to_le_bytes());
-    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2_u16.to_le_bytes());
-    wav.extend_from_slice(&16_u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&pcm);
     wav
 }
 

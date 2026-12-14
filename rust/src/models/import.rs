@@ -293,26 +293,28 @@ impl ModelManager {
         let Ok(entries) = fs::read_dir(&self.versions_root) else {
             return Ok(Vec::new());
         };
-        let mut ids: Vec<String> = entries
+        let mut models: Vec<_> = entries
             .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|id| id.starts_with(IMPORTED_PREFIX) && id.ends_with("-gguf"))
+            .filter_map(|entry| self.imported_model(entry.file_name().to_str()?))
             .collect();
-        ids.sort();
-        let mut models = Vec::new();
-        for id in ids {
-            let Ok(Some(payload)) = self.resolve(&id) else {
-                continue;
-            };
-            let Ok(manifest) = read_manifest(&payload) else {
-                continue;
-            };
-            if let Ok(model) = recorded(&id, &manifest, &manifest.source_sha256) {
-                models.push(model);
-            }
-        }
+        models.sort_unstable_by(|a, b| a.spec.id.cmp(&b.spec.id));
         Ok(models)
+    }
+
+    pub(super) fn imported_model(&self, id: &str) -> Option<ImportedModel> {
+        if !id.starts_with(IMPORTED_PREFIX) || !id.ends_with("-gguf") {
+            return None;
+        }
+        super::validate_id(id).ok()?;
+        if !fs::symlink_metadata(self.versions_root.join(id))
+            .ok()?
+            .is_dir()
+        {
+            return None;
+        }
+        let payload = self.resolve(id).ok()??;
+        let manifest = read_manifest(&payload).ok()?;
+        recorded(id, &manifest, &manifest.source_sha256).ok()
     }
 
     /// Delete staged uploads whose importer is gone. A staged file is

@@ -126,11 +126,14 @@ pub trait BackendFactory {
 /// equal to `你好世界`. This is the "content" mode of `normalize.py`; it is
 /// what makes the CER punctuation- and spacing-agnostic.
 pub fn normalize_content(text: &str) -> String {
+    content_chars(text).collect()
+}
+
+fn content_chars(text: &str) -> impl Iterator<Item = char> + '_ {
     use unicode_normalization::UnicodeNormalization;
     text.nfkc()
         .flat_map(|ch| ch.to_lowercase())
         .filter(|ch| ch.is_alphanumeric())
-        .collect()
 }
 
 /// Character error rate: edit distance over reference length, computed on
@@ -140,33 +143,56 @@ pub fn normalize_content(text: &str) -> String {
 /// counted in `char`s after normalization. The value can exceed 1.0 when
 /// the hypothesis is much longer than the reference.
 pub fn cer(reference: &str, hypothesis: &str) -> f64 {
-    let reference = normalize_content(reference);
-    let hypothesis = normalize_content(hypothesis);
+    let reference: Vec<_> = content_chars(reference).collect();
     if reference.is_empty() {
         return 0.0;
     }
-    let distance = edit_distance(&reference, &hypothesis);
-    distance as f64 / reference.chars().count() as f64
+    let hypothesis: Vec<_> = content_chars(hypothesis).collect();
+    edit_distance(&reference, &hypothesis) as f64 / reference.len() as f64
 }
 
-/// Levenshtein distance over `char`s with a two-row DP table (unit cost for
-/// insert, delete and substitute).
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b_chars.len()).collect();
-    for (i, char_a) in a.chars().enumerate() {
-        let mut current = vec![i + 1];
-        for (j, char_b) in b_chars.iter().enumerate() {
-            let cost = if char_a == *char_b { 0 } else { 1 };
-            current.push(
-                (previous[j + 1] + 1)
-                    .min(current[j] + 1)
-                    .min(previous[j] + cost),
-            );
-        }
-        previous = current;
+/// Historical replay ignores punctuation and case but preserves character width.
+/// Unlike corpus scoring, a nonempty result for an empty reference scores one.
+pub(crate) fn replay_cer(reference: &str, hypothesis: &str) -> f64 {
+    let normalize = |text: &str| -> Vec<char> {
+        text.chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let (a, b) = (normalize(reference), normalize(hypothesis));
+    if a.is_empty() {
+        return if b.is_empty() { 0.0 } else { 1.0 };
     }
-    previous[b_chars.len()]
+    edit_distance(&a, &b) as f64 / a.len() as f64
+}
+
+/// Keep a single Levenshtein row for the shorter, differing span.
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let prefix = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, r) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, h) in b.iter().enumerate() {
+            let substitution = diagonal + usize::from(r != h);
+            diagonal = row[j + 1];
+            row[j + 1] = substitution.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[b.len()]
 }
 
 /// Read a JSONL corpus file into entries, in file order.
@@ -264,7 +290,7 @@ pub fn run_asr_benchmark_split<F: BackendFactory>(
     split: &str,
     chunk_interval: Duration,
 ) -> BenchmarkReport {
-    let mut samples = Vec::new();
+    let mut samples = Vec::with_capacity(entries.len());
     let mut failures = 0;
     for (index, entry) in entries.iter().enumerate() {
         // Linear lookup is fine for a few dozen samples; a missing id
@@ -272,10 +298,10 @@ pub fn run_asr_benchmark_split<F: BackendFactory>(
         let pcm = pcm_by_id
             .iter()
             .find(|(id, _)| id == &entry.id)
-            .map(|(_, pcm)| pcm.clone())
+            .map(|(_, pcm)| pcm.as_slice())
             .unwrap_or_default();
         let started = std::time::Instant::now();
-        let outcome = factory.replay(index, &pcm, chunk_interval);
+        let outcome = factory.replay(index, pcm, chunk_interval);
         let latency = started.elapsed().as_secs_f64();
         match outcome {
             Ok(transcript) => {

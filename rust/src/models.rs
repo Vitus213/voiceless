@@ -90,6 +90,14 @@ const MANIFEST_NAME: &str = "manifest.json";
 /// imported (`gguf_asr::MODEL_FILE`).
 pub const GGUF_MODEL_FILE: &str = "model.gguf";
 
+pub(crate) const PARAFORMER: &str = "streaming-paraformer-bilingual-zh-en";
+pub(crate) const VAD_MODEL: &str = "silero-vad";
+pub(crate) const GTCRN: &str = "gtcrn";
+const QWEN_LARGE: &str = "qwen3-asr-1.7b-gguf";
+const QWEN_SMALL: &str = "qwen3-asr-0.6b-gguf";
+const QWEN_ONNX: &str = "qwen3-asr-0.6b-int8";
+const SENSE_VOICE: &str = "sense-voice-int8";
+
 /// One pinned catalog entry: everything needed to fetch, verify, unpack and
 /// later re-verify a model. Built by the `*_spec()` constructors below;
 /// tests construct their own entries around fixture archives.
@@ -154,7 +162,7 @@ pub enum ArchiveType {
 /// `benchmark asr --backend local-streaming`. Not a `[local].model` value.
 pub fn streaming_paraformer_spec() -> ModelSpec {
     ModelSpec {
-        id: "streaming-paraformer-bilingual-zh-en".to_owned(),
+        id: PARAFORMER.to_owned(),
         version: "asr-models-2024-03-10".to_owned(),
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2".to_owned(),
         sha256_sri: "sha256-VGKh/OQmk96uVyrx6MRocSSxKqhf5h/00xaLtSgOIF8=".to_owned(),
@@ -208,7 +216,7 @@ const UNVERIFIED_LICENSE: &str =
 /// family. Segments are capped at ~25 s by the export (15 s default).
 pub fn qwen3_asr_spec() -> ModelSpec {
     ModelSpec {
-        id: "qwen3-asr-0.6b-int8".to_owned(),
+        id: QWEN_ONNX.to_owned(),
         version: "asr-models-2026-03-25".to_owned(),
         url: format!("{SHERPA_RELEASE}/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2"),
         sha256_sri: "sha256-OT+KFOL1+5Z0aqqzQpl6QGQQAfvVv5WSoICoMpF47pY=".to_owned(),
@@ -261,7 +269,7 @@ pub fn qwen3_asr_spec() -> ModelSpec {
 /// `tokens.txt`. The smallest ASR download in the catalog (~166 MB).
 pub fn sense_voice_spec() -> ModelSpec {
     ModelSpec {
-        id: "sense-voice-int8".to_owned(),
+        id: SENSE_VOICE.to_owned(),
         version: "asr-models-2025-09-09".to_owned(),
         url: format!(
             "{SHERPA_RELEASE}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
@@ -317,7 +325,7 @@ const HF: &str = "https://huggingface.co";
 /// (`gguf_asr::MODEL_FILE`).
 pub fn qwen3_asr_1_7b_gguf_spec() -> ModelSpec {
     ModelSpec {
-        id: "qwen3-asr-1.7b-gguf".to_owned(),
+        id: QWEN_LARGE.to_owned(),
         version: "Q8_0".to_owned(),
         url: format!(
             "{HF}/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf"
@@ -338,7 +346,7 @@ pub fn qwen3_asr_1_7b_gguf_spec() -> ModelSpec {
 /// choice for GPUs with less memory or for CPU decoding.
 pub fn qwen3_asr_0_6b_gguf_spec() -> ModelSpec {
     ModelSpec {
-        id: "qwen3-asr-0.6b-gguf".to_owned(),
+        id: QWEN_SMALL.to_owned(),
         version: "Q8_0".to_owned(),
         url: format!(
             "{HF}/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
@@ -362,7 +370,7 @@ pub fn qwen3_asr_0_6b_gguf_spec() -> ModelSpec {
 /// it is an `ArchiveType::File` entry with an unversioned release label.
 pub fn silero_vad_spec() -> ModelSpec {
     ModelSpec {
-        id: "silero-vad".to_owned(),
+        id: VAD_MODEL.to_owned(),
         version: "asr-models".to_owned(),
         url: format!("{SHERPA_RELEASE}/silero_vad.onnx"),
         sha256_sri: "sha256-niRJ4Qh0ltjUyrqQfyPgvT942R+lUkebucI6wJy7H9Y=".to_owned(),
@@ -378,7 +386,7 @@ pub fn silero_vad_spec() -> ModelSpec {
 /// GTCRN streaming speech enhancement for `[local].denoise`.
 pub fn gtcrn_spec() -> ModelSpec {
     ModelSpec {
-        id: "gtcrn".to_owned(),
+        id: GTCRN.to_owned(),
         version: "speech-enhancement-models".to_owned(),
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx".to_owned(),
         sha256_sri: "sha256-53YDrAwj2sMifdLXE1s6WFy+4meQSK7PqIZlfTrhtTQ=".to_owned(),
@@ -391,21 +399,21 @@ pub fn gtcrn_spec() -> ModelSpec {
     }
 }
 
-/// The whole pinned catalog, in the order `model list` and the console
-/// show it: streaming Paraformer first, then the GGUF (GPU) models, then
-/// the Sherpa-ONNX offline models, the VAD and the speech denoiser. Ids are unique; lookups
-/// (`installed_model_dir`, `model_cmd::find_spec`, `stream.rs`) take the
-/// first match.
+// Keep display order while constructing only the requested spec on lookup.
+type CatalogEntry = (&'static str, fn() -> ModelSpec);
+const CATALOG: &[CatalogEntry] = &[
+    (PARAFORMER, streaming_paraformer_spec),
+    (QWEN_LARGE, qwen3_asr_1_7b_gguf_spec),
+    (QWEN_SMALL, qwen3_asr_0_6b_gguf_spec),
+    (QWEN_ONNX, qwen3_asr_spec),
+    (SENSE_VOICE, sense_voice_spec),
+    (VAD_MODEL, silero_vad_spec),
+    (GTCRN, gtcrn_spec),
+];
+
+/// Pinned models in `model list` and console order.
 pub fn catalog() -> Vec<ModelSpec> {
-    vec![
-        streaming_paraformer_spec(),
-        qwen3_asr_1_7b_gguf_spec(),
-        qwen3_asr_0_6b_gguf_spec(),
-        qwen3_asr_spec(),
-        sense_voice_spec(),
-        silero_vad_spec(),
-        gtcrn_spec(),
-    ]
+    CATALOG.iter().map(|(_, build)| build()).collect()
 }
 
 /// Failures of the model manager. `Display` strings are what the CLI and
@@ -917,16 +925,10 @@ impl ModelManager {
     /// The spec of `id` in this store: a catalog entry, else an imported
     /// model. `None` for any other id.
     pub fn find_spec(&self, id: &str) -> Option<ModelSpec> {
-        catalog()
-            .into_iter()
-            .find(|spec| spec.id == id)
-            .or_else(|| {
-                self.list_imported()
-                    .ok()?
-                    .into_iter()
-                    .find(|model| model.spec.id == id)
-                    .map(|model| model.spec)
-            })
+        CATALOG
+            .iter()
+            .find_map(|(key, build)| (*key == id).then(build))
+            .or_else(|| self.imported_model(id).map(|model| model.spec))
     }
 
     /// Delete the staging directories of installs that no longer run:
@@ -1024,21 +1026,13 @@ impl ModelManager {
                 report.missing.push(required.clone());
             }
         }
-        // Strays: anything on disk the manifest did not record or the
-        // catalog does not allow. The two conditions usually coincide, hence
-        // the sort + dedup.
         for entry in walk_relative(payload)? {
-            if entry == MANIFEST_NAME {
-                continue;
-            }
-            if !manifest.files.contains_key(&entry) {
-                report.extra.push(entry.clone());
-            }
-            if !spec.allowed_members.contains(&entry) {
+            if entry != MANIFEST_NAME
+                && (!manifest.files.contains_key(&entry) || !spec.allowed_members.contains(&entry))
+            {
                 report.extra.push(entry);
             }
         }
-        report.extra.sort();
         report.extra.dedup();
         Ok(report)
     }
@@ -1414,6 +1408,10 @@ pub fn installed_model_dir(id: &str) -> Result<PathBuf, String> {
         Err(ModelError::UnknownId(_)) => Err(format!("unknown model id: {id}")),
         Err(error) => Err(error.to_string()),
     }
+}
+
+pub(crate) fn installed_vad() -> Result<PathBuf, String> {
+    installed_model_dir(VAD_MODEL).map(|path| path.join("silero_vad.onnx"))
 }
 
 /// Lease models of the default store for as long as the caller runs them
