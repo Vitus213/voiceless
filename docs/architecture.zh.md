@@ -49,11 +49,13 @@ daemon 在运行且 `stream` 要用本地后端时，CLI 不会再加载第二�
 | 入口 | `main.rs`、`lib.rs` | clap 命令树、退出码、crate 文档 |
 | 会话核心 | `coordinator.rs`、`session.rs`、`capture.rs`、`stream.rs`、`engine.rs` | `run_session`（唯一的副作用边界）、转写累加器、带 `WavRecorder` 的 `pw-record` 采集、后端选择与回退、注入方式、热引擎句柄 |
 | 流式后端 | `realtime.rs`、`doubao.rs`、`local_asr.rs`、`offline_asr.rs`、`gguf_asr.rs` | DashScope 实时 WebSocket、火山引擎豆包二进制协议、Sherpa-ONNX 在线 Paraformer、VAD 分段的离线解码器（Sherpa 离线或 transcribe.cpp GGUF） |
-| 批量 | `batch.rs`、`batch_cmd.rs` | WAV 解析、DashScope 多模态批量、Sherpa SenseVoice |
+| 音频输入 | `wav.rs`、`capture.rs` | RIFF 分块读取、PCM 采集、样本转换与录音文件头 |
+| 批量 | `batch.rs`、`batch_cmd.rs` | 批量格式校验、DashScope 多模态批量、Sherpa SenseVoice |
 | 文本 | `text.rs`、`processing.rs`、`modes.rs` | `[text]` 清理、经 OpenAI 兼容或 Ollama API 的 LLM 模式、模式仓库 |
 | daemon 与桌面 | `daemon.rs`、`ctl.rs`、`hotkey.rs`、`media.rs`、`fcitx5.rs`、`doctor.rs` | gateway 状态机、D-Bus 接口、热键手势机、门户快捷键、MPRIS 暂停与提示音、带有序预编辑的 Fcitx5 桥接客户端、依赖检查 |
-| 控制台 | `console/mod.rs`、`console/library.rs`、`console/settings.rs`、`assets/console/` | 带回环/令牌/来源守卫的 axum 路由、实时 SSE、历史与音频、配置读写、模型、模式、诊断；内嵌单页应用 |
-| 持久化 | `config.rs`、`history.rs`、`models.rs` | 带 0600 密钥门禁的严格 TOML schema、SQLite 历史（schema v2）、带校验安装的固定模型目录 |
+| HTTP | `console/` | 回环地址、令牌与来源检查，SSE、配置脱敏、JSON 响应与音频区间传输 |
+| 配置 | `config.rs`、`config/store.rs` | CLI、daemon 和 HTTP 共用的 TOML 校验、文件权限、写锁、修订检查、字段冲突与引擎重载判断 |
+| 存储 | `history.rs`、`history/`、`models.rs` | SQLite 历史与版本（schema v4）、筛选、保留策略、导出、带校验的模型安装 |
 | 质量门禁 | `benchmark.rs`、`benchmark_cmd.rs`、`latency.rs`、`latency_cmd.rs` | 对语料回放的 CER、分阶段打时间戳的延迟试验、阈值与版本化报告 |
 | CLI 适配 | `model_cmd.rs`、`mode_cmd.rs`、`history_cmd.rs` | 打印表格或 `--json` 的薄封装 |
 
@@ -131,8 +133,15 @@ daemon 另加 `state`、`session`（指标）和 `log` 行。`voiceless ctl watc
 | `local-streaming` | `local_asr.rs` | `[asr] local_model_dir` 或托管模型 | Sherpa-ONNX `streaming-paraformer-bilingual-zh-en` | 在线识别器局部 / 端点检测后的最终 |
 | `local-offline` | `offline_asr.rs`（带 `transcribe` feature 时加 `gguf_asr.rs`） | `[local] model`、`provider`、`num_threads`、`partial_interval_ms`、`max_segment_seconds`、热词 | transcribe.cpp 在 CPU 或 CUDA 上运行 `qwen3-asr-1.7b-gguf` / `qwen3-asr-0.6b-gguf`，Sherpa-ONNX 在 CPU 上运行 `qwen3-asr-0.6b-int8` / `sense-voice-int8` | 每 `partial_interval_ms` 重解码当前开放段 / 每个 VAD 闭合段的最终解码 |
 
+两种云端后端共用 `cloud_socket.rs` 的有界 WebSocket 队列和收发任务。握手、就绪条件与
+编解码由各自协议负责。取消后停止接收新音频，丢弃未成包的尾段，发完已排队的帧再关闭连接。
+
 批量（`[asr] batch_backend`）：`cloud` 用 DashScope 多模态 API，`local` 用
 Sherpa-ONNX SenseVoice。`transcribe` 与 `record` 共用 `batch.rs`。
+
+批量命令和基准测试接受 16 kHz 单声道 PCM16，读取样本时会跳过 WAV 的额外分块。
+本地批量识别仍需要完整的浮点样本。云端批量识别上传含元数据的原文件，重试时复用同一份编码请求。
+文件导入与历史波形共用 RIFF 读取逻辑，要求音频帧完整。导入还支持多声道混音和重采样。
 
 ### 5.1 回退
 
@@ -150,14 +159,20 @@ Silero VAD（512 采样窗口）在停顿处切分音频流。保留 10 个窗�
 慢解码不会卡住采集；期间排队的音频在下次局部前合并。支持上下文的解码器会
 收到最近 120 个确认字符，保持分段连贯。`[text] hotwords` 会并入识别器的热词表
 （对支持偏置的模型生效）。
+合并时只为本次传入的键建立临时索引。新词保持输入顺序。作用域覆盖第一条同名规则并保留其位置，
+导入则保留原值，按输入顺序报告冲突。
 
 ### 5.3 热引擎
 
-`engine::WarmEngine` 由 daemon 加载一次（`spawn_blocking`），通过
-`stream::SessionEnv` 借给每次会话。只有模型、设备、线程数和热词都与当前配置
-一致时会话才复用它，否则在工作线程上冷加载。daemon 加载时已经校验过模型文件，
-所以热会话跳过每次会话对 1–2 GB 权重的哈希检查。`POST /api/engine/reload`
-先释放旧引擎，腾出显存给新引擎。
+守护进程通过 `stream::SessionEnv` 把 `engine::WarmEngine` 借给每次会话。
+实时听写、历史重转写和文件任务可共享已校验的主模型或预览模型。复用时核对模型和
+请求的设备，Sherpa 还要核对线程数，Sherpa Qwen 还要核对热词。GGUF 不同词库共享一个
+原生会话，加载线程用静音验证新词库，成功后再启用。各解码器保留独立词库，每段结束后清空
+上下文提示。指定语言时单独加载识别器。每次会话独立创建语音活动检测器。
+
+应用已保存的设置会更新分段上限和模型占用状态，兼容的解码器继续驻留。强制重载会
+重新校验并加载所有必需模型。新设置成功生效前保留旧引擎，因此不兼容的切换和强制
+重载可能暂时需要容纳两套权重。后台文件任务只锁定所用模型和语音活动检测模型。
 
 ## 6. 文本管道
 
@@ -207,8 +222,9 @@ Fcitx5 也可以通过桥接确认原输入上下文。焦点改变或无法确�
 
 ## 8. daemon
 
-`daemon::serve` 加载配置、加载热引擎、启动会话指标跟踪、在 `[console] enabled`
-时启动控制台，然后进入 gateway 循环。
+`daemon::serve` 读取配置、预热引擎，并按 `[console] enabled` 设置启动控制台。
+网关等待控制命令、当前会话结束或待应用配置加载完成。只有空闲时才会切换配置。
+等待期间收到控制命令，网关会保留正在加载的任务，待会话结束后处理结果。
 
 使用 `local-streaming` 时，常驻进程保留已加载的 Paraformer 模型，每次录音创建独立
 的 Sherpa 流。重新加载引擎可应用新的模型目录或新激活的托管模型。控制台的录音重转写和
@@ -230,9 +246,9 @@ Fcitx5 也可以通过桥接确认原输入上下文。焦点改变或无法确�
   松开则继续录音直到下次按下（短按切换）；录音中任何按下都停止。
 - **门户。** `GlobalShortcuts` 尽力而为：合成器没有门户后端时 daemon 记录日志，
   依赖调用 `voiceless ctl` 的合成器绑定。
-- **事件。** 每个会话事件在一条广播通道上发布；D-Bus 任务把每行转发为
-  `Event` 信号，控制台转发为 SSE，`track_sessions` 推导每次会话的指标
-  （音频秒数、停止到最终的延迟、字符数），以 `session` 事件和 `Status` 发布。
+- **事件。** 网关先发布 `stopping`，再通知会话停止。有文本的正常听写定稿时，
+  会话直接更新 `last_session` 并发布 `session` 事件。D-Bus 或 SSE 订阅者处理积压时，
+  统计仍会更新，重连后的快照会带上最近一次的完整指标。
 - **会话副作用。** `[audio] pause_media` 时会话暂停所有正在播放的 MPRIS
   播放器，结束后只恢复那些；`[audio] cues` 通过 `pw-play` 播放起止提示音。
 - **重载。** `POST /api/engine/reload` 重读配置、重载引擎、重启热键监听，
@@ -247,8 +263,15 @@ axum 路由。守卫按顺序：`Host` 头必须是所服务端口上的回环�
 `EventSource` 与 `<audio>` URL 的 `?token=`（否则 403；令牌内嵌在页面里，
 跨站文档读不到）；带 `Origin` 的写请求必须来自控制台自己的来源。密钥只写
 不读。设置用 `toml_edit` 补丁进 `config.toml`，注释得以保留，写入前用正常
-加载器校验，响应里说明是否需要重载引擎。页面是用 `include_str!` 内嵌的
-零依赖单页应用。路由见 [`console-api.md`](console-api.md)。
+加载器校验，响应里说明是否需要重载引擎。Vite 从 `frontend/src` 构建内嵌页面。
+`main.ts` 负责导航，`console.js` 管理会话与录音控件，各页面共用 `api.js`
+和基础控件。页面隐藏时暂停定时刷新。路由见 [`console-api.md`](console-api.md)。
+
+历史列表使用 `preview=true` 读取摘要。展开时在同一个 SQLite 事务中读取当前记录和版本，
+拿到完整记录后才能复制和纠错。收起时移除全文和版本对比，迟到的响应不会覆盖重新展开的
+记录。播放器由页面管理，收起记录后仍能播放。
+历史、词库预览和诊断共用文本比较。两段文字的字符数乘积超过 400 万时，先分离相同的
+开头和结尾。若中间部分仍超过上限，只把这一段标成整段替换。
 
 总览页读取 `/api/stats` 和 `/api/records` 返回的最近六条听写。历史库按浏览器提供的
 固定 UTC 偏移汇总每日听写、两个七天窗口与连续天数。Fcitx5 快照按主机本地日期记录手动
@@ -257,8 +280,20 @@ axum 路由。守卫按顺序：`Host` 头必须是所服务端口上的回环�
 
 Web 控制台之外还有两个原生前端。`voiceless-desktop`（`desktop/`，Tauri 2）是随包发布的
 桌面宿主：一个显示守护进程所提供控制台的窗口，外加托盘。`voiceless-ui`（GPUI）是独立的
-crate：自己绘制界面，直接读取同一份 SQLite 历史和 `config.toml`，并控制同一个 D-Bus
-接口，不经过 Web 控制台。见 [`desktop-client.md`](desktop-client.md)。
+crate，自行绘制界面，通过回环 HTTP 与 SSE 连接 daemon。每个窗口统一处理一次会话事件，
+首次试说、识别引擎和实时页共享当前状态。未保存的设置和可编辑的试说结果仍由各页保存。
+SSE 和 D-Bus 共用听写文本解析。窗口在阶段变化时复用已确认和临时文本，终稿到达时替换
+两段文字，取消时清空。
+每次加载配置都会向守护进程核对。同一连接尚有草稿时，客户端用 `If-None-Match` 发送带引号的修订号。
+服务端检查权限并计算当前文件的修订号。已验证过的版本匹配时，跳过 TOML 解析并返回空响应体。
+收到完整响应时，修订号和生效值都相同的编辑器共享同一份只读数据。
+最后一个草稿释放后，客户端不再保留这份数据。
+
+桌面页面负责准备文件操作所需的数据和处理结果。公共界面层在窗口线程打开对话框，将导入和
+导出工作交给后台线程。平台层校验路径并从读取器写入目标文件，历史归档可从临时文件直接
+复制到磁盘，无需在内存中保存完整副本。取消对话框保留原有草稿。
+服务不可用时可通过 SQLite、配置文件和 D-Bus
+获取部分数据。见 [`desktop-client.md`](desktop-client.md)。
 
 ## 10. 持久化与 XDG 布局
 
@@ -309,6 +344,37 @@ cache   ${XDG_CACHE_HOME:-~/.cache}/voiceless/       model-downloads/
 
 报告写到 `scripts/asr_benchmark/reports/`。缺凭据、模型或 Wayland 会话时
 命令以 2 退出并把报告标为 `unverified`；绝不报告没有实测的通过。
+
+### 控制台回归检查
+
+在空闲的 Linux 主机上运行 `python3 scripts/asr_benchmark/console.py <基线程序> <候选程序>`。
+两个程序使用相同的构建模式和功能开关。每次测量都在独立临时目录中创建 5,000 条记录，
+通过随机回环端口从 64 MiB 文件读取 4 KiB、汇总 182 天数据、获取 1,000 条记录、
+修改 2,000 字文本的末字，再导出选中录音并核对 ZIP 目录、CRC 和录音引用。
+
+历史存储层负责向可定位的目标写入数据。控制台在输出超过 256 KiB 后转用匿名临时文件，
+发送响应头之前完成 ZIP 有效载荷大小检查。文件传输和音频播放共用 64 KiB 分块读取。
+桌面端在用户选择保存位置时持有临时文件。浏览器仍使用 Blob，Rust 的 `HistoryStore::export`
+接口仍返回完整字节。`--check-export-memory` 检查导出阶段的服务进程峰值增量。
+挂在 tmpfs 上的临时目录仍会占用系统内存。
+
+前四项各请求 5、7、5、3 次，比较毫秒中位数。导出只取一次样本。`peak_kib` 记录每个阶段
+结束时服务进程的累计内存峰值 `VmHWM`。首项减去 `initial_peak_kib` 可看出定位播放带来的
+峰值增量。如果增量随文件大小等比例增长，或相同输入下反复出现延迟增加，应排查原因。
+听写准确率和上屏延迟单独使用上表中的门禁测量。
+[同机对照数据](../scripts/asr_benchmark/README.md#2026-12-12-linux-本地控制台对照)还包含一段独立的本地语音回放。
+
+### 同类产品工作流
+
+下表依据各产品公开资料列出回归场景。比较速度和准确率时，还需统一音频、硬件、模型、语言和上屏目标。
+
+| 公开资料 | Voiceless 对照场景 | 还需对照 |
+| --- | --- | --- |
+| [Handy](https://github.com/cjpais/Handy/blob/main/README.md) | 按住或切换录音、本地语音活动检测和识别 | 不同操作系统与设备的延迟 |
+| [Hex](https://github.com/anomalyco/hex/blob/dev/README.md) | 重贴、历史检索、按应用处理、屏幕标注和会议 | 网站级规则及 SDK 覆盖 |
+| [Voxtype](https://github.com/peteonrails/voxtype/blob/main/README.md) | Linux 上屏回退、本地引擎、会议录制 | 空闲卸载与长期驻留内存 |
+| [Wispr Flow](https://wisprflow.ai/) | 词库、去语气词、输出风格 | 移动端同步和常用片段 |
+| [Superwhisper](https://superwhisper.com/) | 本地和云端模式、应用规则、文件与会议转写 | 同一输入的转写质量与完成时间 |
 
 ## 13. 打包
 

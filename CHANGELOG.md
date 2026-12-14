@@ -30,6 +30,119 @@ the day the work landed on `main`; commit hashes refer to
   controls as JSON for integrations such as the Noctalia panel. `--summary-json`
   and `--donut` use runtime statistics when available and fall back to local history.
 
+### Changed
+
+- Large vocabularies merge faster before dictation. Import still keeps existing
+  entries and reports conflicting replacements and rules in input order.
+- Switching hotwords on the same GGUF model and device now reuses its loaded
+  weights. Existing jobs keep their own vocabulary.
+- Web meeting review keeps edits and summary selections across ranges of 24
+  segments. You can still open the full transcript, rename speakers throughout
+  a meeting and export the complete review.
+- Opening a new desktop page no longer refreshes the appearance of hidden
+  editors. Theme and language changes still reach retained pages.
+- The desktop stops receiving duplicate D-Bus transcripts while connected to
+  the console. Live warnings follow the active session and D-Bus updates resume
+  when the event stream closes. Live status and fallback delivery messages
+  follow the desktop language.
+- Desktop settings conflicts now show changed list entries by position. Review
+  them four at a time before adopting current values or confirming overwrite.
+- Web file results open 24 segments at a time. Choose a segment range or
+  **Show full transcript** to search the whole recording. Exports always
+  include all committed segments. Other jobs can progress without refreshing
+  the transcript you are reading.
+- Desktop file results and meeting review open long transcripts in pages.
+  Corrections, speaker labels and highlight selections persist across pages.
+- Opening another settings page can reuse an unchanged configuration without
+  downloading a large vocabulary again. Older consoles still return full settings.
+- Desktop Settings uses the window's connected console for reading, saving and
+  applying changes. Editors share identical settings while keeping drafts separate.
+- Desktop File transcription, Meeting capture and Meeting review pause periodic
+  requests when you switch away. Meeting capture shows the first matching
+  recording list without waiting for a second refresh.
+- First phrase now shows the current microphone level when opened during
+  practice. Opening Recognition engine loads the model catalog once.
+- Desktop History loads short previews and fetches full text when you open a
+  record. Search and export still use the entire transcript. Long lists draw
+  only nearby rows, keep your place when you return, and keep the export button
+  visible as you select records across pages.
+- Long transcripts and version comparisons open in readable sections. Copy and
+  correction stay above the text and work on the whole transcript.
+- The desktop vocabulary editor opens one page of entries at a time. Switch
+  between hotwords, replacements and regular expressions without losing edits.
+- The desktop prepares vocabulary and diagnostic exports in the background.
+- Desktop settings saves use less temporary memory for large vocabularies.
+  Undoing an unrelated edit while saving now preserves the daemon's latest value.
+- DashScope and Doubao streaming reject new audio as soon as cancellation returns.
+  Already queued frames drain in order. Doubao reuses its compressor within a session.
+- The web and desktop overviews and panel summaries fetch less history data
+  while keeping the complete final text available to copy.
+- Live and First phrase show interim text even when the daemon supplies only
+  the complete phrase. Cancelling a dictation also clears the D-Bus preview.
+- Desktop panel summaries now read local settings once. An invalid port no longer
+  causes a fallback connection when the console is explicitly disabled.
+- Desktop Overview and panel totals ignore invalid typing dates. Older valid
+  counts still contribute to lifetime totals outside the chart range.
+- Web History, vocabulary previews and diagnostics keep unchanged beginnings
+  and endings unmarked when comparing long transcripts. Long words wrap within
+  the comparison on narrow screens.
+- Web History shows two-line previews. Expand a row to read or copy the full
+  transcript. Failed reads offer a retry. Collapsing a record releases the
+  transcript and comparisons while audio keeps playing.
+- Batch transcription uses less memory for large WAV files. Cloud retries reuse
+  the original audio even if the file changes after the first request.
+- The companion Noctalia widget waits half a second before showing its summary
+  and controls on hover. Left click opens or focuses the desktop window immediately.
+- Applying local settings reuses compatible recognition models. Toggling fast
+  previews keeps Qwen loaded. Changing hotwords keeps SenseVoice loaded.
+  History replay picks up the applied segment limit, and the model list tracks
+  whether denoising is in use.
+- Overview puts today's counts and recent dictations first. The web console
+  labels navigation on small screens, pauses periodic refresh in hidden tabs
+  and stops drawing the waveform once it settles. The desktop keeps statistics
+  reads off the window thread and ignores replies for earlier selections.
+- Seeking in a history or meeting recording reads just the requested range.
+  Concurrent status checks share GPU readings for up to five seconds. Session
+  state stays live. Large corrections and revision comparisons use less memory.
+- History exports apply filters to the selected records. Selecting zero records
+  exports an empty document.
+
+### Fixed
+
+- Clicking a disabled choice in desktop First phrase or Recognition engine
+  now keeps the latest error or save confirmation visible.
+- Web and desktop file transcription read only the configured cloud model name
+  when connected to an updated console. File transcription and history re-recognition no longer select a
+  model that the current build reports as unavailable. An unnamed model shows
+  its identifier in both pickers.
+- Desktop Overview skips leading line breaks in recent dictations and limits
+  layout to one short preview. Copy still includes every line.
+- History playback and waveform previews work even when the saved transcript
+  contains invalid text. Corrections inherit the recognition source of the
+  version checked for conflicts.
+- The web segment slider shows the model default when unset. Switching to a
+  Sherpa model from setup or settings now caps longer segments at 25 seconds
+  on web and desktop. Both model lists update when settings take effect.
+- Native action rows wrap between buttons so model filters and history export
+  controls stay readable. Web model hints fit within the window.
+- History downloads audio only when you play it. Web previews visible rows,
+  and desktop history opens older transcripts with no recorded duration.
+- Large history exports use temporary files in the server and desktop app
+  to keep memory available for recognition. Allow temporary storage for the
+  archive until the download finishes or the save dialog closes.
+- Completed dictation statistics remain available after a busy event stream
+  or a reconnect. A silent or cancelled recording preserves the previous result.
+  The daemon now waits for work while idle, with the local model kept warm.
+- The tray and connected desktop window now respond to queued activity
+  without waiting for the next polling interval.
+- The desktop overview marks long previews with an ellipsis. Copying a
+  recent dictation keeps the full text, including line breaks.
+- The native desktop omits private values from errors when a successful
+  console response has an unexpected format.
+- Opening the Linux desktop while the daemon starts waits for the console
+  address within the startup deadline. The Live page no longer says it is
+  listening when the daemon is unavailable.
+
 ## 0.2.1 - 2026-11-28
 
 Linux shortcuts can now use Ctrl+Win without an extra key. In the console,

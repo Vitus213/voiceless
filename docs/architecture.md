@@ -59,13 +59,22 @@ Realtime and batch recording also share a capture lock.
 | Entry | `main.rs`, `lib.rs` | clap command tree, exit codes, crate docs |
 | Session core | `coordinator.rs`, `session.rs`, `capture.rs`, `stream.rs`, `engine.rs` | `run_session` (the only side-effect boundary), transcript accumulator, `pw-record` capture with `WavRecorder`, backend selection and fallback, injection methods, warm engine handle |
 | Streaming backends | `realtime.rs`, `doubao.rs`, `local_asr.rs`, `offline_asr.rs`, `gguf_asr.rs` | DashScope realtime WebSocket, Volcengine Doubao binary protocol, Sherpa-ONNX online Paraformer, VAD-segmented offline decoders (Sherpa offline or transcribe.cpp GGUF) |
-| Batch | `batch.rs`, `batch_cmd.rs` | WAV parsing, DashScope multimodal batch, Sherpa SenseVoice |
+| Audio input | `wav.rs`, `capture.rs` | RIFF chunks, PCM capture, sample conversion and recording headers |
+| Batch | `batch.rs`, `batch_cmd.rs` | Batch format rules, DashScope multimodal batch, Sherpa SenseVoice |
 | Text | `text.rs`, `processing.rs`, `modes.rs` | `[text]` cleanup, LLM modes over OpenAI-compatible or Ollama APIs, mode repository |
 | Daemon and desktop | `daemon.rs`, `ctl.rs`, `hotkey.rs`, `media.rs`, `fcitx5.rs`, `doctor.rs` | gateway state machine, D-Bus interface, hotkey gesture machine, portal shortcut, MPRIS pause and cues, Fcitx5 bridge client with ordered preedit, dependency checks |
-| Console | `console/mod.rs`, `console/library.rs`, `console/settings.rs`, `frontend/` | axum router with loopback/token/origin guards, live SSE, history and audio, config read/write, models, modes, diagnostics, and the embedded Vite app |
-| Persistence | `config.rs`, `history.rs`, `models.rs` | strict TOML schema with the 0600 secret gate, SQLite history (schema v2), pinned model catalog with verified installs |
+| HTTP | `console/` | Loopback, token and origin checks, SSE, masked settings, JSON responses and ranged audio delivery |
+| Configuration | `config.rs`, `config/store.rs` | TOML validation, file permissions, writer lock, revision checks, field conflicts and engine reload decisions for CLI, daemon and HTTP callers |
+| Storage | `history.rs`, `history/`, `models.rs` | SQLite history and revisions (schema v4), filtering, retention, export and verified model installs |
 | Quality gates | `benchmark.rs`, `benchmark_cmd.rs`, `latency.rs`, `latency_cmd.rs` | CER replay against the corpus, stage-timestamped latency trials, thresholds and versioned reports |
 | CLI adapters | `model_cmd.rs`, `mode_cmd.rs`, `history_cmd.rs` | thin wrappers that print tables or `--json` |
+
+Keep transport code at the edges. For example, an HTTP handler masks secrets
+and maps a conflict to 409. The configuration store compares fields against a
+shared immutable revision and writes a validated change under the writer lock.
+The daemon decides when to activate it. The model loader resolves and verifies
+files and constructs decoders. Session and job owners control leases, priority
+and cancellation. Replays reuse model weights with a fresh recognition stream.
 
 Outside the crate: `fcitx5-bridge/` (C++ Fcitx5 addon), `contrib/eww-overlay/`
 (overlay driven by `voiceless ctl watch`), `nix/` (Home Manager module,
@@ -152,9 +161,20 @@ the file.
 | `local-streaming` | `local_asr.rs` | `[asr] local_model_dir` or the managed model | Sherpa-ONNX `streaming-paraformer-bilingual-zh-en` | online recognizer partials / endpoint-detected finals |
 | `local-offline` | `offline_asr.rs` (+ `gguf_asr.rs` with the `transcribe` feature) | `[local] model`, `provider`, `num_threads`, `partial_interval_ms`, `max_segment_seconds`, hotwords | `qwen3-asr-1.7b-gguf` / `qwen3-asr-0.6b-gguf` on CPU or CUDA via transcribe.cpp, or `qwen3-asr-0.6b-int8` / `sense-voice-int8` on CPU via Sherpa-ONNX | re-decoded open segment every `partial_interval_ms` / final decode of each VAD-closed segment |
 
+Both cloud backends share the bounded WebSocket queues and workers in `cloud_socket.rs`.
+Each protocol owns its handshake, readiness and codec. Cancellation closes admission
+immediately, discards incomplete audio and drains accepted frames before closing the socket.
+
 Batch (`[asr] batch_backend`): `cloud` uses the DashScope multimodal API,
 `local` uses Sherpa-ONNX SenseVoice. `transcribe` and `record` share
 `batch.rs`.
+
+Batch commands and benchmarks accept 16 kHz mono PCM16. Extra WAV chunks
+are skipped when reading samples. Local batch recognition holds the complete
+float input. Cloud batch sends the original file, including metadata, and
+keeps one encoded request for retries. File imports and history previews use
+the same RIFF reader but require complete frames. Imports can also mix
+channels and resample audio.
 
 ### 5.1 Fallback
 
@@ -177,16 +197,26 @@ decode never stalls capture; audio queued meanwhile is coalesced before the
 next partial. Context-aware decoders receive the last 120 characters of
 confirmed text to keep segments coherent. `[text] hotwords` are merged
 into the recognizer's hotword list for models that support biasing.
+The merge indexes incoming keys only for the duration of the operation. New
+terms keep their input order. Scoped replacements update the first matching
+entry in place, while imports preserve it and report conflicts.
 
 ### 5.3 Warm engine
 
-`engine::WarmEngine` is loaded once by the daemon (`spawn_blocking`) and
-lent to each session through `stream::SessionEnv`. A session reuses it only
-when model, device, thread count and hotwords match the current config;
-otherwise it loads cold on the worker. The daemon verified the model files
-at load, so warm sessions skip the per-session hash check of 1–2 GB of
-weights. `POST /api/engine/reload` releases the old engine first so its
-VRAM is free for the new one.
+The daemon lends `engine::WarmEngine` to each session through `stream::SessionEnv`.
+Live sessions, history replay and media jobs can share verified primary or
+preview weights. Selection checks model and requested device, thread count
+for Sherpa and hotwords for Sherpa Qwen. GGUF dictionaries share a single
+native session. The loading worker validates new words with silence before
+activation. Each decoder keeps its own vocabulary and clears its prompt after
+each segment. A fixed language requires a new recognizer. Each session creates
+its own voice activity detector.
+
+Applying a saved revision updates segmentation and model leases. Compatible
+decoders stay resident. A forced reload verifies and loads every required
+model again. The previous engine stays available until activation succeeds,
+so incompatible changes and forced reloads can temporarily require both sets
+of weights. Background jobs lease just the model and VAD they use.
 
 ## 6. Text pipeline
 
@@ -253,9 +283,10 @@ typed line. Every `InjectionResult` carries a `Delivery`: `committed`
 
 ## 8. The daemon
 
-`daemon::serve` loads config, loads the warm engine, starts the session
-metrics tracker, starts the console if `[console] enabled`, then runs the
-gateway loop.
+`daemon::serve` loads settings, warms the engine and starts the console when
+`[console] enabled` is set. The gateway waits for commands, the active session
+or a pending configuration load. Only an idle gateway can install new settings.
+A control command can interrupt the wait without losing the pending result.
 
 For `local-streaming`, the daemon keeps the Paraformer model loaded and
 opens a fresh Sherpa stream for each recording. Engine reload applies a
@@ -291,11 +322,11 @@ retranscription and replay benchmark require a loaded `local-offline` engine.
 - **Portal.** `GlobalShortcuts` is best effort: when the compositor has no
   portal backend the daemon logs it and relies on compositor bindings that
   call `voiceless ctl`.
-- **Events.** Every session event is broadcast on a channel; the D-Bus
-  task forwards each line as an `Event` signal, the console as SSE, and
-  `track_sessions` derives per-session metrics (audio seconds,
-  stop-to-final latency, characters) published as `session` events and in
-  `Status`.
+- **Events.** The gateway publishes `stopping` before sending the stop command
+  to the session worker. When the worker finalizes a transcript, the session
+  updates `last_session` and emits its metrics. D-Bus and SSE subscribers can
+  fall behind without affecting the measurements. A fresh snapshot includes
+  the latest completed metrics.
 - **Session side effects.** With `[audio] pause_media` the session pauses
   every playing MPRIS player and resumes exactly those afterwards;
   `[audio] cues` plays start/stop sounds through `pw-play`.
@@ -318,9 +349,18 @@ embedded in the page, which cross-site documents cannot read); mutating
 requests with an `Origin` must come from the console's own origin. Secrets
 are write-only. Settings are patched into `config.toml` with `toml_edit`
 so comments survive, validated with the normal loader before writing, and
-the response says whether the engine must be reloaded. The page is a
-dependency-free single-page app embedded with `include_str!`. Routes are
-listed in [`console-api.md`](console-api.md).
+the response says whether the engine must be reloaded. Vite builds the embedded
+page from `frontend/src`. `main.ts` owns navigation, `console.js` manages the
+session and recording controls, and pages use `api.js` and the shared controls.
+Periodic refresh pauses when hidden. See [`console-api.md`](console-api.md).
+
+History requests `preview=true` for the list. Expanding a row reads the current
+record and its revisions in one SQLite transaction. Copy and correction wait for
+that response. Collapsing the row drops the transcript and comparisons, and a
+late response cannot update a reopened row. Playback lives at the page level.
+History, vocabulary previews and diagnostics share a text comparison. For texts
+above four million character pairs, it separates the common beginning and end.
+If the middle still exceeds the limit, only that part is marked as replaced.
 
 Overview reads `/api/stats` and the six latest `/api/records`. The history
 store groups recognition counts by date using the browser's fixed UTC offset
@@ -334,9 +374,27 @@ default for an already configured console.
 Two native front ends sit beside the web console. `voiceless-desktop`
 (`desktop/`, Tauri 2) is the packaged desktop host: one window over the
 console the daemon serves, plus a tray. `voiceless-ui` (GPUI) is a separate
-crate that draws its own interface, reads the same SQLite history and
-`config.toml`, and controls the same D-Bus interface without going through
-the web console. See [`desktop-client.md`](desktop-client.md).
+crate that draws its own interface and uses the daemon's loopback HTTP and SSE
+APIs. Each GPUI window updates one session model from the event stream.
+First phrase and Recognition engine read the same status as Live, while
+unsaved settings and editable practice results remain local to their pages.
+SSE and D-Bus decode transcripts into the same confirmed and provisional text.
+The window shares these strings across phase changes. A final result replaces
+both runs, and cancellation clears them.
+Editors share immutable masked settings. Each load checks with the console.
+For the same endpoint, a live draft can send its quoted revision in
+`If-None-Match`. The store checks permissions and hashes the current file.
+A known matching revision skips TOML parsing and the response body. Full
+responses replace the base if the revision or any effective value changed.
+Only open drafts keep the settings data alive.
+
+Native pages supply the data and handle the result of a file operation. The shared
+UI layer opens a dialog on the window thread and runs import or export work in
+the background. The platform layer validates paths and writes from a reader,
+so a history archive can go from its temporary file to disk without a full copy
+in memory. Cancelling the dialog leaves the draft unchanged.
+Local SQLite, configuration and D-Bus provide fallback access. See
+[`desktop-client.md`](desktop-client.md).
 
 ## 10. Persistence and XDG layout
 
@@ -393,6 +451,48 @@ an installed model; the CLI and every cold session call it before use.
 Reports are written under `scripts/asr_benchmark/reports/`. Without
 credentials, models or a Wayland session the commands exit 2 and mark the
 report `unverified`; they never report a pass they did not measure.
+
+### Console regression checks
+
+Run `python3 scripts/asr_benchmark/console.py <baseline> <candidate>` on Linux.
+Use binaries built with the same profile and features on an idle host. Each
+process serves an isolated 5,000-row history on a random loopback port. The
+script checks a 4 KiB seek into a 64 MiB file, 182 days of statistics, a
+1,000-row page, one final-character edit in 2,000 characters and a selected
+ZIP export. It verifies the ZIP directory, CRCs and recording reference.
+
+For history downloads, storage writes to a seekable destination. The console
+keeps up to 256 KiB of output in memory before switching to an anonymous file.
+It checks the ZIP payload limit before sending headers and serves files in
+64 KiB chunks with the same reader as audio playback. Desktop clients hold a
+temporary file while the user chooses a destination. The browser still uses a
+Blob. The public Rust `HistoryStore::export` API returns the complete bytes.
+`--check-export-memory` checks the server peak increase for the export step.
+Temporary storage on tmpfs can still consume system RAM.
+
+Compare the medians in milliseconds for the first four operations (5, 7, 5
+and 3 requests). Export is one sample. `peak_kib` is the cumulative server
+`VmHWM` after each stage. Subtract `initial_peak_kib` from the first peak to
+isolate the seek's peak growth. Investigate growth proportional to file size
+or repeatable latency increases with identical inputs. These timings cover
+HTTP and history processing. Measure recognition and text delivery separately
+with the gates above.
+See the [matched Linux builds](../scripts/asr_benchmark/README.md#2026-12-12-linux-本地控制台对照)
+for one baseline, including a separate local speech replay.
+
+### Product workflow comparisons
+
+The public descriptions below guide regression coverage. They do not establish
+relative speed or accuracy. Compare identical audio, hardware, model, language
+and delivery target before reporting performance differences.
+
+| Public reference | Workflow to exercise in Voiceless | Scope still to compare |
+| --- | --- | --- |
+| [Handy](https://github.com/cjpais/Handy/blob/main/README.md) | Hold and toggle dictation, local VAD and recognition | Device-specific latency across operating systems |
+| [Hex](https://github.com/anomalyco/hex/blob/dev/README.md) | Repaste, search history, app rules, screen annotation and meetings | Website-specific targeting and SDK coverage |
+| [Voxtype](https://github.com/peteonrails/voxtype/blob/main/README.md) | Linux delivery fallback, local engines and meeting capture | Idle model unloading and long-running resident memory |
+| [Wispr Flow](https://wisprflow.ai/) | Vocabulary, filler removal and output styles | Mobile sync and snippet workflows |
+| [Superwhisper](https://superwhisper.com/) | Local and cloud modes, app rules, file and meeting transcription | Same-input quality and turnaround time |
 
 ## 13. Packaging
 
