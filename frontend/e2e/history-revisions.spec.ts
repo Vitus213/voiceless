@@ -33,8 +33,23 @@ test('history-revisions corrects, copies and restores a record whose audio disap
     await dialog.getByRole('button', { name: '对比' }).click();
     await expect(row.locator('.compare ins').first()).toBeVisible();
     await expect(row.locator('.txt')).toHaveText(original);
-    await row.getByRole('button', { name: '确认替换' }).click();
+    const adoption = Promise.withResolvers<void>();
+    const saved = Promise.withResolvers<void>();
+    await page.route('**/revisions/*/adopt', async route => {
+      const response = await route.fetch();
+      saved.resolve();
+      await adoption.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    try {
+      await row.getByRole('button', { name: '确认替换' }).click();
+      await saved.promise;
+      await row.locator('.r').press('Space');
+    } finally { adoption.resolve(); }
     await expect(row.locator('.txt')).toHaveText('Edited transcript.');
+    await expect(row.locator('.x')).toHaveCount(0);
+    await row.locator('.r').press('Enter');
+    await expect(row.locator('.final')).toHaveText('Edited transcript.');
     await row.getByRole('button', { name: '复制' }).click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Edited transcript.');
     await page.reload();
@@ -42,6 +57,87 @@ test('history-revisions corrects, copies and restores a record whose audio disap
     await row.getByRole('button', { name: '恢复此版本' }).click();
     await expect(row.locator('.final')).toHaveText(original);
     await expect(row.locator('.compare').filter({ hasText: '纠错' }).getByRole('button', { name: '恢复此版本' })).toBeVisible();
+  }, { daemon: false }, running => running);
+});
+
+test('history previews retry full reads and discard closed details and late responses', async ({ page, context }) => {
+  await withConsole(async ({ url, root }) => {
+    seed(root, null);
+    const full = '春𠮷'.repeat(180) + ' complete ending';
+    const db = new DatabaseSync(join(root, 'data/voiceless/history.sqlite3'));
+    db.prepare('UPDATE recognition_history SET final_text=?,app_id=? WHERE id=?').run(full, 'editor', id);
+    db.close();
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: url });
+    const held = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    let reads = 0;
+    await page.route(`**/api/records/${id}/revisions*`, async route => {
+      reads++;
+      if (reads === 1) return route.fulfill({ status: 503, json: { error: 'offline' } });
+      if (reads === 2) {
+        await held.promise;
+        await route.fulfill({ json: { record: { id, raw_text: original, final_text: 'obsolete' }, revisions: [] } });
+        finished.resolve();
+      } else await route.continue();
+    });
+    const list = page.waitForResponse(r => new URL(r.url()).pathname === '/api/records');
+    await page.goto(`${url}#history`);
+    const first = (await (await list).json()).records[0];
+    expect(first).not.toHaveProperty('final_text');
+    expect(first.preview).toBe('春𠮷'.repeat(120) + '春');
+    const row = page.locator(rowSelector);
+    const toggle = row.locator('.r');
+    const copy = row.getByRole('button', { name: '复制', exact: true });
+    await expect(row.locator('.chip.mono')).toHaveText('editor');
+    await expect(row.locator('.txt')).toHaveText('春𠮷'.repeat(120) + '…');
+    expect(reads).toBe(0);
+    await toggle.press('Enter');
+    await expect(copy).toBeDisabled();
+    await row.getByRole('button', { name: '重试' }).click();
+    try {
+      await expect.poll(() => reads).toBe(2);
+      await expect(row.getByRole('button', { name: '纠错' })).toBeDisabled();
+      await toggle.press('Space');
+      await toggle.press('Enter');
+      await expect(row.locator('.final')).toHaveText(full);
+    } finally { held.resolve(); }
+    await finished.promise;
+    await copy.click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(full);
+    await expect(row.locator('.raw')).toHaveText(original);
+    await toggle.press('Space');
+    await expect(row).not.toContainText('complete ending');
+    await expect(row).not.toContainText(original);
+    await expect(row.locator('.txt')).toHaveText('春𠮷'.repeat(120) + '…');
+  }, { daemon: false }, running => running);
+});
+
+test('long revisions highlight only the changed character and adopt the entire proposal', async ({ page }) => {
+  await withConsole(async ({ url, root }) => {
+    seed(root, null);
+    const context = '听写𠮷'.repeat(800);
+    const tail = 'END'.repeat(820);
+    const before = context + '𠮷' + tail;
+    const after = context + '𠮸' + tail;
+    const db = new DatabaseSync(join(root, 'data/voiceless/history.sqlite3'));
+    db.prepare('UPDATE recognition_history SET raw_text=?,final_text=? WHERE id=?').run(before, before, id);
+    db.close();
+    await page.goto(`${url}#history`);
+    const row = page.locator(rowSelector);
+    await row.locator('.r').press('Enter');
+    await row.getByRole('button', { name: '纠错' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('textbox', { name: '正确的文字' }).fill(after);
+    await dialog.getByRole('button', { name: '对比' }).click();
+    const diff = row.locator('.compare .diff');
+    await expect(diff).toBeAttached();
+    expect(await diff.locator('del').allTextContents()).toEqual(['𠮷']);
+    expect(await diff.locator('ins').allTextContents()).toEqual(['𠮸']);
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await diff.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    await row.getByRole('button', { name: '确认替换' }).click();
+    await expect(row.locator('.final')).toHaveText(after);
   }, { daemon: false }, running => running);
 });
 
@@ -64,6 +160,11 @@ test('history-revisions plays the original WAV and compares a selected offline m
     const row = page.locator(rowSelector);
     await row.locator('.txt').click();
     await row.getByRole('button', { name: '播放', exact: true }).click();
+    await expect.poll(() => row.locator('.t-cur').innerText()).not.toBe('0:00');
+    await row.locator('.r').press('Space');
+    await expect(row.locator('.x')).toHaveCount(0);
+    await expect(row.locator('.play')).toHaveAttribute('aria-label', '暂停');
+    await row.locator('.r').press('Enter');
     await expect.poll(() => row.locator('.t-cur').innerText()).not.toBe('0:00');
     await row.getByRole('button', { name: '重新识别' }).click();
     const dialog = page.getByRole('dialog');

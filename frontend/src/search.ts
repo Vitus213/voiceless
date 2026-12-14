@@ -3,7 +3,8 @@
 // scripts/i18n.mjs keeps) that ends with the keyboard on the row's control.
 import INDEX from './settings-index.json';
 import { chooseLocale, locale, t } from './i18n';
-import { NATIVE, emptyState, h, openDialog, setChildren, storage, tiles } from './console.js';
+import { NATIVE, emptyState, openDialog, storage, tiles } from './controls.js';
+import { h, setChildren } from './dom.js';
 
 /** One settings row of the index: where it is and how it is named; a `linux` row exists on Linux alone. */
 export type Setting = { page: string; title: string; section: string | null; label: string; tip?: string; linux?: boolean };

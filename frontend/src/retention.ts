@@ -1,4 +1,6 @@
-import { api, btn, fmtBytes, h, humanError, openDialog, toast, withToken } from './console.js';
+import { api, humanError, withToken } from './api.js';
+import { btn, fmtBytes, openDialog } from './controls.js';
+import { h, toast } from './dom.js';
 import { t } from './i18n';
 
 const cancel = () => ({ label: t('取消'), value: '' });

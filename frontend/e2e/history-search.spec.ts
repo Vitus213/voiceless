@@ -142,6 +142,65 @@ const test = base.extend<{ history: History }, object>({
 // The days the page shows and the ones it sends are the page's own.
 test.use({ timezoneId: 'Asia/Shanghai' });
 
+test('waveform previews fetch visible rows and defer audio until play', async ({ page, history }) => {
+  const db = new DatabaseSync(history.store);
+  db.exec('UPDATE recognition_history SET audio_path = (SELECT audio_path FROM recognition_history WHERE audio_path IS NOT NULL LIMIT 1)');
+  db.close();
+  const requests: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/waveform') || path.startsWith('/api/audio/')) requests.push(path);
+  });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(`${history.url}#history`);
+  const rows = page.locator('article.rec');
+  await expect(rows).toHaveCount(100);
+  await expect.poll(() => requests.length).toBeGreaterThan(0);
+  const audio = () => requests.filter(path => path.startsWith('/api/audio/'));
+  console.log('history initial rows', await rows.locator('*').count(), 'descendants,', audio().length, 'WAV requests,', requests.length - audio().length, 'previews');
+  expect(audio()).toEqual([]);
+  await expect(rows.locator('.x')).toHaveCount(0);
+  const last = rows.last();
+  const path = `/api/records/${await last.getAttribute('data-id')}/waveform`;
+  expect(requests).not.toContain(path);
+  await last.scrollIntoViewIfNeeded();
+  await expect.poll(() => requests.includes(path)).toBe(true);
+  const button = last.locator('.r');
+  await button.press('Enter');
+  await expect(last.locator('.final')).toBeVisible();
+  await expect.poll(() => last.locator('.wave-big').evaluate(canvas => {
+    const c = canvas as HTMLCanvasElement;
+    return c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some(value => value > 0);
+  })).toBe(true);
+  await button.press('Space');
+  await expect(last.locator('.final')).toBeHidden();
+  await button.press('Enter');
+  await expect(rows.locator('.x')).toHaveCount(1);
+  expect(requests.filter(p => p === path)).toHaveLength(1);
+  expect(audio()).toEqual([]);
+  await last.locator('.play').click();
+  await expect.poll(() => audio().length).toBeGreaterThan(0);
+});
+
+test('waveform failure leaves playback and keyboard seeking available', async ({ page, history }) => {
+  const db = new DatabaseSync(history.store);
+  const { audio_path } = db.prepare('SELECT audio_path FROM recognition_history WHERE audio_path IS NOT NULL').get() as { audio_path: string };
+  db.close();
+  const header = wav().subarray(0, 44);
+  header.writeUInt32LE(36 + 320000, 4);
+  header.writeUInt32LE(320000, 40);
+  await writeFile(audio_path, Buffer.concat([header, Buffer.alloc(320000)]));
+  await page.route('**/waveform', route => route.fulfill({ status: 422 }));
+  await page.goto(`${history.url}#history`);
+  const row = page.locator('article.rec.wave');
+  await row.locator('.play').click();
+  await expect(row.locator('.t-dur')).toHaveText('0:10');
+  await row.locator('.play').click();
+  await row.getByRole('slider').press('End');
+  await expect(row.locator('.t-cur')).toHaveText('0:10');
+  await expect(row.locator('.final')).toHaveText('Firefox 的会议');
+});
+
 test('history-search finds matches beyond the first page, keeps years apart and pages on while a dictation lands', async ({ page, history }) => {
   await page.goto(`${history.url}#history`);
   const rows = page.locator('article.rec');

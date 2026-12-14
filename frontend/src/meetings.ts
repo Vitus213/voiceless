@@ -1,4 +1,7 @@
-import { api, btn, confirmDialog, group, h, humanError, live, note, pageHead, row } from './console.js';
+import { api, humanError } from './api.js';
+import { btn, confirmDialog, group, note, pageHead, row } from './controls.js';
+import { h } from './dom.js';
+import { live, pollVisible } from './console.js';
 import { t } from './i18n';
 
 type Source = { node: string; label: string };
@@ -12,7 +15,7 @@ export function MeetingsPage() {
   let busy = false;
   let recording = false;
   let generation = 0;
-  let timer: number | undefined;
+  let stopPolling: (() => void) | undefined;
   let unsubscribe: (() => void) | undefined;
   const mic = h('select', { class: 'inpt', 'aria-label': t('麦克风') }) as HTMLSelectElement;
   const system = h('select', { class: 'inpt', 'aria-label': t('系统音频') }) as HTMLSelectElement;
@@ -99,8 +102,8 @@ export function MeetingsPage() {
         }
       });
       await Promise.all([devices(), refresh()]);
-      if (mounted) timer = window.setInterval(() => { if (recording || !live.connected) void refresh(); }, 1200);
+      if (mounted) stopPolling = pollVisible(() => recording || !live.connected ? refresh() : undefined, 1200);
     },
-    unmount() { mounted = false; unsubscribe?.(); window.clearInterval(timer); },
+    unmount() { mounted = false; unsubscribe?.(); stopPolling?.(); },
   };
 }

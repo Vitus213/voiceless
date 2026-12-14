@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { constants, cp, mkdir, mkdtemp, readFile, readlink, rm, symlink } from 'node:fs/promises';
+import { constants, cp, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { expect, test, withConsole } from './console';
@@ -69,6 +69,25 @@ function clock(samples: number, separator: string) {
   return `${new Date(ms).toISOString().slice(11, 19)}${separator}${String(ms % 1000).padStart(3, '0')}`;
 }
 
+test('media-import offers only compatible installed offline models', async ({ page, daemonUrl }) => {
+  await page.route('**/api/models', route => route.fulfill({ json: [
+    { id: 'unsupported', name: 'Unavailable', kind: 'gguf', installed: true, devices: [] },
+    { id: senseVoice, name: 'CPU', kind: 'sherpa', installed: true, devices: ['cpu'], languages: ['en'] },
+    { id: 'legacy', name: '', kind: 'gguf', installed: true },
+    { id: 'stream', name: 'Streaming', kind: 'streaming', installed: true, devices: ['cpu'] },
+    { id: 'missing', name: 'Missing', kind: 'sherpa', installed: false, devices: ['cpu'] },
+  ] }));
+  const settings = page.waitForResponse(response => new URL(response.url()).pathname === '/api/config');
+  await page.goto(`${daemonUrl}#jobs`);
+  const models = page.getByLabel('本地模型', { exact: true });
+  await expect(models.locator('option')).toHaveText(['CPU', 'legacy'], { timeout: 3000 });
+  await expect(models).toHaveValue(senseVoice);
+  await expect(page.getByLabel('语言', { exact: true }).locator('option')).toHaveText(['自动检测语言', 'en']);
+  await models.selectOption('legacy');
+  await expect(page.getByLabel('语言', { exact: true })).toBeDisabled();
+  expect(await (await settings).json()).toEqual({ cloud: { model: expect.any(String) } });
+});
+
 test('media-import cloud consent is independent of local model availability', async ({ page, daemonUrl }) => {
   await page.goto(`${daemonUrl}#jobs`);
   await picker(page).setInputFiles(await speech());
@@ -92,6 +111,85 @@ test('media-import cloud consent is independent of local model availability', as
     status: 'failed', transport: 'cloud', error: { code: 'cloud-not-authorized' },
   });
   await expect(card(page, 'denied.wav')).toContainText('转写失败');
+});
+
+const journal = Array.from({ length: 65 }, (_, i) => ({ start: i * 16000, end: (i + 1) * 16000, text: `Phrase ${i + 1}` }));
+
+async function completedFile(root: string) {
+  const dir = join(root, 'data', 'voiceless', 'jobs', 'speech');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'job.json'), JSON.stringify({
+    version: 1, id: 'speech', sequence: 1, name: 'jfk.wav', created_at: '2026-01-01T00:00:00Z',
+    status: 'completed', stage: 'transcribe', attempts: 1, generation: 1, needs_source: false, staged_upload: false,
+    request: { model: senseVoice, transport: 'local', cloud_authorized: false }, duration_samples: journal.at(-1)!.end,
+  }));
+  await writeFile(join(dir, 'segments.jsonl'), journal.map(s => JSON.stringify(s)).join('\n') + '\n');
+}
+
+test('file ranges keep the committed total and exports always include all segments', async ({ page }) => {
+  await withConsole<string>(async url => {
+    await page.goto(`${url}#jobs`);
+    const get = (query: string) => api<Job>(page, `/api/jobs/speech${query}`);
+    expect((await get('')).segments).toEqual(journal);
+    const last = await get('?offset=48&limit=24');
+    expect(last.segments).toEqual(journal.slice(48));
+    expect(last.progress.segments).toBe(journal.length);
+    expect((await get('?offset=9999')).segments).toEqual([]);
+    expect((await get('?limit=0')).segments).toEqual([]);
+    expect((await get('?offset=1&limit=2')).segments).toEqual(journal.slice(1, 3));
+    await page.getByRole('button', { name: '查看结果' }).click();
+    const range = page.getByRole('combobox', { name: '片段范围' });
+    const rows = page.locator('ol li');
+    await expect(rows).toHaveCount(24);
+    await expect(range).toBeFocused();
+    const panel = page.locator('section.group').filter({ has: range });
+    expect(await panel.evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0);
+    await range.press('ArrowDown');
+    await expect(rows.first()).toHaveText('0:24 – 0:25 Phrase 25');
+    await range.selectOption({ label: '49–65 / 65' });
+    await expect(rows).toHaveCount(17);
+    await expect(rows.last()).toHaveText('1:04 – 1:05 Phrase 65');
+    expect(await exported(page, 'TXT')).toBe(journal.map(s => s.text).join('\n') + '\n');
+    await range.selectOption({ label: '显示全文' });
+    await expect(rows).toHaveCount(65);
+    await page.getByRole('button', { name: '关闭结果' }).click();
+    await expect(rows).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '查看结果' })).toBeFocused();
+    await page.getByRole('button', { name: '查看结果' }).click();
+    await expect(rows.first()).toHaveText('0:00 – 0:01 Phrase 1');
+  }, { daemon: true, prepare: completedFile });
+});
+
+test('file ranges ignore unrelated polling, legacy full replies and late reads after closing', async ({ page, daemonUrl }) => {
+  let polls = 0;
+  let reads = 0;
+  const job = { id: 'speech', input: { name: 'jfk.wav' }, status: 'running', progress: { segments: journal.length } };
+  await page.route('**/api/jobs', route => route.fulfill({ json: { jobs: [job,
+    { ...job, id: 'other', input: { name: 'other.wav' }, progress: { segments: ++polls } }], native_formats: 'WAV' } }));
+  const pending = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/jobs/speech*', async route => {
+    if (++reads === 3) { pending.resolve(); await release.promise; }
+    await route.fulfill({ json: { ...job, segments: journal } });
+  });
+  await page.goto(`${daemonUrl}#jobs`);
+  await card(page, 'jfk.wav').getByRole('button', { name: '查看结果' }).click();
+  const rows = page.locator('ol li');
+  await expect(rows).toHaveCount(24);
+  const range = page.getByRole('combobox', { name: '片段范围' });
+  await range.selectOption({ label: '49–65 / 65' });
+  await expect(rows.first()).toHaveText('0:48 – 0:49 Phrase 49');
+  const before = polls;
+  await expect.poll(() => polls).toBeGreaterThan(before);
+  await expect(rows.first()).toHaveText('0:48 – 0:49 Phrase 49');
+  expect(reads).toBe(2);
+  await range.selectOption({ label: '1–24 / 65' });
+  await pending.promise;
+  await page.getByRole('button', { name: '关闭结果' }).click();
+  const arrived = page.waitForResponse(response => response.url().includes('/api/jobs/speech'));
+  release.resolve();
+  await (await arrived).finished();
+  await expect(rows).toHaveCount(0);
 });
 
 test.describe('real media jobs', () => {

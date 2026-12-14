@@ -4,6 +4,95 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { test, expect, withConsole } from './console';
 
+test('meeting-review keeps drafts and consent in transcript order across ranges', async ({ page }) => {
+  const id = 'abcde001-2345-6789-abcd-ef0123456789';
+  await withConsole<string>(async url => {
+    await page.addInitScript(() => localStorage.setItem('voiceless.locale', JSON.stringify('zh')));
+    await page.goto(`${url}?meeting=${id}#meeting-review`);
+    const range = page.getByRole('combobox', { name: '片段范围' });
+    const texts = page.getByLabel('段落文本');
+    const speakers = page.getByRole('textbox', { name: /说话人 ·/ });
+    const confirmed = page.getByLabel('保存此段的人工标注');
+    const select = page.getByLabel('选择此段用于整理');
+    const save = page.getByRole('button', { name: '保存校对' });
+    const local = page.getByRole('button', { name: '从所选段落提取本地要点' });
+    await expect(page.getByLabel('会议标题')).toHaveValue('Long review');
+    await expect(texts).toHaveCount(24);
+    await texts.first().fill('First correction');
+    await speakers.first().fill('Robin');
+    await range.focus();
+    await range.press('ArrowDown');
+    await expect(texts.first()).toHaveValue('Private 24');
+    await range.selectOption('48');
+    await expect(texts).toHaveCount(3);
+    await texts.last().fill('Final correction');
+    await speakers.last().fill('Temporary');
+    await confirmed.last().uncheck();
+    page.once('dialog', dialog => dialog.accept('Morgan'));
+    await page.getByRole('button', { name: '重命名说话人 · Alice' }).click();
+    await expect(speakers.last()).toHaveValue('Morgan');
+    await expect(confirmed.last()).toBeChecked();
+    await page.route(`**/api/meetings/${id}/review`, route => route.fulfill({ status: 409, json: { error: 'Concurrent change' } }), { times: 1 });
+    await save.click();
+    await expect(save).toBeEnabled();
+    await range.selectOption('0');
+    await expect(texts.first()).toHaveValue('First correction');
+    await expect(speakers.first()).toHaveValue('Robin');
+    await expect(speakers.nth(1)).toHaveValue('Morgan');
+    await range.selectOption('48');
+    await expect(texts.last()).toHaveValue('Final correction');
+    await select.last().check();
+    await expect(local).toBeDisabled();
+    await save.click();
+    await expect(save).toBeDisabled();
+    await expect(range).toHaveValue('48');
+    await expect(confirmed.last()).not.toBeChecked();
+    await select.last().check();
+    await range.selectOption('0');
+    await select.first().check();
+    await texts.first().fill('Uncommitted');
+    await expect(local).toBeDisabled();
+    await texts.first().fill('First correction');
+    await expect(save).toBeDisabled();
+    await range.selectOption('all');
+    await expect(texts).toHaveCount(51);
+    await expect(select.last()).toBeChecked();
+    await expect(speakers.nth(33)).toHaveValue('Morgan');
+    const consent = page.waitForEvent('dialog');
+    const click = page.getByRole('button', { name: '发送所选段落并生成要点' }).click();
+    const dialog = await consent;
+    const message = dialog.message();
+    await dialog.dismiss();
+    await click;
+    expect(message).toContain('First correction\n\nFinal correction');
+    expect(message).not.toContain('Private');
+    await local.click();
+    await expect(page.getByLabel('校对要点')).toHaveValue('• First correction\n• Final correction');
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: '导出会议 JSON' }).click();
+    const file = await download;
+    const saved = JSON.parse(await readFile((await file.path())!, 'utf8'));
+    expect(saved.highlights.segments).toEqual(['microphone-0', 'microphone-50']);
+    expect(saved.paragraphs).toHaveLength(51);
+    expect(saved.paragraphs[0]).toMatchObject({ original: 'Private 0', speaker: 'Robin', text: 'First correction' });
+    expect(saved.paragraphs[33]).toMatchObject({ speaker: 'Morgan', speaker_source: 'manual' });
+    expect(saved.paragraphs[50]).toMatchObject({ speaker: 'Morgan', text: 'Final correction' });
+  }, { daemon: false, prepare: async root => {
+    const config = join(root, 'config', 'voiceless');
+    await mkdir(config, { recursive: true });
+    await writeFile(join(config, 'config.toml'), '[processing]\nprovider = "ollama"\nmodel = "review"\nbase_url = "http://127.0.0.1:1"\n', { mode: 0o600 });
+    const meetings = join(root, 'data', 'voiceless', 'meetings');
+    for (const [key, date] of [[id, '2026-01-01'], ['abcde002-2345-6789-abcd-ef0123456789', '2026-02-01']]) {
+      await mkdir(join(meetings, key), { recursive: true });
+      await writeFile(join(meetings, key, 'meeting.json'), JSON.stringify({ version: 1, id: key, state: 'completed', pid: 1, started_at: `${date}T00:00:00Z`,
+        tracks: [{ kind: 'microphone', node: 'mic', label: 'Mic', status: 'finalized', committed_bytes: 51*32000 }] }));
+    }
+    const dir = join(meetings, id);
+    await writeFile(join(dir, 'review.json'), JSON.stringify({ meeting_id: id, revision: 1, title: 'Long review', sources: [], highlights: null,
+      paragraphs: Array.from({ length: 51 }, (_, i) => ({ id: `microphone-${i}`, track: 'microphone', start: 16000*i, end: 16000*(i+1), original: `Private ${i}`, text: `Private ${i}`, speaker: 'Alice', speaker_source: 'local-pitch' })) }));
+  } });
+});
+
 // A real console over an isolated capture journal and a previously saved
 // review. The provider binds loopback only and receives no credentials.
 test('meeting-review corrects saved paragraphs and sends only the explicitly selected excerpt', async ({ page }) => {

@@ -84,17 +84,47 @@ test('overview shows local usage, accessible ranges and copies the latest dictat
   }, { daemon: false, prepare: seedOverview, env: { TZ: 'UTC' } });
 });
 
+test('changing periods with the keyboard preserves recent results and ignores a late response', async ({ page, consoleUrl }) => {
+  const pending = Promise.withResolvers<void>();
+  await page.route('**/api/stats?days=90&*', async (route) => {
+    const response = await route.fetch();
+    await pending.promise;
+    await route.fulfill({ response });
+  });
+  await page.goto(`${consoleUrl}#overview`);
+  const recent = page.getByRole('region', { name: '最近听写' });
+  await expect(recent).toBeVisible();
+  let reads = 0;
+  page.on('request', request => { if (request.url().includes('/api/records?')) reads++; });
+  const slow = page.waitForRequest('**/api/stats?days=90&*');
+  await page.getByRole('button', { name: '90 天' }).press('Enter');
+  await slow;
+  const year = page.getByRole('button', { name: '全年' });
+  await year.press('Space');
+  const cells = page.getByRole('group', { name: '每日活跃热力图' }).getByRole('button');
+  await expect(cells).toHaveCount(365);
+  const finished = page.waitForResponse('**/api/stats?days=90&*');
+  pending.resolve();
+  await (await finished).finished();
+  await expect(year).toBeFocused();
+  await expect(cells).toHaveCount(365);
+  expect(reads).toBe(0);
+});
 test('overview reads a legacy record whose stored character count is NULL', async ({ page }) => {
   await withConsole(async (url) => {
+    const results = page.waitForResponse(response => new URL(response.url()).pathname === '/api/records');
     await page.goto(`${url}#overview`);
     await expect(page.getByRole('region', { name: '最近听写' }).getByText('没有字数的旧记录')).toBeVisible();
+    const { records } = await (await results).json();
+    expect(records[0]).toMatchObject({ id: 'legacy', character_count: 0 });
+    expect(records[0]).not.toHaveProperty('raw_text');
     await expect(page.getByRole('region', { name: '累计' })).toContainText('6 字');
   }, { daemon: false, prepare: (root) => seedOverview(root, true), env: { TZ: 'UTC' } });
 });
 
 test('overview renders statistics when recent records fail', async ({ page }) => {
   await withConsole(async (url) => {
-    await page.route('**/api/records?limit=6', (route) => route.fulfill({ status: 500, json: { error: 'records unavailable' } }));
+    await page.route('**/api/records?*', (route) => route.fulfill({ status: 500, json: { error: 'records unavailable' } }));
     await page.goto(`${url}#overview`);
     await expect(page.getByRole('region', { name: '累计' })).toContainText('6 字');
     await expect(page.getByRole('region', { name: '最近听写' })).toContainText('records unavailable');

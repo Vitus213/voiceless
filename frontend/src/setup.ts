@@ -1,14 +1,18 @@
 import { t } from './i18n';
-import { api, app, btn, chordName, deliveryText, fetchStatus, group, h, humanError, icon, live, note, pageHead, row, setChildren } from './console.js';
+import { api, humanError } from './api.js';
+import { app, fetchStatus, live } from './console.js';
+import { segmentRange } from './settings.js';
+import { isLocalModel, type Model } from './models';
+import { btn, chordName, deliveryText, group, note, pageHead, row } from './controls.js';
+import { h, icon, setChildren } from './dom.js';
 
 type Microphone = { id: string; label: string };
 type AudioDevices = { microphones: Microphone[]; system_default: string | null; effective: string | null; error?: string };
-type Model = { id: string; name: string; kind: string; devices: string[]; installed: boolean; installing: boolean; progress: number | null; error: string | null };
 type Config = {
   revision: string;
   audio: { source?: string };
   asr: { streaming_backend: string };
-  local: { model: string; provider?: string; denoise: boolean; fast_preview: boolean };
+  local: { model: string; provider?: string; denoise: boolean; fast_preview: boolean; max_segment_seconds?: number };
   cloud: { has_api_key?: boolean };
   doubao: { has_access_key?: boolean };
 };
@@ -85,12 +89,12 @@ export function SetupPage() {
       if (absent) input.append(option(selected, t(`${selected} · 不可用`)));
       input.value = selected;
     }
-    const candidates = models.filter((value) => value.devices.length && ['gguf', 'sherpa'].includes(value.kind));
+    const candidates = models.filter(value => value.devices?.length && isLocalModel(value));
     const modelKey = JSON.stringify(candidates.map(({ id, name }) => [id, name]));
     if (modelKey !== modelOptions) {
       modelOptions = modelKey;
       const selected = initialized ? model.value : config?.local.model;
-      model.replaceChildren(...candidates.map(({ id, name }) => option(id, name)));
+      model.replaceChildren(...candidates.map(({ id, name }) => option(id, name || id)));
       // A clean install starts from a model that is already there, else from the smallest runnable one.
       const current = candidates.find(({ id }) => id === selected);
       const initial = (current?.installed ? current : undefined)
@@ -118,15 +122,19 @@ export function SetupPage() {
   }
 
   function changes() {
-    const fields: Record<string, string | null> = {};
+    const fields: Record<string, string | number | null> = {};
     if (!config) return fields;
     if ((config.audio.source ?? '') !== input.value) fields['audio.source'] = input.value || null;
     if (recognition.value === 'local-offline' && model.value) {
       if (config.asr.streaming_backend !== 'local-offline') fields['asr.streaming_backend'] = 'local-offline';
-      if (config.local.model !== model.value) fields['local.model'] = model.value;
+      if (config.local.model !== model.value) {
+        fields['local.model'] = model.value;
+        const { max } = segmentRange(model.value);
+        if ((config.local.max_segment_seconds ?? 0) > max) fields['local.max_segment_seconds'] = max;
+      }
       const selected = candidate();
       if (selected?.kind === 'sherpa' && config.local.provider !== 'cpu') fields['local.provider'] = 'cpu';
-      else if (selected && config.local.provider && !selected.devices.includes(config.local.provider)) fields['local.provider'] = null;
+      else if (selected && config.local.provider && !selected.devices?.includes(config.local.provider)) fields['local.provider'] = null;
     }
     return fields;
   }

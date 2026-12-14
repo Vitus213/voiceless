@@ -7,34 +7,24 @@ import { MeetingReviewPage } from './meeting-review';
 import { AnnotationPage } from './annotation';
 import { OverviewPage } from './overview';
 import { applyStoredMotion, focusSetting, openDisplayMenu, type Setting } from './search';
-import {
-  DiagnosticsPage,
-  EnginePage,
-  HistoryPage,
-  HotkeyPage,
-  LivePage,
-  ModesPage,
-  NS,
-  TextPage,
-  confirmDialog,
-  deck,
-  emptyState,
-  fetchStatus,
-  fillDeckModes,
-  h,
-  humanError,
-  icon,
-  live,
-  renderLamp,
-  storage,
-  tip,
-} from './console.js';
+import { DiagnosticsPage } from './diagnostics.js';
+import { EnginePage } from './engine.js';
+import { HistoryPage } from './history.js';
+import { HotkeyPage } from './hotkey.js';
+import { LivePage } from './live-page.js';
+import { ModesPage } from './modes.js';
+import { TextPage } from './words.js';
+import { confirmDialog, emptyState, storage } from './controls.js';
+import { deck, fillDeckModes, live, pollStatus, pollVisible, renderLamp } from './console.js';
+import { h, icon, tip } from './dom.js';
+import { humanError } from './api.js';
 
 interface Page {
   mount(view: HTMLElement): void | Promise<void>;
   unmount?(): void;
   isDirty?(): boolean;
   themeChanged?(): void;
+  refresh?(): Promise<void>;
 }
 
 interface Route {
@@ -76,21 +66,8 @@ let pendingFocus: { page: string; label: string } | null = null;
 let current: { id: string; page: Page } | undefined;
 let navigating = false;
 
-/** Five bars of a waveform shaped like a V. */
-function brandMark() {
-  const svg = document.createElementNS(NS, 'svg');
-  for (const [name, value] of Object.entries({
-    viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-    'stroke-width': '2.4', 'stroke-linecap': 'round', 'aria-hidden': 'true',
-  })) {
-    svg.setAttribute(name, value);
-  }
-  svg.innerHTML = '<path d="M3 10v4"/><path d="M7.5 7.5v9"/><path d="M12 4.5v15"/><path d="M16.5 7.5v9"/><path d="M21 10v4"/>';
-  return svg;
-}
-
 const links = routes.map(({ id, title, icon: iconName }) => {
-  const link = h('a', { href: `#${id}`, 'aria-label': title }, icon(iconName));
+  const link = h('a', { href: `#${id}`, 'aria-label': title }, icon(iconName), h('span', { text: title }));
   return tip(link, title, 'r');
 });
 
@@ -108,7 +85,7 @@ themeButton.addEventListener('click', () => {
   storage.set('theme', next);
   window.voicelessTheme(next);
   renderTheme();
-  deck.dirty = true;
+  deck.invalidate();
   current?.page.themeChanged?.();
 });
 
@@ -155,14 +132,19 @@ async function navigate() {
     current?.page.unmount?.();
     view.replaceChildren();
     document.body.dataset.page = target.id;
-    deck.dirty = true;
+    deck.invalidate();
     const page = target.create();
     current = { id: target.id, page };
+    stopPolling?.();
+    stopPolling = pollVisible(page.refresh ?? (() => pollStatus().catch(() => {})), page.refresh ? 5000 : 15000);
     storage.set('page', target.id);
     if (location.hash === hash && hash !== `#${target.id}`) history.replaceState(null, '', `#${target.id}`);
     document.title = `${target.title} · Voiceless`;
     links.forEach((link, index) => {
-      if (routes[index] === target) link.setAttribute('aria-current', 'page');
+      if (routes[index] === target) {
+        link.setAttribute('aria-current', 'page');
+        link.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
       else link.removeAttribute('aria-current');
     });
     view.focus({ preventScroll: true });
@@ -206,7 +188,7 @@ function translateShell() {
 }
 
 
-document.getElementById('brand')!.append(brandMark());
+document.getElementById('brand')!.append(icon('audio-lines'), h('span', { text: 'Voiceless' }));
 nav.replaceChildren(...links);
 document.getElementById('lamp')!.classList.add('tip-r');
 renderTheme();
@@ -221,8 +203,8 @@ new ResizeObserver(() => {
 }).observe(sessionStrip);
 live.connect();
 void fillDeckModes();
-const initialStatus = fetchStatus().catch(() => null);
-window.setInterval(() => { void fetchStatus().catch(() => {}); }, 15_000);
+let stopPolling: (() => void) | undefined;
+const initialStatus = pollStatus().catch(() => null);
 void (async () => {
   if (!location.hash && !storage.get('page', null)) {
     const status = await initialStatus;

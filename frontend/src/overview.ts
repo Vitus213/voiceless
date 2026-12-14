@@ -1,4 +1,7 @@
-import { api, backendLabel, btn, h, humanError, live, pageHead, storage, toast } from './console.js';
+import { api, humanError } from './api.js';
+import { backendLabel, btn, pageHead, storage } from './controls.js';
+import { h, toast } from './dom.js';
+import { live } from './console.js';
 import { locale, t } from './i18n';
 
 type Counts = { characters: number; records: number; duration_seconds: number };
@@ -114,8 +117,7 @@ function heatLevel(characters: number, maximum: number) {
 function heatmap(calendar: CalendarDay[], totals: Counts) {
   const chart: HTMLElement = h('div', { class: 'overview-heat-weeks', role: 'group', 'aria-label': t('每日活跃热力图') });
   const padding = calendar[0].date.getUTCDay();
-  const levels = calendar.map((day) => day.voice.characters);
-  const maximum = Math.max(1, ...levels);
+  const maximum = calendar.reduce((max, day) => Math.max(max, day.voice.characters), 1);
   const summary = `${chars(totals.characters)} · ${dictations(totals.records)}`;
   const detail: HTMLElement = h('p', { class: 'overview-secondary', text: summary });
   let lastMonth = -3;
@@ -136,7 +138,7 @@ function heatmap(calendar: CalendarDay[], totals: Counts) {
       lastMonth = column;
       week.append(h('span', { class: 'overview-heat-month', 'aria-hidden': 'true', text: calendarMonth.format(day.date) }));
     }
-    const characters = levels[index - padding];
+    const characters = day.voice.characters;
     const label = t(`${day.key} · ${number.format(characters)} 字 · ${number.format(day.voice.records)} 次 · ${duration(day.voice.duration_seconds)}`);
     week.append(h('button', {
       class: 'overview-heat-cell', type: 'button', 'data-level': heatLevel(characters, maximum),
@@ -225,11 +227,14 @@ export function OverviewPage() {
   const stored = storage.get('overviewDays', 182);
   let range = RANGES.includes(stored) ? stored : 182;
   let request = 0;
+  let recentRequest = 0;
+  let pending = 0;
   let unsubscribe: (() => void) | undefined;
+  const today = h('div', { class: 'overview-today' });
   const metrics = h('div', { class: 'overview-metrics' });
   const heat = h('div');
   const charts = h('div', { class: 'grid-2 overview-charts' });
-  const recent = h('div');
+  const recent = h('div', { class: 'overview-results' });
   const status = h('p', { class: 'overview-secondary', role: 'status', text: t('正在读取统计') });
   const title = t('活跃度');
   const ranges = [t('90 天'), t('半年'), t('全年')];
@@ -241,15 +246,15 @@ export function OverviewPage() {
       range = value;
       storage.set('overviewDays', value);
       buttons.forEach((button, buttonIndex) => button.setAttribute('aria-pressed', String(buttonIndex === index)));
-      refresh();
+      refreshStats();
     },
   }));
   const activity = h('section', { class: 'inset overview-card', 'aria-label': title, hidden: true },
     h('div', { class: 'overview-activity-head' }, h('h2', { text: title }),
       h('div', { class: 'overview-ranges', role: 'group', 'aria-label': t('统计范围') }, buttons)), heat);
-  const dashboard = h('div', { class: 'overview-dashboard' }, metrics, activity, charts, recent);
+  const dashboard = h('div', { class: 'overview-dashboard' }, today, recent, metrics, activity, charts);
 
-  function refresh() {
+  function refreshStats() {
     const version = ++request;
     const tz = -new Date().getTimezoneOffset();
     // Refresh either section as soon as its request settles. A slow or failed
@@ -258,7 +263,9 @@ export function OverviewPage() {
       // An older request may finish after a range change or after navigation.
       if (version !== request) return;
       const calendar = calendarDays(stats);
-      metrics.replaceChildren(...cards(stats, calendar.at(-1)!));
+      const [daily, ...summary] = cards(stats, calendar.at(-1)!);
+      today.replaceChildren(daily);
+      metrics.replaceChildren(...summary);
       heat.replaceChildren(...heatmap(calendar, stats.window_totals));
       charts.replaceChildren(trend(calendar), breakdown(stats.providers));
       activity.hidden = false;
@@ -266,13 +273,26 @@ export function OverviewPage() {
     }).catch((error) => {
       if (version === request) status.textContent = t(`读取统计失败：${humanError(error)}`);
     });
-    void api('/api/records?limit=6', { quiet: true }).then(({ records }: { records: RecentRecord[] }) => {
-      if (version === request) recent.replaceChildren(recentDictation(records, tz));
+  }
+
+  function refresh() {
+    refreshStats();
+    const version = ++recentRequest;
+    const tz = -new Date().getTimezoneOffset();
+    void api('/api/records?limit=6&recent=true', { quiet: true }).then(({ records }: { records: RecentRecord[] }) => {
+      if (version === recentRequest) recent.replaceChildren(recentDictation(records, tz));
     }).catch((error) => {
-      if (version !== request) return;
+      if (version !== recentRequest) return;
       recent.replaceChildren(card(t('最近听写'), h('p', {
         class: 'overview-secondary', role: 'status', text: t(`读取最近听写失败：${humanError(error)}`),
       })));
+    });
+  }
+
+  function schedule() {
+    pending ||= requestAnimationFrame(() => {
+      pending = 0;
+      refresh();
     });
   }
 
@@ -280,13 +300,15 @@ export function OverviewPage() {
     mount(view: HTMLElement) {
       view.append(pageHead(t('总览')), status, dashboard);
       unsubscribe = live.subscribe((event: { type: string }) => {
-        if (event.type === 'session' || event.type === 'completed' || event.type === 'snapshot') refresh();
+        if (event.type === 'session' || event.type === 'completed' || event.type === 'snapshot') schedule();
       });
-      refresh();
+      schedule();
     },
     unmount() {
+      cancelAnimationFrame(pending);
       unsubscribe?.();
       request++;
+      recentRequest++;
     },
   };
 }

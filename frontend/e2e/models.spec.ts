@@ -149,6 +149,31 @@ test('models keeps a saved device the selected model does not advertise selected
   expect(stored).not.toContain('provider');
 });
 
+test('model actions and their help fit the viewport', async ({ page, consoleUrl }) => {
+  await serveCatalog(page, { [cpuModel]: { installed: true } });
+  await page.goto(`${consoleUrl}#engine`);
+  const select = page.locator('#page .item').filter({ hasText: cpuModel }).getByRole('button', { name: '选用', exact: true });
+  await select.hover();
+  await expect(select).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
+});
+
+const segmentLimit = (page: Page) => localSettings(page).getByRole('slider', { name: '单句上限' });
+
+test('segment limit follows the model default without saving a new override', async ({ page, request, consoleUrl }) => {
+  await serveCatalog(page, { [gpuModel]: { installed: true, devices: ['cpu'] }, [cpuModel]: { installed: true } });
+  await page.goto(`${consoleUrl}#engine`);
+  await expect(segmentLimit(page)).toHaveValue('30');
+  await expect(segmentLimit(page)).toHaveAttribute('aria-valuetext', '30 秒');
+  await expect(save(page)).toBeHidden();
+  await modelMenu(page).selectOption(cpuModel);
+  await expect(segmentLimit(page)).toHaveValue('15');
+  await expect(segmentLimit(page)).toHaveAttribute('max', '25');
+  await save(page).click();
+  await expect(save(page)).toBeHidden();
+  expect(await savedLocal(page, request, consoleUrl)).not.toHaveProperty('max_segment_seconds');
+});
+
 /** The two ways to choose a model. */
 const choosing = [
   { how: 'the model menu', choose: (page: Page) => modelMenu(page).selectOption(cpuModel) },
@@ -163,7 +188,10 @@ for (const { how, choose } of choosing) {
     await choice(page, 'Vulkan').click();
     await expect(choice(page, 'Vulkan')).toHaveAttribute('aria-pressed', 'true');
 
+    await segmentLimit(page).press('End');
+    await expect(segmentLimit(page)).toHaveValue('60');
     await choose(page);
+    await expect(segmentLimit(page)).toHaveValue('25');
     await expect(modelMenu(page)).toHaveValue(cpuModel);
     await expect.poll(() => offered(page)).toEqual(['默认', 'CPU']);
     await expect(choice(page, '默认')).toHaveAttribute('aria-pressed', 'true');
@@ -172,7 +200,7 @@ for (const { how, choose } of choosing) {
     await save(page).click();
     await expect(save(page)).toBeHidden();
     const local = await savedLocal(page, request, consoleUrl);
-    expect(local).toMatchObject({ model: cpuModel });
+    expect(local).toMatchObject({ model: cpuModel, max_segment_seconds: 25 });
     expect(local).not.toHaveProperty('provider');
     await page.reload();
     await expect(modelMenu(page)).toHaveValue(cpuModel);

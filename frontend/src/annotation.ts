@@ -6,7 +6,10 @@
 // narration. Nothing of the work is kept once it is cancelled or the page
 // is left, and nothing reaches another tool without a click.
 import { t } from './i18n';
-import { api, app, btn, downloadText, fetchStatus, group, h, humanError, icon, live, note, pageHead, tiles, tip } from './console.js';
+import { api, humanError } from './api.js';
+import { app, fetchStatus, live } from './console.js';
+import { btn, downloadText, group, note, pageHead, tiles } from './controls.js';
+import { h, icon, tip } from './dom.js';
 
 type Stage = 'source' | 'live' | 'crop' | 'edit';
 /** `[x, y]`, in the pixels of the image it is taken on. */
