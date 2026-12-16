@@ -14,6 +14,7 @@ use ksni::menu::{StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
 
 use crate::data::{StatsSnapshot, backend_label, fmt_duration, fmt_num};
+use crate::noctalia::DARK;
 
 #[derive(Debug, Clone)]
 pub enum TrayAction {
@@ -233,9 +234,9 @@ pub fn spawn_tray(
                 state: update_rx.borrow_and_update().clone(),
                 action_tx,
                 // Emerald (idle), Coral Red (recording), Muted Slate (offline)
-                icon_idle: render_wave_icon((0x11, 0x18, 0x22), (0x34, 0xD3, 0x99)),
-                icon_recording: render_wave_icon((0x26, 0x11, 0x14), (0xEF, 0x53, 0x50)),
-                icon_down: render_wave_icon((0x16, 0x1A, 0x23), (0x84, 0x8E, 0x9F)),
+                icon_idle: render_wave_icon(DARK.accent),
+                icon_recording: render_wave_icon(DARK.rec),
+                icon_down: render_wave_icon(DARK.muted),
             };
 
             let Ok(handle) = tray.spawn().await else {
@@ -254,7 +255,9 @@ pub fn spawn_tray(
 
 /// Render a crisp 32x32 ARGB32 rounded squircle with a 5-bar voice waveform
 /// (anti-aliased SDF) for the StatusNotifierItem pixmap.
-fn render_wave_icon(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> Icon {
+fn render_wave_icon(foreground: u32) -> Icon {
+    let bg = crate::theme::rgb_bytes(DARK.bg);
+    let fg = crate::theme::rgb_bytes(foreground);
     const SIZE: i32 = 32;
     let mut data = vec![0_u8; (SIZE * SIZE * 4) as usize];
 
@@ -291,9 +294,9 @@ fn render_wave_icon(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> Icon {
                 fg_alpha = fg_alpha.max(a);
             }
 
-            let r = bg.0 as f32 * (1.0 - fg_alpha) + fg.0 as f32 * fg_alpha;
-            let g = bg.1 as f32 * (1.0 - fg_alpha) + fg.1 as f32 * fg_alpha;
-            let b = bg.2 as f32 * (1.0 - fg_alpha) + fg.2 as f32 * fg_alpha;
+            let r = bg[0] as f32 * (1.0 - fg_alpha) + fg[0] as f32 * fg_alpha;
+            let g = bg[1] as f32 * (1.0 - fg_alpha) + fg[1] as f32 * fg_alpha;
+            let b = bg[2] as f32 * (1.0 - fg_alpha) + fg[2] as f32 * fg_alpha;
 
             // SNI IconPixmap uses network byte order: ARGB32
             let idx = ((y * SIZE + x) * 4) as usize;
@@ -320,7 +323,7 @@ mod tests {
         paused: Option<bool>,
     ) -> (VoicelessTray, mpsc::Receiver<TrayAction>) {
         let (action_tx, action_rx) = crate::inbox::channel(&Default::default());
-        let icon = render_wave_icon((0, 0, 0), (0, 0, 0));
+        let icon = render_wave_icon(DARK.accent);
         let tray = VoicelessTray {
             state: TrayState::from_snapshot(
                 daemon_state.to_owned(),

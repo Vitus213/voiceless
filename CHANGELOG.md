@@ -6,7 +6,21 @@ the day the work landed on `main`; commit hashes refer to
 
 ## Unreleased
 
+### Changed
+
+- Voiceless now shares Noctalia colors and glass surfaces with TaiL across
+  the native dashboard, web console, desktop connection screen and Eww
+  recording pill. GPUI and Tauri now request a 1220 × 800 window with a
+  scrollable 72 px rail, a 56 px toolbar and compact popovers.
+- Display settings offer five color schemes with independent light and dark
+  variants. The recording pill and donut thumbnail read the GPUI preference.
+  The web console remembers its settings per origin.
+
 ### Added
+
+- `just visual-check` captures GPUI, Chromium, Tauri, and Eww in isolated
+  sessions and writes an HTML gallery, Markdown summary, JSON and logs.
+  Missing or invalid captures and failed interactions return a nonzero exit.
 
 - The web console has an Overview page with daily voice and manual typing
   counts, weekly changes, dictation streaks, a range-selectable activity

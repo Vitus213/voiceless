@@ -307,6 +307,9 @@ export function AnnotationPage() {
     h('label', { class: 'rocker' }, caption, h('span', { class: 'track', 'aria-hidden': 'true' }), h('span', { text: t('附上解说文字') })),
     actions(copyImage, saveImage, shareImage, copyText, saveText, shareText, discardAll), resultStatus);
   const observer = new ResizeObserver(() => refresh());
+  const themeObserver = new MutationObserver(() => {
+    if (stage === 'crop' && frame) marque(frame);
+  });
 
   /** A status line's new content, replaced only when it differs so that assistive technology does not repeat itself. */
   function say(line: HTMLElement, ...children: unknown[]) {
@@ -483,7 +486,7 @@ export function AnnotationPage() {
     ctx.fillRect(0, crop.y + crop.height, source.width, source.height - crop.y - crop.height);
     ctx.fillRect(0, crop.y, crop.x, crop.height);
     ctx.fillRect(crop.x + crop.width, crop.y, source.width - crop.x - crop.width, crop.height);
-    ctx.strokeStyle = '#ffb65c';
+    ctx.strokeStyle = getComputedStyle(marquee).getPropertyValue('--sig').trim();
     ctx.lineWidth = 1.5 / scale;
     ctx.setLineDash([6 / scale, 4 / scale]);
     ctx.strokeRect(crop.x, crop.y, crop.width, crop.height);
@@ -987,6 +990,7 @@ export function AnnotationPage() {
         cropGroup, editGroup, narrationGroup, resultGroup,
       );
       observer.observe(editView);
+      themeObserver.observe(document.documentElement, { attributeFilter: ['data-theme', 'data-scheme'] });
       window.addEventListener('resize', refresh);
       window.addEventListener('pagehide', leave);
       // The runtime's events drive the narration; the level only moves the meter.
@@ -1002,6 +1006,7 @@ export function AnnotationPage() {
     unmount() {
       mounted = false;
       observer.disconnect();
+      themeObserver.disconnect();
       unsubscribe?.();
       window.removeEventListener('resize', refresh);
       window.removeEventListener('pagehide', leave);

@@ -36,6 +36,10 @@ impl Language {
 pub struct DisplayPreferences {
     pub language: Language,
     pub reduced_motion: bool,
+    /// Stable scheme identifier shared with the appearance menu.
+    pub scheme: String,
+    /// Select light colors independently of the scheme.
+    pub light: bool,
 }
 
 impl DisplayPreferences {

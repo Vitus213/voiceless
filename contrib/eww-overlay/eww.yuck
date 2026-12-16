@@ -3,7 +3,7 @@
 ;;
 ;; Silky path: voiceless-overlay.py writes one JSON line per frame into a FIFO; eww's
 ;; deflisten consumes it in-daemon (no per-update process spawn). State is
-;; border color only: live = blue, final = green, idle = neutral. The pill
+;; border color only: live = scheme accent, final = mint, idle = neutral. The pill
 ;; width is eased by the pump (30 Hz exponential approach) so growth glides
 ;; instead of stepping. The transcript is centered; past MAX_CHARS only the
 ;; newest characters are shown, sliding left as new words arrive.
@@ -19,34 +19,35 @@
 ;;   text       - the (windowed) transcript or a status word
 ;;   width      - eased pill width in px
 ;;   pillbg     - background colour for the current state
+;;   pillfg     - foreground for the saved scheme
 ;;   pillborder - border colour (the only state indicator)
 ;; `:initial` must be a valid frame because the widget renders before the
 ;; listener's first line. This file is used by a dedicated eww daemon
 ;; (`eww --config ~/.config/eww-voiceless`), never the user's main one.
 
-(deflisten stream :initial "{\"text\":\"聆听中…\",\"width\":170,\"pillbg\":\"rgba(28, 37, 48, 0.78)\",\"pillborder\":\"rgba(98, 160, 234, 0.85)\"}"
+(deflisten stream :initial "{\"text\":\"聆听中…\",\"width\":116,\"pillbg\":\"rgba(19, 19, 32, 0.93)\",\"pillfg\":\"#f6f3ff\",\"pillborder\":\"#c4b5fd\"}"
   "~/.config/eww-voiceless/voiceless-overlay-listen.sh")
 
 ;; The pill: colours come from the frame via :style, width from the frame,
 ;; the label truncates on the left so the newest words stay visible.
 (defwidget voiceless-pill []
   (box :class "ov"
-    :style "background-color: ${stream.pillbg}; border-color: ${stream.pillborder};"
+    :style "background-color: ${stream.pillbg}; border-color: ${stream.pillborder}; color: ${stream.pillfg};"
     :width "${stream.width}"
     :halign "center"
     :valign "center"
     :orientation "h"
     :space-evenly false
-    (label :class "text" :text "${stream.text}" :wrap false :halign "center"
+    (label :class "text" :text "${stream.text}" :hexpand true :wrap false :halign "center"
       :truncate true :truncate-left true :show-truncated false)))
 
 ;; Layer-shell window on the primary monitor, 28 px above the bottom edge,
 ;; overlay stacking and wm-ignore so it floats above fullscreen apps and
-;; never takes focus away from the field being dictated into. The 720 px
+;; never takes focus away from the field being dictated into. The 336 px
 ;; width is the maximum; the pill inside is narrower and centered.
 (defwindow voiceless-overlay
   :monitor 0
-  :geometry (geometry :x "0%" :y "28px" :width "720px" :height "60px" :anchor "bottom center")
+  :geometry (geometry :x "0%" :y "28px" :width "336px" :height "34px" :anchor "bottom center")
   :stacking "overlay"
   :wm-ignore true
   :focusable "none"

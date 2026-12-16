@@ -101,7 +101,10 @@ async function goTo(setting: Setting) {
 
 menuButton.replaceChildren(icon('sliders-horizontal'));
 menuButton.addEventListener('click', async () => {
-  const setting = await openDisplayMenu(renderTheme);
+  const setting = await openDisplayMenu(() => {
+    renderTheme();
+    current?.page.themeChanged?.();
+  });
   if (setting) await goTo(setting);
 });
 window.addEventListener('keydown', (event) => {
@@ -184,7 +187,7 @@ function translateShell() {
   nav.setAttribute('aria-label', t('控制台'));
   document.getElementById('deck')!.setAttribute('aria-label', t('语音输入'));
   menuButton.setAttribute('aria-label', t('显示与搜索'));
-  tip(menuButton, t('显示与搜索'), 'r');
+  tip(menuButton, t('显示与搜索'), 'b');
 }
 
 

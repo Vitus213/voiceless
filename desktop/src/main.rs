@@ -156,14 +156,16 @@ fn open(app: &AppHandle, page: Page, at_login: bool) {
             WebviewUrl::External(url.parse().expect("the daemon's console URL")),
         )
         .title("Voiceless")
-        .inner_size(1100.0, 820.0)
+        .inner_size(1220.0, 800.0)
+        .min_inner_size(860.0, 560.0)
         .visible(false)
         .build(),
         Page::Message(text) => {
             let _ = MESSAGE.set(text);
             WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
                 .title("Voiceless")
-                .inner_size(1100.0, 820.0)
+                .inner_size(1220.0, 800.0)
+                .min_inner_size(860.0, 560.0)
                 .visible(false)
                 .on_page_load(|webview, payload| {
                     if payload.event() == PageLoadEvent::Finished {

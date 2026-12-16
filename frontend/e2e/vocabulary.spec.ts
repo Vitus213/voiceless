@@ -7,6 +7,7 @@ test('vocabulary imports only confirmed entries and applies them to the selected
   await page.getByRole('combobox', { name: '词库模式' }).selectOption('quick');
   await page.getByRole('textbox', { name: '词库项目' }).fill('docs');
   await page.getByRole('dialog').getByRole('button', { name: '添加', exact: true }).click();
+  await expect(page.getByRole('combobox', { name: '词库范围' }).locator('option:checked')).toContainText('docs');
   await page.getByLabel('导入词库').setInputFiles({
     name: 'terms.json',
     mimeType: 'application/json',

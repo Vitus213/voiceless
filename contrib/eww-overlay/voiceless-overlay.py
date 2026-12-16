@@ -15,8 +15,8 @@ deflisten, in-daemon. A 30 Hz loop eases the pill width toward its target
 
 Text: a sliding window — once the transcript exceeds MAX_CHARS only the
 newest MAX_CHARS characters are shown, flowing left as new words arrive.
-State is border color only: live = blue (gold for the organize mode),
-final = green, processing = gold.
+State is border color only: live = scheme accent (gold for the organize mode),
+final = mint, processing = gold.
 
 Event flow. `voiceless ctl watch` subscribes to the daemon's `Event`
 D-Bus signal (dev.voiceless.Daemon) and prints one JSON object per line:
@@ -57,12 +57,12 @@ and the close check hold `session["lock"]`, which guards the session's
 `pending` queue, and `current_mode` is written only by the reader.
 
 eww variables: every frame is one JSON line with `text`, `width`,
-`pillbg` and `pillborder`; eww.yuck's `deflisten stream` turns it into
+`pillbg`, `pillfg` and `pillborder`; eww.yuck's `deflisten stream` turns it into
 `${stream.*}` for the pill widget. Window open/close still goes through
 `eww open|close voiceless-overlay`, the only per-session process spawns.
 
 Environment: VOICELESS_BIN, EWW_BIN, EWW_CONFIG (set by the Home Manager
-unit) and XDG_RUNTIME_DIR for the FIFO and the mode file; sizing comes
+unit) and XDG_RUNTIME_DIR for the FIFO and the listening frame; sizing comes
 from voiceless-overlay.conf next to this script.
 """
 
@@ -74,6 +74,8 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONF = os.path.join(HERE, "voiceless-overlay.conf")
@@ -81,7 +83,7 @@ EWW = os.environ.get("EWW_BIN", "eww")
 EWW_CONFIG = os.environ.get("EWW_CONFIG", HERE)
 VOICELESS = os.environ.get("VOICELESS_BIN", "voiceless")
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/tmp/voiceless-overlay-{os.getuid()}")
-MODEFILE = os.path.join(RUNTIME, "voiceless-overlay.mode")
+FRESH = Path(RUNTIME) / "voiceless-overlay.fresh"
 FIFO = os.path.join(RUNTIME, "voiceless-overlay.fifo")
 WINDOW = "voiceless-overlay"
 
@@ -96,20 +98,29 @@ HIDE_AFTER_S = 2.0
 # there is no session to mirror.
 LIVE, CLOSING, CLOSED = "live", "closing", "closed"
 
-MAX_WIDTH_PX = 720
-MIN_WIDTH_PX = 170
-CHAR_PX = 17
+MAX_WIDTH_PX = 336
+MIN_WIDTH_PX = 116
+CHAR_PX = 15
 MAX_CHARS = 20
 
 # (background, border) per state; state is shown by border color only.
 STATE_COLORS = {
-    "idle": ("rgba(36, 36, 40, 0.72)", "rgba(255, 255, 255, 0.14)"),
-    "live": ("rgba(28, 37, 48, 0.78)", "rgba(98, 160, 234, 0.85)"),
-    "final": ("rgba(36, 36, 40, 0.72)", "rgba(46, 194, 126, 0.8)"),
-    "processing": ("rgba(28, 37, 48, 0.78)", "rgba(240, 201, 108, 0.9)"),
+    "idle": ("rgba(19, 19, 32, 0.91)", "rgba(255, 255, 255, 0.14)"),
+    "live": ("rgba(19, 19, 32, 0.93)", "#c4b5fd"),
+    "final": ("rgba(19, 19, 32, 0.91)", "#87e3ca"),
+    "processing": ("rgba(19, 19, 32, 0.93)", "rgba(240, 201, 108, 0.9)"),
 }
-# Organize path uses gold so its (slower, LLM-backed) startup is visible.
-ORGANIZE_LIVE = ("rgba(28, 37, 48, 0.78)", "rgba(240, 201, 108, 0.9)")
+# Mirror noctalia.rs (background, text, accent), dark then light. The
+# standalone Home Manager overlay does not depend on the GPUI binary.
+PALETTES = {
+    "default": (("131320", "#f6f3ff", "#c4b5fd"), ("f4f3fb", "#211d35", "#6346b4")),
+    "anthracite": (("08080a", "#e4e4e7", "#5fd39c"), ("efefec", "#1f2126", "#146342")),
+    "cyberpunk": (("1b1027", "#ffeffa", "#ff8db2"), ("fff0f7", "#32112d", "#a31d54")),
+    "lagoon": (("081d25", "#e7fcff", "#69dfed"), ("e4f6f8", "#0a303c", "#026075")),
+    "amber": (("211810", "#fff6e7", "#f5b54a"), ("fff4df", "#332311", "#8d4900")),
+}
+LIGHT_BORDERS = {"idle": "#79738a", "final": "#086556", "processing": "#884b06"}
+display = ("default", False)
 ORGANIZE_MODES = {"prompt-optimize"}
 LISTENING = "聆听中…"
 
@@ -158,23 +169,44 @@ def open_fifo():
     fifo = os.open(FIFO, os.O_WRONLY)
 
 
-def frame(state, text, width):
-    """Write one JSON frame (text, width, pillbg, pillborder) to the FIFO.
+def read_display():
+    """Resolve the native client's saved scheme once per recording."""
+    config = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    try:
+        prefs = json.loads((Path(config) / "voiceless-ui/display.json").read_text(encoding="utf-8"))
+        if isinstance(prefs, dict):
+            scheme = prefs.get("scheme")
+            if not isinstance(scheme, str) or scheme not in PALETTES:
+                scheme = "default"
+            return scheme, prefs.get("light") is True
+    except (OSError, ValueError):
+        pass
+    return "default", False
 
-    `state` selects the colours: live is blue, or gold while the current
-    mode is an organize mode; final green; processing gold; anything else
-    the neutral idle pair. Frames are dropped silently until eww has
-    opened the FIFO or if the write fails (reader gone); the ease loop
-    keeps producing them, so the pill catches up on reconnect.
-    """
+
+def frame_data(state, text, width):
+    """Use the same palette for FIFO updates and listener startup."""
+    if state == "live" and current_mode in ORGANIZE_MODES:
+        state = "processing"
+    scheme, light = display
+    base, fg, accent = PALETTES[scheme][light]
+    bg, border = STATE_COLORS.get(state, STATE_COLORS["idle"])
+    if light or scheme != "default":
+        r, g, b = bytes.fromhex(base)
+        bg = f"rgba({r}, {g}, {b}, 0.93)"
+    if state == "live":
+        border = accent
+    elif light:
+        border = LIGHT_BORDERS.get(state, LIGHT_BORDERS["idle"])
+    return {"text": text, "width": int(width), "pillbg": bg,
+            "pillfg": fg, "pillborder": border}
+
+
+def frame(state, text, width):
+    """Write one JSON frame once the listener has opened the FIFO."""
     if fifo is None:
         return
-    if state == "live" and current_mode in ORGANIZE_MODES:
-        bg, border = ORGANIZE_LIVE
-    else:
-        bg, border = STATE_COLORS.get(state, STATE_COLORS["idle"])
-    line = json.dumps({"text": text, "width": int(width), "pillbg": bg,
-                       "pillborder": border}, ensure_ascii=False)
+    line = json.dumps(frame_data(state, text, width), ensure_ascii=False)
     try:
         os.write(fifo, (line + "\n").encode("utf-8"))
     except OSError:
@@ -183,12 +215,18 @@ def frame(state, text, width):
 
 def visible(text):
     """Sliding window: the newest MAX_CHARS characters of the transcript."""
+    text = " ".join(text.split())
     return text[-MAX_CHARS:] if len(text) > MAX_CHARS else text
 
 
 def pill_width(text):
     """Target pill width in px for `text`, clamped to [MIN, MAX]_WIDTH_PX."""
-    return max(MIN_WIDTH_PX, min(MAX_WIDTH_PX, MIN_WIDTH_PX + len(text) * CHAR_PX))
+    # Two 12px insets plus a 1px border. Leave a little space for bold
+    # Latin glyphs. GTK ellipsizes from the left during width transitions.
+    narrow = (CHAR_PX * 3) // 5
+    width = sum(CHAR_PX if unicodedata.east_asian_width(c) in "WF" or c in "MWmw"
+                else narrow for c in text)
+    return max(MIN_WIDTH_PX, min(MAX_WIDTH_PX, 26 + width))
 
 
 def drop(session):
@@ -216,7 +254,7 @@ def handle(event, session):
     time of the last live frame, for throttling) and `close_at` (when the
     ease loop should close the window, or None).
     """
-    global current_mode
+    global current_mode, display
     kind = event.get("type")
     now = time.monotonic()
     runtime = event.get("runtime_id")
@@ -240,9 +278,14 @@ def handle(event, session):
                 # open the window. Any pending close from the previous
                 # session is cancelled.
                 current_mode = event.get("mode") or "quick"
+                display = read_display()
                 try:
-                    with open(MODEFILE, "w") as f:
-                        f.write(current_mode)
+                    # Never persist transcript text. The listener only needs
+                    # the initial status before its FIFO reader connects.
+                    fresh = frame_data("live", LISTENING, MIN_WIDTH_PX)
+                    tmp = FRESH.with_suffix(".new")
+                    tmp.write_text(json.dumps(fresh, ensure_ascii=False) + "\n", encoding="utf-8")
+                    tmp.replace(FRESH)
                 except OSError:
                     pass
                 session.update(last_text="", last_frame=0.0, close_at=None,
@@ -262,7 +305,7 @@ def handle(event, session):
         snap = event.get("transcript") or {}
         text = snap.get("authoritative_text") or ""
         if snap.get("is_final"):
-            # Final transcript: green pill with the text, or the gold
+            # Final transcript: mint pill with the text, or the gold
             # "processing" animation while an LLM mode still rewrites it.
             session["last_text"] = text
             if current_mode in ORGANIZE_MODES:
@@ -343,6 +386,7 @@ def ease_loop(session):
                 state, text, target = pending.get_nowait()
                 target = float(target)
                 if state == "live" and text == LISTENING:
+                    last = None  # mode or palette may have changed
                     width = target  # fresh session: no glide from the old width
                 if state != "processing":
                     proc_dots = 0

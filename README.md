@@ -455,7 +455,10 @@ just check   # lint + test + nix flake check -L
 just run …   # nix run . -- …
 just bridge-test  # Fcitx5 bridge end-to-end test in a private D-Bus session
 just ui-test  # GPUI end-to-end tests of voiceless-ui/ (its own crate and dev shell)
+just visual-check  # Capture GPUI, web, Tauri and Eww and generate an HTML report
 ```
+
+The native GPUI client and web console offer five color schemes in light and dark modes. Each client remembers its own choice. See [desktop appearance and visual checks](docs/desktop-client.md).
 
 The real quality gate is `benchmark asr` (CER ≤ 0.02). The real latency gate is `benchmark latency` (stop-to-inject p99 ≤ 1.0 s). Both are documented in `docs/low-latency-rust-plan.md` and the OpenSpec change. Without real credentials or a Wayland injection environment they report skip and never report a pass.
 

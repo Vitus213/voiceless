@@ -56,6 +56,22 @@ impl Tab {
         language.text(zh, en)
     }
 
+    pub(super) fn short_label(self, language: Language) -> &'static str {
+        match self {
+            Self::Setup => language.text("试说", "Setup"),
+            Self::Engine => language.text("引擎", "Engine"),
+            Self::Vocabulary => language.text("词库", "Words"),
+            Self::Modes => language.text("模式", "Modes"),
+            Self::Hotkeys => language.text("快捷键", "Keys"),
+            Self::Jobs => language.text("转写", "Files"),
+            Self::Meetings => language.text("会议", "Meet"),
+            Self::Review => language.text("校对", "Review"),
+            Self::Annotation => language.text("标注", "Mark"),
+            Self::Diagnostics => language.text("诊断", "Health"),
+            _ => self.label(language),
+        }
+    }
+
     pub(super) fn id_slug(self) -> &'static str {
         match self {
             Self::Overview => "overview",

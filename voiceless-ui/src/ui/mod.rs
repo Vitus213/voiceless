@@ -10,7 +10,10 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 
-use crate::theme::Palette;
+use crate::{
+    noctalia::{PAD, Surface},
+    theme::Palette,
+};
 
 /// Borrow only the visible prefix, keeping combining marks with their base.
 pub(crate) fn grapheme_prefix(text: &str, limit: usize) -> &str {
@@ -54,18 +57,17 @@ fn action(
         .id(id)
         .min_w_0()
         .max_w(gpui::relative(1.))
-        .px(px(12.))
-        .py(px(6.))
-        .rounded_full()
+        .px(px(11.))
+        .py(px(5.))
+        .map(|d| p.panel(d, Surface::Pill))
         .text_size(px(13.))
         .text_color(if enabled { p.text } else { p.muted })
-        .bg(p.card_2)
         .when(enabled, |button| {
             button
                 .tab_index(0)
                 .cursor_pointer()
                 .hover(move |style| style.bg(p.card_hover))
-                .focus(move |style| style.bg(p.accent_dim).shadow_sm())
+                .focus(move |style| style.bg(p.accent_dim).border_color(p.accent))
         })
         .child(label)
 }
@@ -83,7 +85,7 @@ pub(super) fn page_heading(title: &'static str, palette: Palette) -> Div {
 pub(super) fn page_column(available: gpui::Pixels) -> Div {
     div()
         .debug_selector(|| "page-column".into())
-        .w(available.clamp(px(0.), px(1080.)))
+        .w(available.max(px(0.)))
         .flex_1()
         .flex()
         .flex_col()
@@ -104,12 +106,7 @@ pub(super) fn actions() -> Div {
 }
 
 pub(super) fn card(p: Palette) -> Div {
-    column()
-        .p(px(14.))
-        .rounded(px(14.))
-        .bg(p.card)
-        .border_1()
-        .border_color(p.edge)
+    p.panel(column(), Surface::Card).p(px(PAD))
 }
 
 pub(super) fn section_title(label: impl Into<SharedString>, p: Palette) -> Div {

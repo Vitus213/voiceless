@@ -1,8 +1,8 @@
 /* Voiceless streaming overlay pill.
- * Visual language ported from the old type4me Adwaita app CSS:
+ * Noctalia recording surface:
  * translucent surfaces, 1px borders, soft radii.
  * State is shown by border color only (pump-driven via :style):
- * live = blue, final = green, idle = neutral.
+ * live = scheme accent, final = mint, idle = neutral.
  * SCSS intercepts GTK's two-arg alpha(), so use rgba() everywhere.
  *
  * Loaded by the dedicated eww daemon next to eww.yuck. `.ov` is the pill
@@ -18,11 +18,14 @@ window {
 }
 
 .ov {
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 16px;
-  min-height: 44px;
-  padding: 0 20px;
-  font-family: "Maple Mono NF CN", "Source Han Sans", sans-serif;
+  background-color: #131320;
+  background-image: linear-gradient(160deg, rgba(196, 181, 253, 0.14), rgba(255, 255, 255, 0.01));
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.16);
+  border: 1px solid #c4b5fd;
+  border-radius: 12px;
+  min-height: 32px;
+  padding: 0 12px;
+  font-family: "Source Han Sans", "Maple Mono NF CN", sans-serif;
   color: rgba(255, 255, 255, 0.92);
   /* The pill "settles" into the listening state on every fresh start:
    * border/background morph to the resting colors instead of snapping.
@@ -31,7 +34,8 @@ window {
 }
 
 .text {
-  font-size: 16px;
+  font-size: 14px;
+  font-weight: bold;
 }
 
 /* Gentle settle: the pill label fades in as the window opens. */

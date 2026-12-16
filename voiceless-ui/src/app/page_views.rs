@@ -162,7 +162,7 @@ impl VoicelessApp {
                             if app.pages.review.is_none()
                                 && let Some(console) = app.console.clone()
                             {
-                                let p = Palette::for_mode(app.theme);
+                                let p = app.palette();
                                 app.pages.review = Some(cx.new(|cx| {
                                     let mut view = ReviewPage::new(console, p, cx);
                                     view.set_style(p, app.language, cx);
@@ -203,7 +203,7 @@ impl VoicelessApp {
     }
 
     pub(super) fn update_page_style(&self, cx: &mut Context<Self>) {
-        let p = Palette::for_mode(self.theme);
+        let p = self.palette();
         let language = self.language;
         macro_rules! theme {
             ($($slot:ident),*) => {$({

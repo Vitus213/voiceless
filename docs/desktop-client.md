@@ -14,6 +14,66 @@ It is not the packaged desktop host. `voiceless-desktop` (`desktop/`,
 Tauri 2) shows the web console from `frontend/` in a window; `voiceless-ui`
 draws its own interface and runs from a checkout. No package installs it.
 
+## Noctalia surfaces
+
+The GPUI and Tauri windows request 1220 × 800 logical pixels with an 860 × 560
+minimum. A tiling compositor may choose different bounds. At desktop widths,
+scroll the 72 px navigation rail to reach all 14 GPUI pages. The 56 px toolbar
+holds dictation and display controls. Below 1120 px, the native toolbar uses
+short labels, including **Mode** and **Stop** (stop and type). The waveform
+icon opens Live. To start recording use **Start recording** (**Record** on narrow screens) or the configured hotkey.
+Search (`Ctrl+K`) and Display open 336 × 360
+panels below the toolbar. Click outside or press `Esc` to dismiss them.
+
+Choose **Display** (外观) for Noctalia (默认), Anthracite (炭灰), Cyberpunk
+(赛博), Lagoon (青湾) or Amber (琥珀). Each has a dark and a light variant.
+The native client saves `scheme` and `light` alongside language and motion in
+`$XDG_CONFIG_HOME/voiceless-ui/display.json` (normally under `~/.config`).
+Press `T` in the main window to switch brightness. `--light` overrides the
+stored brightness at launch. The web console and its Tauri host use the
+`Ctrl+K` menu and save display settings per origin in browser storage.
+
+The Eww recording pill reads the native preferences at the start of each
+recording. On Wayland the pill is 34 px high and 116–336 px wide, with a
+28 px bottom margin. Check the widget, listener and FIFO producer together
+with `python3 -B -m unittest discover -s contrib/eww-overlay`.
+
+The local `voiceless-ui/src/noctalia.rs` module shares dimensions, palettes
+and surface roles with TaiL. The Tern-inspired schemes use original colors.
+The tray icon retains the default dark colors. The donut thumbnail follows
+the saved palette. Translucent gradients work without compositor blur. Keep
+the module identical to TaiL’s `src/noctalia.rs` when syncing. Each checkout
+builds on its own.
+
+## Automated visual acceptance
+
+Run `just visual-check` from the repository root on Linux. Open the printed
+`index.html` link to inspect measurements, full-size PNGs, and suite logs.
+Each invocation creates a fresh `target/visual-check/run-*` directory.
+`just visual-check /absolute/new-directory` selects a new or empty directory.
+The command also writes `report.md` and `result.json` with relative links.
+A failed build, missing tool, failed check, or missing or blank capture produces
+a nonzero exit. Other suites still run. Keep the directory for diagnosis.
+
+Install Just, Bash, Python 3.11+, ImageMagick 7 (`magick`), Chinese fonts,
+Chromium or Google Chrome, and Nix with flakes enabled. To specify the browser,
+set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to its absolute path. The project
+Nix environments provide build tools and virtual displays. GPUI needs a
+working Vulkan driver. Allow dependency downloads on the first run. The web
+and Tauri builds run `just console`, so avoid concurrent frontend builds.
+
+The four suites run in order with isolated application state and no microphone
+input. GPUI runs offline on Xvfb with a private D-Bus session. It checks startup
+geometry, the navigation rail, toolbar, small window, anchored dialogs, and
+Lagoon light after restart. Chromium exercises responsive routes and themes.
+Tauri checks the real WebKitGTK window on Xvfb. Eww receives synthetic events
+on headless Sway. This checks rendered output and interactions. It does not
+measure recording quality or verify the host compositor.
+
+Run the negative tests separately with `python3 -B scripts/test_visual_check.py`,
+`python3 -B scripts/test_visual_console.py` and
+`python3 -B -m unittest discover -s contrib/eww-overlay`.
+
 ## Build and run
 
 ```sh
@@ -32,7 +92,7 @@ provides the Wayland, Vulkan, and fontconfig libraries. The shell sets no
 | Argument | Effect |
 | --- | --- |
 | `--tab <page>` | Open a page (default `overview`). The legacy `settings` argument opens Recognition engine. |
-| `--light` | Start in the light theme instead of the dark one |
+| `--light` | Start in the light theme regardless of saved brightness |
 | `--tray` | Start in the tray without opening the window |
 | `--summary-json` | Print the compact statistics summary as JSON and exit |
 | `--donut <PATH> [--size N]` | Write the HiDPI donut chart as a transparent PNG and exit |
@@ -184,7 +244,7 @@ tray. The daemon stays available for hotkey dictation.
 | `platform/` | File pickers, screenshot portal, clipboard, and audio |
 | `data.rs` | Read-only local statistics, summary JSON, and D-Bus event fallback |
 | `chart.rs` | Donut chart for GPUI and for the PNG export |
-| `theme.rs` | Dark and light palettes |
+| `noctalia.rs`, `theme.rs` | Shared materials and the GPUI adapter |
 | `assets.rs` | Embedded SVG icons |
 | `tray.rs` | StatusNotifierItem tray icon (`ksni`) |
 

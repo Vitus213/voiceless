@@ -34,6 +34,8 @@
   media.addEventListener("change", function () { apply(); });
   window.voicelessTheme = apply;
   apply();
+  var scheme = pinned("scheme");
+  document.documentElement.dataset.scheme = ["anthracite", "cyberpunk", "lagoon", "amber"].includes(scheme) ? scheme : "default";
   document.documentElement.dataset.motion = pinned("motion") || (matchMedia("(prefers-reduced-motion: reduce)").matches ? "reduced" : "full");
   var language = pinned("locale") || (navigator.language.toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
   document.documentElement.lang = language === "zh" ? "zh-CN" : "en";

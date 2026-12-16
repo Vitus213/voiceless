@@ -298,6 +298,7 @@ const deck = {
       e.ptt,
       e.canvas,
       e.ticker,
+      $("#menu"),
       h("div", { class: "deck-side" },
         h("div", { class: "deck-tools" }, e.mode, e.pause, e.repaste, e.cancel),
         h("div", { class: "readouts" }, e.roFinal.el, e.roAudio.el, e.roChars.el)),
@@ -308,7 +309,7 @@ const deck = {
     this.unsubscribe = live.subscribe((event) => this.onEvent(event));
     const repaint = () => this.invalidate();
     new ResizeObserver(repaint).observe(e.canvas);
-    new MutationObserver(repaint).observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion", "data-theme"] });
+    new MutationObserver(repaint).observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion", "data-theme", "data-scheme"] });
   },
 
   /** Start (with the picked mode) or stop, depending on the current state. */

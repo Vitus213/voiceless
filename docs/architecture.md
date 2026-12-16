@@ -388,6 +388,12 @@ A known matching revision skips TOML parsing and the response body. Full
 responses replace the base if the revision or any effective value changed.
 Only open drafts keep the settings data alive.
 
+The GPUI crate carries a copy of TaiL's Noctalia geometry and RGBA values in
+`voiceless-ui/src/noctalia.rs`. Sync the whole module when changing a shared
+role. `theme.rs` converts the values into GPUI gradients, borders and shadows.
+Each client stores its own display preferences. The daemon has no dependency
+on either renderer or the TaiL checkout.
+
 Native pages supply the data and handle the result of a file operation. The shared
 UI layer opens a dialog on the window thread and runs import or export work in
 the background. The platform layer validates paths and writes from a reader,

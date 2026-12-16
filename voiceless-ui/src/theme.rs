@@ -1,10 +1,8 @@
-//! Comfortable Nordic Warm-Slate & Soft-Sage palette for GPUI (Dark & Light).
-//!
-//! Designed for long desktop reading without glare:
-//! - Dark: soft obsidian slate (`#13161C`) + warm cream text (`#EAECEF`) + sage teal (`#5EC6A8`)
-//! - Light: warm paper (`#F5F4F0`) + soft charcoal ink (`#23262B`) + deep sage (`#248A6D`)
-
-use gpui::{Hsla, Rgba, rgb, rgba};
+//! GPUI adapter for the shared Noctalia glass materials.
+use crate::noctalia::{self, Surface};
+use gpui::{
+    Background, BoxShadow, Hsla, Styled, linear_color_stop, linear_gradient, point, px, rgba,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -14,6 +12,9 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
+    source: noctalia::Palette,
+    /// Secondary accent for the window gradient.
+    pub mint: Hsla,
     pub bg: Hsla,
     pub sidebar: Hsla,
     pub card: Hsla,
@@ -40,82 +41,92 @@ pub struct Palette {
     pub series: [Hsla; 4],
 }
 
-fn c(hex: u32) -> Hsla {
-    rgb(hex).into()
+/// Extract RGB from a packed RGBA color for raster output.
+pub fn rgb_bytes(value: u32) -> [u8; 3] {
+    let [r, g, b, _] = value.to_be_bytes();
+    [r, g, b]
 }
 
-fn ca(hex: u32) -> Hsla {
-    let r: Rgba = rgba(hex);
-    r.into()
+fn color(value: u32) -> Hsla {
+    rgba(value).into()
 }
 
 impl Palette {
+    #[cfg(test)]
     pub fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self {
-                bg: c(0x13161C),
-                sidebar: c(0x171B22),
-                card: c(0x1C212A),
-                card_2: c(0x232934),
-                card_hover: c(0x28303D),
-                edge: ca(0xFFFFFF16),
-                edge_soft: ca(0xFFFFFF0D),
-                text: c(0xECEEF2),
-                text_2: c(0xC5CBD6),
-                muted: c(0x949EAE),
-                accent: c(0x5EC6A8),
-                accent_dim: ca(0x5EC6A822),
-                accent_ink: c(0x0D211B),
-                blue: c(0x7AB3F0),
-                blue_dim: ca(0x7AB3F022),
-                amber: c(0xE8B968),
-                amber_dim: ca(0xE8B96822),
-                violet: c(0xB39CF0),
-                violet_dim: ca(0xB39CF022),
-                rec: c(0xE57373),
-                rec_dim: ca(0xE5737324),
-                err: c(0xE57373),
-                heat: [
-                    c(0x252B36),
-                    c(0x204D43),
-                    c(0x2C7464),
-                    c(0x419D87),
-                    c(0x5EC6A8),
-                ],
-                series: [c(0x5EC6A8), c(0x7AB3F0), c(0xE8B968), c(0xB39CF0)],
-            },
-            ThemeMode::Light => Self {
-                bg: c(0xF5F4F0),
-                sidebar: c(0xEEECE6),
-                card: c(0xFCFBFA),
-                card_2: c(0xF2F0EA),
-                card_hover: c(0xEAE7DF),
-                edge: ca(0x1F242D14),
-                edge_soft: ca(0x1F242D0C),
-                text: c(0x20242B),
-                text_2: c(0x424854),
-                muted: c(0x666E7C),
-                accent: c(0x248A6D),
-                accent_dim: ca(0x248A6D18),
-                accent_ink: c(0xFFFFFF),
-                blue: c(0x3B78C4),
-                blue_dim: ca(0x3B78C416),
-                amber: c(0xB97C24),
-                amber_dim: ca(0xB97C2416),
-                violet: c(0x7D5FC4),
-                violet_dim: ca(0x7D5FC416),
-                rec: c(0xCC4B4B),
-                rec_dim: ca(0xCC4B4B1A),
-                err: c(0xCC4B4B),
-                heat: [
-                    c(0xE6E4DD),
-                    c(0xBCE3D5),
-                    c(0x82C9B2),
-                    c(0x4AA98C),
-                    c(0x248A6D),
-                ],
-                series: [c(0x248A6D), c(0x3B78C4), c(0xB97C24), c(0x7D5FC4)],
-            },
+        Self::for_scheme(mode, "default")
+    }
+
+    /// Convert the shared palette to GPUI colors for the selected mode.
+    pub fn for_scheme(mode: ThemeMode, scheme: &str) -> Self {
+        let source = noctalia::palette(scheme, mode == ThemeMode::Light);
+        Self {
+            source,
+            mint: color(source.mint),
+            bg: color(source.bg),
+            sidebar: color(source.surface(Surface::Rail).fill),
+            card: color(source.surface(Surface::Card).fill),
+            card_2: color(source.surface(Surface::Row).fill),
+            card_hover: color(source.surface(Surface::Hover).fill),
+            edge: color(source.edge),
+            edge_soft: color(source.edge_soft),
+            text: color(source.text),
+            text_2: color(source.text_2),
+            muted: color(source.muted),
+            accent: color(source.accent),
+            accent_dim: color(source.surface(Surface::Selected).fill),
+            accent_ink: color(source.accent_ink),
+            blue: color(source.blue),
+            blue_dim: color(source.blue_dim),
+            amber: color(source.amber),
+            amber_dim: color(source.amber_dim),
+            violet: color(source.violet),
+            violet_dim: color(source.violet_dim),
+            rec: color(source.rec),
+            rec_dim: color(source.rec_dim),
+            err: color(source.err),
+            heat: source.heat.map(color),
+            series: source.series.map(color),
         }
+    }
+
+    /// Tint the window background using both palette accents.
+    pub fn backdrop(self) -> Background {
+        linear_gradient(
+            145.,
+            linear_color_stop(self.bg.blend(self.accent.opacity(0.09)), 0.),
+            linear_color_stop(self.bg.blend(self.mint.opacity(0.035)), 1.),
+        )
+    }
+
+    /// Apply a highlight to the upper edge of the selected material.
+    pub fn sheen(self, role: Surface) -> Background {
+        let glass = self.source.surface(role);
+        let fill = color(glass.fill);
+        let lit = fill.blend(color(glass.highlight).opacity(0.16));
+        linear_gradient(
+            155.,
+            linear_color_stop(lit, 0.),
+            linear_color_stop(fill, 0.85),
+        )
+    }
+
+    /// Apply the material, outline, rounding and optional shadow to a GPUI element.
+    pub fn panel<S: Styled>(self, element: S, role: Surface) -> S {
+        let glass = self.source.surface(role);
+        let element = element
+            .bg(self.sheen(role))
+            .rounded(px(glass.radius))
+            .border_1()
+            .border_color(color(glass.edge));
+        if glass.shadow == 0 {
+            return element;
+        }
+        element.shadow(vec![BoxShadow {
+            color: color(glass.shadow),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(14.),
+            spread_radius: px(-3.),
+        }])
     }
 }

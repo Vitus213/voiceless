@@ -1,0 +1,1 @@
+GPUI app/mod.rs opens the window and owns the sidebar, main scroll and card grid. app/navigation.rs owns search and display controls, app/dictation.rs owns recording. nav.rs enumerates tabs. The desktop host embeds frontend routes. Eww consumes the listener and producer frames independently.

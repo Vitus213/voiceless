@@ -573,6 +573,7 @@ impl Render for TextInput {
         }
         let palette = self.palette;
         div()
+            .debug_selector(|| "text-input-control".into())
             .key_context(if self.multiline {
                 "TextInput multiline"
             } else {

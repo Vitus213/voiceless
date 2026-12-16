@@ -431,7 +431,10 @@ just check   # lint + test + nix flake check -L
 just run …   # nix run . -- …
 just bridge-test  # 在私有 D-Bus 会话里跑 Fcitx5 桥接端到端测试
 just ui-test  # voiceless-ui/ 的 GPUI 端到端测试（独立的 crate 与开发 shell）
+just visual-check  # 自动检查 GPUI、网页、Tauri 和 Eww，生成 HTML 截图报告
 ```
+
+GPUI 原生客户端和网页控制台都提供五套配色，支持浅色和深色模式。两个客户端分别保存外观选择。详见[桌面外观与截图验收](docs/desktop-client.md)。
 
 真实质量门禁为 `benchmark asr`（CER ≤ 0.02）；真实延迟门禁为 `benchmark latency`（stop→inject p99 ≤ 1.0 s）。两者见 `docs/low-latency-rust-plan.md` 与 OpenSpec change。缺真实凭据或 Wayland 注入环境时报告 skip，不报告通过。
 

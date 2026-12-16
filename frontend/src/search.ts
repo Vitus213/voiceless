@@ -3,7 +3,7 @@
 // scripts/i18n.mjs keeps) that ends with the keyboard on the row's control.
 import INDEX from './settings-index.json';
 import { chooseLocale, locale, t } from './i18n';
-import { NATIVE, emptyState, openDialog, storage, tiles } from './controls.js';
+import { NATIVE, emptyState, openDialog, selectInput, storage, tiles } from './controls.js';
 import { h, setChildren } from './dom.js';
 
 /** One settings row of the index: where it is and how it is named; a `linux` row exists on Linux alone. */
@@ -117,6 +117,7 @@ function searchBox(choose: (setting: Setting) => void) {
       if (!results.length) return;
       active = (active + (event.key === 'ArrowDown' ? 1 : results.length - 1)) % results.length;
       input.setAttribute('aria-activedescendant', `setting-${active}`);
+      matches.children[active].scrollIntoView({ block: 'nearest' });
       for (const option of matches.children) option.setAttribute('aria-selected', String(option.id === `setting-${active}`));
     } else if (event.key === 'Enter' && results.length) {
       event.preventDefault();
@@ -154,16 +155,42 @@ export async function openDisplayMenu(themeChanged: () => void): Promise<Setting
     window.dispatchEvent(new Event('voiceless-motion'));
   }, { small: true, label: t('动画') });
   const language = tiles(LANGUAGES, locale, (value) => chooseLocale(value as 'zh' | 'en'), { small: true, label: t('语言') });
+  const preference = { scheme: document.documentElement.dataset.scheme };
+  const scheme = selectInput(preference, 'scheme', [
+    ['default', t('默认')], ['anthracite', t('炭灰')], ['cyberpunk', t('赛博')],
+    ['lagoon', t('青湾')], ['amber', t('琥珀')],
+  ], () => {
+    storage.set('scheme', preference.scheme);
+    document.documentElement.dataset.scheme = preference.scheme;
+    themeChanged();
+  });
+  scheme.setAttribute('aria-label', t('配色方案'));
   await openDialog({
     title: t('显示与搜索'),
-    body: h('div', { class: 'stack' },
+    body: h('div', { class: 'stack display-menu' },
       searchBox(choose),
       line(t('语言'), language.el),
       line(t('主题'), theme.el),
+      line(t('配色方案'), scheme),
       line(t('动画'), motion.el)),
     actions: [{ label: t('关闭'), value: '' }],
     onOpen: (element: HTMLDialogElement) => {
       dialog = element;
+      const anchor = document.getElementById('menu')!;
+      const place = () => {
+        const rect = anchor.getBoundingClientRect();
+        element.style.setProperty('--anchor-x', `${rect.left + rect.width / 2}px`);
+        element.style.setProperty('--anchor-y', `${rect.bottom + 10}px`);
+      };
+      place();
+      const events = new AbortController();
+      window.addEventListener('resize', place, { signal: events.signal });
+      element.addEventListener('click', event => {
+        if (event.target !== element) return;
+        const box = element.getBoundingClientRect();
+        if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) element.close();
+      }, { signal: events.signal });
+      element.addEventListener('close', () => events.abort(), { once: true });
       element.querySelector<HTMLInputElement>('input[type=search]')?.focus();
     },
   });

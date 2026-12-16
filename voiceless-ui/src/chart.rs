@@ -103,7 +103,7 @@ pub fn render_donut_png(
     let half = dim as f32 * 0.5;
     let outer_r = half - 4.0;
     let inner_r = outer_r * 0.68;
-    let track_rgb: [u8; 3] = [0x26, 0x2C, 0x37];
+    let track_rgb: [u8; 3] = crate::theme::rgb_bytes(crate::noctalia::DARK.card_2);
     let total: f32 = slices.iter().map(|(v, _)| v.max(0.0)).sum();
     let non_zero = slices.iter().filter(|(v, _)| *v > 0.0).count();
     let gap_rad = if non_zero > 1 { 0.055 } else { 0.0 };
@@ -186,7 +186,7 @@ pub fn render_donut_png(
                 center_main,
                 main_px,
                 cosmic_text::Weight::BOLD,
-                [0xEC, 0xEE, 0xF2],
+                crate::theme::rgb_bytes(crate::noctalia::DARK.text),
                 half - main_px * 0.55,
             );
         }
@@ -199,7 +199,7 @@ pub fn render_donut_png(
                 center_sub,
                 sub_px,
                 cosmic_text::Weight::MEDIUM,
-                [0x94, 0x9E, 0xAE],
+                crate::theme::rgb_bytes(crate::noctalia::DARK.muted),
                 half + sub_px * 0.45,
             );
         }
@@ -270,4 +270,22 @@ fn draw_centered_text(
         }
         rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
     });
+}
+
+#[test]
+fn noctalia_thumbnail_track_and_bilingual_labels() {
+    let bytes = render_donut_png(&[], "123", "今日字数", 136);
+    let mut reader = png::Decoder::new(bytes.as_slice()).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (272, 272));
+    let ink = |rgb: [u8; 3]| {
+        pixels
+            .chunks_exact(4)
+            .filter(|p| p[..3] == rgb && p[3] > 0)
+            .count()
+    };
+    assert!(ink([0x31, 0x30, 0x49]) > 1000);
+    assert!(ink([0xf6, 0xf3, 0xff]) > 30);
+    assert!(ink([0xb5, 0xb2, 0xcf]) > 30);
 }

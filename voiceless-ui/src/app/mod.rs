@@ -15,6 +15,7 @@ pub(crate) use settings::ConfigEditor;
 mod tray_action;
 
 use crate::inbox;
+use crate::noctalia::{self, Surface};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
@@ -50,7 +51,7 @@ use nav::Tab;
 /// Noto Sans CJK SC crisp sans-serif hierarchy).
 const UI_FONT: &str = "Noto Sans CJK SC";
 const MONO_FONT: &str = "Maple Mono NF CN";
-const SIDEBAR_WIDTH: Pixels = px(200.);
+const SIDEBAR_WIDTH: Pixels = px(noctalia::RAIL_W);
 
 fn recent_line(text: &SharedString) -> SharedString {
     let body = text.trim_start_matches(['\r', '\n']);
@@ -138,6 +139,7 @@ struct VoicelessApp {
     focus_handle: FocusHandle,
     tab: Tab,
     theme: ThemeMode,
+    scheme: &'static str,
     language: Language,
     reduced_motion: bool,
     dictation: dictation::Dictation,
@@ -342,7 +344,15 @@ impl VoicelessApp {
         Self {
             focus_handle: cx.focus_handle(),
             tab: initial_tab,
-            theme: initial_theme,
+            scheme: noctalia::SCHEMES
+                .into_iter()
+                .find(|id| *id == prefs.scheme)
+                .unwrap_or("default"),
+            theme: if prefs.light {
+                ThemeMode::Light
+            } else {
+                initial_theme
+            },
             language: prefs.language,
             reduced_motion: prefs.reduced_motion,
             dictation: dictation::Dictation::default(),
@@ -405,12 +415,17 @@ impl VoicelessApp {
         }
     }
 
+    fn palette(&self) -> Palette {
+        Palette::for_scheme(self.theme, self.scheme)
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme = match self.theme {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
         self.update_page_style(cx);
+        self.remember_display(cx);
         window.refresh();
         cx.notify();
     }
@@ -849,7 +864,7 @@ impl VoicelessApp {
                     .px(px(11.))
                     .py(px(5.))
                     .rounded_full()
-                    .when(selected, |d| d.bg(p.card))
+                    .when(selected, |d| d.bg(p.accent_dim))
                     .focus(move |style| style.bg(p.accent_dim))
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
@@ -862,7 +877,7 @@ impl VoicelessApp {
     fn state_color(&self, p: Palette) -> gpui::Hsla {
         match self.daemon_state.as_str() {
             "idle" if self.paused() => p.amber,
-            "idle" => p.accent,
+            "idle" => p.mint,
             "recording" => p.rec,
             "stopping" => p.amber,
             "down" => p.err,
@@ -889,91 +904,31 @@ impl VoicelessApp {
     }
 
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (state_text, _) = self.state_display();
-        let dot_color = self.state_color(p);
-
-        let tabs = Tab::ALL;
-
         div()
             .w(SIDEBAR_WIDTH)
-            .h_full()
-            .flex_shrink_0()
-            .bg(p.sidebar)
-            .border_r_1()
-            .border_color(p.edge_soft)
-            .px(px(12.))
-            .py(px(18.))
+            .flex_none()
+            .my(px(noctalia::PAD))
             .flex()
             .flex_col()
-            .gap(px(14.))
-            // Brand + Status Pill
+            .items_center()
+            .map(|d| p.panel(d, Surface::Rail))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .px(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .size(px(32.))
-                                    .rounded(px(11.))
-                                    .bg(p.accent_dim)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Self::render_icon(Assets::WAVE, px(18.), p.accent)),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(15.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child("Voiceless"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("status-pill")
-                            .cursor_pointer()
-                            .w_full()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .rounded_full()
-                            .bg(p.card)
-                            .border_1()
-                            .border_color(if self.daemon_state == "recording" {
-                                p.rec
-                            } else {
-                                p.edge
-                            })
-                            .hover(|s| s.bg(p.card_hover))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, _, window, cx| {
-                                    cx.stop_propagation();
-                                    app.switch_tab(Tab::Live, window, cx);
-                                }),
-                            )
-                            .child(div().size(px(8.)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_2)
-                                    .child(state_text),
-                            ),
-                    ),
+                div().h(px(71.)).flex_none().flex().items_center().child(
+                    div()
+                        .size(px(40.))
+                        .rounded(px(14.))
+                        .bg(p.accent_dim)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .id("open-live")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.switch_tab(Tab::Live, window, cx);
+                        }))
+                        .child(Self::render_icon(Assets::WAVE, px(22.), p.accent)),
+                ),
             )
-            // Navigation
             .child(
                 div()
                     .id("sidebar-pages")
@@ -982,8 +937,11 @@ impl VoicelessApp {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .children(tabs.into_iter().map(|t| {
+                    .items_center()
+                    .w_full()
+                    .pb(px(8.))
+                    .gap(px(noctalia::NAV_GAP))
+                    .children(Tab::ALL.into_iter().map(|t| {
                         let active = self.tab == t;
                         let label = t.label(self.language);
                         div()
@@ -991,15 +949,18 @@ impl VoicelessApp {
                             .debug_selector(move || format!("nav-label-{label}"))
                             .tab_index(0)
                             .cursor_pointer()
-                            .w_full()
-                            .px(px(12.))
-                            .py(px(11.))
-                            .rounded(px(14.))
+                            .w(px(noctalia::NAV_W))
+                            .h(px(noctalia::NAV_H))
+                            .flex_none()
+                            .rounded(px(noctalia::R_ROW))
                             .flex()
+                            .flex_col()
                             .items_center()
-                            .gap(px(10.))
-                            .when(active, |d| d.bg(p.card).border_1().border_color(p.edge))
-                            .when(!active, |d| d.hover(|s| s.bg(p.card)))
+                            .justify_center()
+                            .gap(px(3.))
+                            .when(active, |d| p.panel(d, Surface::Selected))
+                            .when(!active, |d| d.hover(|s| s.bg(p.card_hover)))
+                            .focus(|s| s.bg(p.accent_dim))
                             .on_click(
                                 cx.listener(move |app, _, window, cx| {
                                     app.switch_tab(t, window, cx)
@@ -1007,95 +968,72 @@ impl VoicelessApp {
                             )
                             .child(Self::render_icon(
                                 t.icon(),
-                                px(16.),
-                                if active { p.accent } else { p.muted },
+                                px(18.),
+                                if active { p.accent } else { p.text_2 },
                             ))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active { p.text } else { p.muted })
-                                    .child(label),
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active { p.accent } else { p.text_2 })
+                                    .child(t.short_label(self.language)),
                             )
                     })),
             )
+    }
+
+    fn toolbar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let l = self.language;
+        let control = |id: &'static str, text: &'static str, w| {
+            button(id, text, p)
+                .debug_selector(move || id.into())
+                .w(px(w))
+                .h(px(noctalia::CONTROL_H))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .flex_none()
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .child(
-                        button("find-page", self.language.text("搜索", "Search"), p).on_click(
-                            cx.listener(|app, _, window, cx| app.toggle_search(window, cx)),
-                        ),
-                    )
-                    .child(
-                        button("display-options", self.language.text("外观", "Display"), p)
-                            .on_click(cx.listener(|app, _, _, cx| app.toggle_display(cx))),
-                    )
-                    .child(
-                        button("open-console", self.language.text("控制台", "Console"), p)
-                            .on_click(cx.listener(|app, _, _, cx| app.open_console(cx))),
-                    ),
+                control("find-page", l.text("搜索  Ctrl K", "Find  Ctrl K"), 116.)
+                    .on_click(cx.listener(|app, _, window, cx| app.toggle_search(window, cx))),
             )
-            // Footer controls: Refresh + Theme toggle
             .child(
-                div()
-                    .pt(px(10.))
-                    .border_t_1()
-                    .border_color(p.edge_soft)
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
-                            .text_color(p.muted)
-                            .child("v0.1 · GPUI"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                Self::icon_button("btn-refresh", p)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|app, _, window, cx| {
-                                            cx.stop_propagation();
-                                            app.reload_data();
-                                            window.refresh();
-                                            app.set_toast("已刷新", cx);
-                                        }),
-                                    )
-                                    .child(Self::render_icon(Assets::REFRESH, px(14.), p.muted)),
-                            )
-                            .child(
-                                Self::icon_button("btn-theme", p)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|app, _, window, cx| {
-                                            cx.stop_propagation();
-                                            app.toggle_theme(window, cx);
-                                        }),
-                                    )
-                                    .child(Self::render_icon(
-                                        match self.theme {
-                                            ThemeMode::Dark => Assets::SUN,
-                                            ThemeMode::Light => Assets::MOON,
-                                        },
-                                        px(15.),
-                                        p.muted,
-                                    )),
-                            ),
-                    ),
+                control("display-options", l.text("外观", "Display"), 76.)
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_display(cx))),
+            )
+            .child(
+                control("open-console", l.text("控制台", "Console"), 82.)
+                    .on_click(cx.listener(|app, _, _, cx| app.open_console(cx))),
+            )
+            .child(
+                Self::icon_button("btn-refresh", p)
+                    .size(px(noctalia::CONTROL_H))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.reload_data();
+                        window.refresh();
+                        app.set_toast(app.language.text("已刷新", "Refreshed"), cx);
+                    }))
+                    .child(Self::render_icon(Assets::REFRESH, px(16.), p.text_2)),
+            )
+            .child(
+                Self::icon_button("btn-theme", p)
+                    .size(px(noctalia::CONTROL_H))
+                    .on_click(cx.listener(|app, _, window, cx| app.toggle_theme(window, cx)))
+                    .child(Self::render_icon(
+                        if self.theme == ThemeMode::Dark {
+                            Assets::SUN
+                        } else {
+                            Assets::MOON
+                        },
+                        px(16.),
+                        p.text_2,
+                    )),
             )
     }
 
@@ -1120,71 +1058,65 @@ impl VoicelessApp {
             .debug_selector(move || id.to_owned())
             .flex_1()
             .min_w(px(140.))
-            .p(px(15.))
-            .gap(px(10.))
+            .h(px(80.))
+            .px(px(15.))
+            .py(px(10.))
+            .justify_between()
+            .gap(px(3.))
             .hover(|s| s.bg(p.card_hover))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .child(
                         div()
-                            .size(px(32.))
-                            .rounded(px(11.))
+                            .size(px(26.))
+                            .flex_none()
+                            .rounded(px(9.))
                             .bg(ic_bg)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Self::render_icon(icon, px(15.), ic_fg)),
+                            .child(Self::render_icon(icon, px(14.), ic_fg)),
                     )
                     .child(
                         div()
-                            .px(px(8.))
-                            .py(px(2.5))
-                            .rounded_full()
-                            .bg(if badge_ok { p.accent_dim } else { p.card_2 })
                             .font_family(MONO_FONT)
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if badge_ok { p.accent } else { p.text_2 })
-                            .child(badge),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_size(px(24.))
+                            .text_size(px(19.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text)
                             .child(value),
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.muted)
+                            .text_size(px(11.))
+                            .text_color(p.text_2)
                             .child(self.language.t(unit)),
+                    )
+                    .child(
+                        div()
+                            .ml_auto()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if badge_ok { p.accent } else { p.text_2 })
+                            .text_size(px(11.))
+                            .child(badge),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(4.))
                     .text_size(px(11.5))
-                    .text_color(p.muted)
+                    .text_color(p.text_2)
                     .child(self.language.t(foot_left))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .debug_selector(move || foot_right_key.to_owned())
                             .font_family(MONO_FONT)
                             .child(foot_right),
@@ -1203,7 +1135,6 @@ impl VoicelessApp {
         let l = self.language;
         let chars = l.text("字", "chars");
         let sessions = |count| format!("{count}{}", l.text("次", " sessions"));
-        let is_rec = self.daemon_state == "recording";
 
         let (week_badge, week_ok) = if s.prev_week_chars > 0 {
             let pct = (((s.week_chars - s.prev_week_chars) as f64 / s.prev_week_chars as f64)
@@ -1311,57 +1242,7 @@ impl VoicelessApp {
 
         let prov_total: i64 = s.providers.iter().map(|(_, n)| *n).sum::<i64>().max(1);
 
-        column().w_full().gap(px(16.))
-            // Header
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(crate::ui::page_heading(l.text("总览", "Overview"), p))
-                            .child(self.state_badge(p)),
-                    )
-                    .child(
-                        div()
-                            .id("cta-dictate")
-                            .cursor_pointer()
-                            .px(px(15.))
-                            .py(px(8.))
-                            .rounded_full()
-                            .bg(if is_rec { p.rec } else { p.accent })
-                            .text_color(if is_rec { p.text } else { p.accent_ink })
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, _, window, cx| {
-                                    cx.stop_propagation();
-                                    app.switch_tab(Tab::Live, window, cx);
-                                    if app.daemon_state == "idle" {
-                                        app.begin_dictation(cx);
-                                    }
-                                }),
-                            )
-                            .child(Self::render_icon(
-                                Assets::MIC,
-                                px(14.),
-                                if is_rec { p.text } else { p.accent_ink },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if is_rec { l.text("聆听中", "Listening") } else { l.text("开始听写", "Start dictation") }),
-                            ),
-                    ),
-            )
+        column().w_full().gap(px(noctalia::GAP))
             // Row 1: 4 KPI Bento cards (wraps cleanly on narrow tiles)
             .child(
                 div()
@@ -1456,145 +1337,18 @@ impl VoicelessApp {
                         p,
                     )),
             )
-            .child(
-                card(p)
-                    .w_full()
-                    .gap(px(12.))
-                    .child(Self::heading(Assets::CALENDAR, l.text("活跃度", "Activity"), p).child(
-                        Self::choices(
-                            p,
-                            "range",
-                            [(90, l.text("90天", "90 days")), (182, l.text("半年", "6 months")), (365, l.text("全年", "1 year"))],
-                            |days| self.window_days == days,
-                            cx,
-                            |app, days, _, cx| {
-                                if app.window_days != days {
-                                    app.window_days = days;
-                                    app.selected_date = None;
-                                    app.reload_data();
-                                    cx.notify();
-                                }
-                            },
-                        ),
-                    ))
-                    // Scrollable month header + 7-row week columns
-                    .child(
-                        div()
-                            .id("heatmap-scroll")
-                            .w_full()
-                            .when(!compact, |d| d.overflow_x_scroll())
-                            .pb(px(4.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(div().pl(px(24.)).flex().gap(px(gap)).children(
-                                        month_labels.map(|lbl| {
-                                            div()
-                                                .w(px(cell_sz))
-                                                .h(px(14.))
-                                                .text_size(px(10.5))
-                                                .text_color(p.muted)
-                                                .whitespace_nowrap()
-                                                .child(lbl)
-                                        }),
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .w(px(18.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(gap))
-                                                    .children(
-                                                        ["", l.text("一", "M"), "", l.text("三", "W"), "", l.text("五", "F"), ""]
-                                                            .into_iter()
-                                                            .map(|t| {
-                                                                div()
-                                                                    .h(px(cell_sz))
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(p.muted)
-                                                                    .child(t)
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(div().flex().gap(px(gap)).children(
-                                                (0..num_cols).map(|col| {
-                                                    div().flex().flex_col().gap(px(gap)).children(
-                                                        (0..7_usize).map(|row| {
-                                                            let idx = col * 7 + row;
-                                                            if idx < pad_days || idx >= total_cells
-                                                            {
-                                                                return div()
-                                                                    .size(px(cell_sz))
-                                                                    .into_any_element();
-                                                            }
-                                                            let day = idx - pad_days;
-                                                            let date = start + TimeDuration::days(day as i64);
-                                                            div()
-                                                                .id(("hm", day))
-                                                                .cursor_pointer()
-                                                                .size(px(cell_sz))
-                                                                .rounded(px(3.5))
-                                                                .bg(p.heat[activity.level(day)])
-                                                                .when(self.selected_date == Some(date), |d| {
-                                                                    d.border_1().border_color(p.text)
-                                                                })
-                                                                .on_mouse_down(MouseButton::Left, cx.listener(
-                                                                    move |app, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        app.selected_date = (app.selected_date != Some(date)).then_some(date);
-                                                                        cx.notify();
-                                                                    },
-                                                                ))
-                                                                .into_any_element()
-                                                        }),
-                                                    )
-                                                }),
-                                            )),
-                                    ),
-                            ),
-                    )
-                    // Heatmap footer
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child(div().font_family(MONO_FONT).child(detail_text))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(l.text("少", "Less"))
-                                    .children(
-                                        (0..5).map(|i| {
-                                            div().size(px(11.)).rounded(px(3.)).bg(p.heat[i])
-                                        }),
-                                    )
-                                    .child(l.text("多", "More")),
-                            ),
-                    ),
-            )
-            // Row 3: 14-day bars + Engine breakdown (responsive flex-wrap)
+            // Row 2: 14-day bars + Engine breakdown (responsive flex-wrap)
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_wrap()
-                    .gap(px(14.))
+                    .gap(px(noctalia::GAP))
                     // 14-day bars
                     .child(
-                        card(p)
+                        card(p).debug_selector(||"trend-card".into())
                             .flex_1()
-                            .min_w(px(if compact { 0. } else { 360. }))
+                            .min_w(px(if compact { 0. } else { 320. })).min_h(px(292.))
                             .gap(px(14.))
                             .child(
                                 Self::heading(Assets::BAR_CHART, l.text("近 14 天", "Last 14 days"), p)
@@ -1610,12 +1364,12 @@ impl VoicelessApp {
                                     ),
                             )
                             .child(
-                                div().h(px(126.)).flex().items_end().gap(px(6.)).children(
+                                div().h(px(204.)).flex().items_end().gap(px(6.)).children(
                                     trend.iter().enumerate().map(
                                         |(idx, &chars)| {
                                             let day = (start + TimeDuration::days((days - 14 + idx) as i64)).day();
                                             let target_h = if chars > 0 {
-                                                ((chars as f32 / trend_max as f32) * 94.0).max(8.0)
+                                                ((chars as f32 / trend_max as f32) * 172.0).max(8.0)
                                             } else {
                                                 0.0
                                             };
@@ -1631,7 +1385,7 @@ impl VoicelessApp {
                                                 .child(
                                                     div()
                                                         .w_full()
-                                                        .h(px(98.))
+                                                        .h(px(176.))
                                                         .rounded_t(px(7.))
                                                         .rounded_b(px(3.))
                                                         .bg(p.card_2)
@@ -1662,8 +1416,8 @@ impl VoicelessApp {
                                                 .child(
                                                     div()
                                                         .font_family(MONO_FONT)
-                                                        .text_size(px(10.5))
-                                                        .text_color(p.muted)
+                                                        .text_size(px(12.))
+                                                        .text_color(p.text_2)
                                                         .child(day.to_string()),
                                                 )
                                         },
@@ -1673,7 +1427,7 @@ impl VoicelessApp {
                     )
                     // Engine breakdown + quick runtime pills
                     .child(
-                        card(p)
+                        card(p).debug_selector(||"engines-card".into())
                             .flex_1()
                             .min_w(px(250.))
                             .justify_between()
@@ -1696,7 +1450,7 @@ impl VoicelessApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(16.))
-                                            .child(donut_chart(slices, p.card_2, 88.0, 14.0))
+                                            .child(donut_chart(slices, p.card_2, 136., 20.))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -1776,10 +1530,139 @@ impl VoicelessApp {
                             ),
                     ),
             )
-            // Row 4: Recent dictations (bounded truncation so text never overflows)
+            // The calendar and recent transcript share a row on desktop.
+            .child(div().w_full().flex().when(width<px(960.), |d|d.flex_col()).gap(px(noctalia::GAP))
             .child(
-                card(p)
-                    .w_full()
+                card(p).debug_selector(||"activity-card".into())
+                    .when(width>=px(960.),|d|d.flex_1()).min_w_0().justify_between()
+                    .gap(px(12.))
+                    .child(Self::heading(Assets::CALENDAR, l.text("活跃度", "Activity"), p).child(
+                        Self::choices(
+                            p,
+                            "range",
+                            [(90, l.text("90天", "90 days")), (182, l.text("半年", "6 months")), (365, l.text("全年", "1 year"))],
+                            |days| self.window_days == days,
+                            cx,
+                            |app, days, _, cx| {
+                                if app.window_days != days {
+                                    app.window_days = days;
+                                    app.selected_date = None;
+                                    app.reload_data();
+                                    cx.notify();
+                                }
+                            },
+                        ),
+                    ))
+                    // Scrollable month header + 7-row week columns
+                    .child(
+                        div()
+                            .id("heatmap-scroll")
+                            .w_full()
+                            .when(!compact, |d| d.overflow_x_scroll())
+                            .pb(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(div().pl(px(24.)).flex().gap(px(gap)).children(
+                                        month_labels.map(|lbl| {
+                                            div()
+                                                .w(px(cell_sz))
+                                                .h(px(14.))
+                                                .text_size(px(12.))
+                                                .text_color(p.text_2)
+                                                .whitespace_nowrap()
+                                                .child(lbl)
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .w(px(18.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(gap))
+                                                    .children(
+                                                        ["", l.text("一", "M"), "", l.text("三", "W"), "", l.text("五", "F"), ""]
+                                                            .into_iter()
+                                                            .map(|t| {
+                                                                div()
+                                                                    .h(px(cell_sz))
+                                                                    .text_size(px(12.))
+                                                                    .text_color(p.text_2)
+                                                                    .child(t)
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(div().flex().gap(px(gap)).children(
+                                                (0..num_cols).map(|col| {
+                                                    div().flex().flex_col().gap(px(gap)).children(
+                                                        (0..7_usize).map(|row| {
+                                                            let idx = col * 7 + row;
+                                                            if idx < pad_days || idx >= total_cells
+                                                            {
+                                                                return div()
+                                                                    .size(px(cell_sz))
+                                                                    .into_any_element();
+                                                            }
+                                                            let day = idx - pad_days;
+                                                            let date = start + TimeDuration::days(day as i64);
+                                                            div()
+                                                                .id(("hm", day))
+                                                                .cursor_pointer()
+                                                                .size(px(cell_sz))
+                                                                .rounded(px(3.5))
+                                                                .bg(p.heat[activity.level(day)])
+                                                                .when(self.selected_date == Some(date), |d| {
+                                                                    d.border_1().border_color(p.text)
+                                                                })
+                                                                .on_mouse_down(MouseButton::Left, cx.listener(
+                                                                    move |app, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        app.selected_date = (app.selected_date != Some(date)).then_some(date);
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .into_any_element()
+                                                        }),
+                                                    )
+                                                }),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    // Heatmap footer
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(div().font_family(MONO_FONT).child(detail_text))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(l.text("少", "Less"))
+                                    .children(
+                                        (0..5).map(|i| {
+                                            div().size(px(11.)).rounded(px(3.)).bg(p.heat[i])
+                                        }),
+                                    )
+                                    .child(l.text("多", "More")),
+                            ),
+                    ),
+            )
+            // Recent dictations (bounded truncation so text never overflows)
+            .child(
+                card(p).debug_selector(||"recent-card".into())
+                    .when(width>=px(960.),|d|d.flex_1()).min_w_0().min_h(px(316.))
                     .gap(px(10.))
                     .child(
                         Self::heading(Assets::CLOCK, l.text("最近", "Recent"), p)
@@ -1803,6 +1686,7 @@ impl VoicelessApp {
                                     .child(l.text("全部 →", "View all →")),
                             ),
                     )
+                    .when(s.recent.is_empty(),|d|d.child(div().flex_1().flex().justify_center().items_center().text_size(px(13.)).text_color(p.text_2).child(l.text("暂无听写记录","No recent dictations"))))
                     .child(
                         div()
                             .w_full()
@@ -1879,7 +1763,7 @@ impl VoicelessApp {
                                     )
                             })),
                     ),
-            )
+            ))
     }
 
     fn meta_pill(icon: &'static str, text: String, p: Palette) -> impl IntoElement {
@@ -2054,11 +1938,17 @@ impl VoicelessApp {
 
 impl Render for VoicelessApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_mode(self.theme);
+        let p = self.palette();
         let width = window.viewport_size().width;
         let compact = width < px(680.);
-        let padding = px(if compact { 10. } else { 26. });
-        let available = width - padding * 2. - if compact { px(0.) } else { SIDEBAR_WIDTH };
+        let padding = px(if compact { 10. } else { noctalia::PAD });
+        let available = width
+            - padding * 2.
+            - if compact {
+                px(0.)
+            } else {
+                SIDEBAR_WIDTH + px(noctalia::GAP)
+            };
 
         let content = match self.tab {
             Tab::Overview => self
@@ -2076,14 +1966,17 @@ impl Render for VoicelessApp {
             .size_full()
             .overflow_hidden()
             .font_family(UI_FONT)
-            .bg(p.bg)
+            .bg(p.backdrop())
             .text_color(p.text)
             .flex()
             .relative()
             .when(compact, |d| {
                 d.flex_col().child(self.render_compact_navigation(p, cx))
             })
-            .when(!compact, |d| d.child(self.render_sidebar(p, cx)))
+            .px(padding)
+            .when(!compact, |d| {
+                d.gap(px(noctalia::GAP)).child(self.render_sidebar(p, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -2091,7 +1984,7 @@ impl Render for VoicelessApp {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.render_dictation_bar(p, cx))
+                    .child(self.render_dictation_bar(p, compact, width < px(1120.), cx))
                     .child(
                         div()
                             .id("main-scroll")
@@ -2099,14 +1992,17 @@ impl Render for VoicelessApp {
                             .min_w_0()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .px(padding)
-                            .py(px(22.))
+                            .pb(px(if window.viewport_size().height < px(noctalia::MIN_H) {
+                                22.
+                            } else {
+                                noctalia::PAD
+                            }))
                             .flex()
                             .flex_col()
                             .child(crate::ui::page_column(available).child(content)),
                     ),
             )
-            .children(self.render_navigation_overlay(p, cx))
+            .children(self.render_navigation_overlay(p, window.viewport_size(), cx))
             .when_some(self.toast.clone(), |d, msg| {
                 d.child(
                     div()
@@ -2115,9 +2011,8 @@ impl Render for VoicelessApp {
                         .bottom(px(22.))
                         .px(px(16.))
                         .py(px(9.))
+                        .map(|d| p.panel(d, Surface::Overlay))
                         .rounded_full()
-                        .bg(p.card)
-                        .border_1()
                         .border_color(p.accent)
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
@@ -2161,10 +2056,15 @@ fn open_dashboard(
     tray: TrayBridge,
     bus: tokio::sync::watch::Sender<bool>,
 ) -> Option<gpui::WindowHandle<VoicelessApp>> {
-    let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(px(noctalia::WINDOW_W), px(noctalia::WINDOW_H)),
+        cx,
+    );
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(noctalia::MIN_W), px(noctalia::MIN_H))),
             app_id: Some("dev.voiceless.ui".to_owned()),
             titlebar: Some(TitlebarOptions {
                 title: Some("Voiceless".into()),
@@ -2219,12 +2119,13 @@ pub(crate) fn run() {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(136);
         let stats = load_stats(182, 1);
-        let palette: [[u8; 3]; 4] = [
-            [0x5E, 0xC6, 0xA8],
-            [0x7A, 0xB3, 0xF0],
-            [0xE8, 0xB9, 0x68],
-            [0xB3, 0x9C, 0xF0],
-        ];
+        let prefs = DisplayPreferences::load();
+        let palette = noctalia::palette(
+            &prefs.scheme,
+            prefs.light || parse_cli_theme() == ThemeMode::Light,
+        )
+        .series
+        .map(crate::theme::rgb_bytes);
         let bytes = if stats.manual_today_chars > 0 {
             let total = (stats.today_chars + stats.manual_today_chars).max(1);
             let pct = ((stats.today_chars as f64 / total as f64) * 100.0).round() as i64;
@@ -2489,6 +2390,7 @@ mod e2e_tests {
         VoicelessApp {
             focus_handle: cx.focus_handle(),
             tab: Tab::Overview,
+            scheme: "default",
             theme: ThemeMode::Dark,
             activity: Activity::new(&stats, 182, OffsetDateTime::now_utc().date()),
             stats,
@@ -3032,7 +2934,11 @@ mod e2e_tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("nav-label-总览").is_some());
         cx.write_to_clipboard(ClipboardItem::new_string("暂停播放".into()));
-        cx.simulate_keystrokes("ctrl-k ctrl-v enter");
+        cx.simulate_keystrokes("ctrl-k");
+        cx.run_until_parked();
+        let input = cx.debug_bounds("text-input-control").unwrap();
+        assert!(input.size.height >= px(34.), "clipped search: {input:?}");
+        cx.simulate_keystrokes("ctrl-v enter");
         cx.run_until_parked();
         view.read_with(cx, |app, _| assert_eq!(app.tab, Tab::Hotkeys));
         cx.simulate_keystrokes("space");
@@ -3138,6 +3044,111 @@ mod e2e_tests {
     }
 
     #[gpui::test]
+    fn tail_layout_and_anchored_search(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = test_app(cx);
+            window.focus(&app.focus_handle);
+            app
+        });
+        for (w, h) in [(1220., 800.), (860., 560.)] {
+            cx.simulate_resize(size(px(w), px(h)));
+            cx.run_until_parked();
+            let page = cx.debug_bounds("page-column").unwrap();
+            assert_eq!(
+                (page.left(), page.top(), page.size.width),
+                (px(100.), px(72.), px(w - 116.))
+            );
+            let nav = cx.debug_bounds("nav-label-总览").unwrap();
+            assert_eq!(
+                (nav.left(), nav.top(), nav.size),
+                (px(23.), px(88.), size(px(58.), px(56.)))
+            );
+            assert_eq!(cx.debug_bounds("kpi-today").unwrap().size.height, px(80.));
+            cx.simulate_keystrokes("ctrl-k");
+            let popup = cx.debug_bounds("navigation-dialog").unwrap();
+            assert_eq!(
+                (popup.top(), popup.size),
+                (px(62.), size(px(336.), px(360.)))
+            );
+            assert_eq!(
+                popup.center().x,
+                cx.debug_bounds("find-page").unwrap().center().x
+            );
+            cx.simulate_click(gpui::point(px(50.), px(180.)), Modifiers::none());
+            // GPUI retains past debug bounds. Check the live render tree instead.
+            view.update(cx, |app, cx| {
+                assert!(
+                    app.render_navigation_overlay(app.palette(), size(px(w), px(h)), cx)
+                        .is_none()
+                )
+            });
+            view.read_with(cx, |app, _| assert_eq!(app.tab, Tab::Overview));
+        }
+    }
+
+    #[gpui::test]
+    fn overview_pairs_charts_and_activity_with_recent(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| test_app(cx));
+        cx.simulate_resize(size(px(1220.), px(800.)));
+        cx.run_until_parked();
+        for (left, right) in [
+            ("trend-card", "engines-card"),
+            ("activity-card", "recent-card"),
+        ] {
+            let a = cx.debug_bounds(left).unwrap();
+            let b = cx.debug_bounds(right).unwrap();
+            assert_eq!(
+                (a.left(), b.left(), a.size.width, b.size.width),
+                (px(100.), px(658.), px(546.), px(546.))
+            );
+            assert_eq!(a.top(), b.top());
+        }
+        assert_eq!(cx.debug_bounds("trend-card").unwrap().top(), px(164.));
+        assert_eq!(cx.debug_bounds("activity-card").unwrap().top(), px(468.));
+    }
+
+    #[gpui::test]
+    fn tern_scheme_selection(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| test_app(cx));
+        cx.simulate_resize(size(px(1220.), px(800.)));
+        cx.run_until_parked();
+        for selector in ["display-options", "scheme-lagoon", "display-theme"] {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"));
+            cx.simulate_click(bounds.center(), Modifiers::none());
+        }
+        assert!(cx.debug_bounds("selected-lagoon").is_some());
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.scheme, "lagoon");
+            assert_eq!(app.theme, ThemeMode::Light);
+            assert_eq!(app.palette().accent, gpui::Hsla::from(gpui::rgb(0x026075)));
+        });
+    }
+
+    #[gpui::test]
+    fn noctalia_materials_follow_keyboard_theme_changes(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = test_app(cx);
+            window.focus(&app.focus_handle);
+            app
+        });
+        cx.simulate_resize(size(px(1018.), px(820.)));
+        cx.run_until_parked();
+        for (bg, accent) in [(0x131320, 0xc4b5fd), (0xf4f3fb, 0x6346b4)] {
+            view.read_with(cx, |app, _| {
+                let p = app.palette();
+                assert_eq!(p.bg, gpui::Hsla::from(gpui::rgb(bg)));
+                assert_eq!(p.accent, gpui::Hsla::from(gpui::rgb(accent)));
+                assert!((0.5..1.).contains(&p.card.a));
+                assert_ne!(p.card_hover, p.card_2);
+                assert_ne!(p.accent_dim, p.card_hover);
+            });
+            cx.simulate_keystrokes("t");
+        }
+    }
+
+    #[gpui::test]
     async fn e2e_tab_switching_theme_toggle_and_layout_bounds(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|window, cx| {
             let app = test_app(cx);
@@ -3167,16 +3178,16 @@ mod e2e_tests {
         cx.simulate_keystrokes("t");
         view.read_with(cx, |app, _| assert_eq!(app.theme, ThemeMode::Dark));
 
-        // Verify real pointer click on sidebar Live nav item (x=100 falls inside 200px sidebar)
-        cx.simulate_click(gpui::point(px(100.), px(168.)), Modifiers::none());
+        // Verify real pointer click on sidebar Live nav item
+        cx.simulate_click(gpui::point(px(52.), px(180.)), Modifiers::none());
         view.read_with(cx, |app, _| assert_eq!(app.tab, Tab::Live));
 
-        // Click History nav item (~210px)
-        cx.simulate_click(gpui::point(px(100.), px(210.)), Modifiers::none());
+        // Click History nav item
+        cx.simulate_click(gpui::point(px(52.), px(244.)), Modifiers::none());
         view.read_with(cx, |app, _| assert_eq!(app.tab, Tab::History));
 
-        // Click Settings nav item (~252px)
-        cx.simulate_click(gpui::point(px(100.), px(252.)), Modifiers::none());
+        // Click Settings nav item
+        cx.simulate_click(gpui::point(px(52.), px(308.)), Modifiers::none());
         view.read_with(cx, |app, _| assert_eq!(app.tab, Tab::Settings));
     }
 

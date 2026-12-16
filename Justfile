@@ -55,3 +55,7 @@ ui-tray:
 
 ui-test:
     nix develop .#ui -c cargo test --manifest-path voiceless-ui/Cargo.toml
+
+# Capture all four isolated surfaces. The optional path must be new or empty.
+visual-check output='':
+    python3 -B scripts/visual_check.py {{quote(output)}}

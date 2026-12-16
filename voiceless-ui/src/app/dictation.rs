@@ -66,13 +66,6 @@ impl VoicelessApp {
         );
     }
 
-    pub(super) fn begin_dictation(&mut self, cx: &mut Context<Self>) {
-        if self.daemon_state != "idle" || self.paused() {
-            return;
-        }
-        self.send_dictation(Action::Start(self.dictation.selected_mode.clone()), cx);
-    }
-
     fn send_dictation(&mut self, action: Action, cx: &mut Context<Self>) {
         if self.dictation.busy || self.daemon_state == "down" {
             return;
@@ -119,19 +112,34 @@ impl VoicelessApp {
     pub(super) fn render_dictation_bar(
         &self,
         p: Palette,
+        compact: bool,
+        short_labels: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let phase = self.state_display().0;
         let paused = self.paused();
         let busy = self.dictation.busy;
-        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
+        let mut actions = div()
+            .id("dictation-actions")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .gap(px(6.));
         let label = |text| match text {
+            "开始录音" if short_labels => self.language.text("录音", "Record"),
+            "暂停听写" if short_labels => self.language.text("暂停", "Pause"),
+            "继续听写" if short_labels => self.language.text("继续", "Resume"),
+            "停止并上屏" if short_labels => self.language.text("停止", "Stop"),
             "重贴" => self.language.text("重贴", "Repaste"),
             "停止并上屏" => self.language.text("停止并上屏", "Stop and type"),
             _ => self.language.t(text),
         };
         let action_button = |id: &'static str, text, action: Action| {
             button(id, label(text), p)
+                .px(px(if short_labels { 6. } else { 11. }))
+                .flex_none()
+                .h(px(crate::noctalia::CONTROL_H))
                 .debug_selector(move || id.into())
                 .on_click(cx.listener(move |app, _, _, cx| app.send_dictation(action.clone(), cx)))
         };
@@ -171,51 +179,81 @@ impl VoicelessApp {
                 .map(|mode| mode.name.as_str())
                 .unwrap_or(self.language.text("默认模式", "Default mode"));
             actions = actions.child(
-                button("dictation-modes", name.to_owned(), p)
-                    .debug_selector(|| "dictation-modes".into())
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.dictation.selecting_mode = !app.dictation.selecting_mode;
-                        cx.notify();
-                    })),
+                button(
+                    "dictation-modes",
+                    if short_labels {
+                        self.language.text("模式", "Mode")
+                    } else {
+                        name
+                    }
+                    .to_owned(),
+                    p,
+                )
+                .px(px(if short_labels { 6. } else { 11. }))
+                .flex_none()
+                .h(px(crate::noctalia::CONTROL_H))
+                .debug_selector(|| "dictation-modes".into())
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.dictation.selecting_mode = !app.dictation.selecting_mode;
+                    cx.notify();
+                })),
             );
         }
-        let phase_color = self.state_color(p);
+        let status = self
+            .state_badge(p)
+            .id("status-pill")
+            .cursor_pointer()
+            .flex_none()
+            .on_click(
+                cx.listener(|app, _, window, cx| app.switch_tab(super::Tab::Live, window, cx)),
+            );
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(crate::noctalia::TOPBAR_H))
+            .flex_none();
+        if !short_labels {
+            row = row.child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(self.tab.label(self.language))
+                    .truncate()
+                    .max_w(px(160.)),
+            );
+        }
+        row = row.child(status);
+        if self.daemon_state == "recording" && !short_labels {
+            row = row.child(
+                div()
+                    .w(px(48.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(p.edge)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(relative(self.level.clamp(0., 1.)))
+                            .h_full()
+                            .bg(self.state_color(p)),
+                    ),
+            );
+        }
+        row = row.child(actions);
+        if !compact {
+            row = row.child(self.toolbar(p, cx));
+        }
         let mut bar = div()
             .id("dictation-bar")
             .w_full()
             .flex()
             .flex_col()
             .flex_shrink_0()
+            .pt(px(7.))
+            .pb(px(9.))
             .gap(px(6.))
-            .px(px(12.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(p.edge_soft)
-            .bg(p.card)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.))
-                    .child(div().size(px(7.)).rounded_full().bg(phase_color))
-                    .child(phase)
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(3.))
-                            .rounded_full()
-                            .bg(p.edge)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w(relative(self.level.clamp(0., 1.)))
-                                    .h_full()
-                                    .bg(phase_color),
-                            ),
-                    ),
-            )
-            .child(actions);
+            .child(row);
         if busy {
             bar = bar.child(
                 div().text_size(px(12.)).text_color(p.muted).child(
@@ -312,6 +350,38 @@ mod tests {
         assert_eq!(state.selected_mode.as_deref(), Some("meeting"));
         state.accept_modes(2, Vec::new());
         assert!(state.selected_mode.is_none());
+    }
+
+    #[gpui::test]
+    fn narrow_window_keeps_all_actions_before_search(cx: &mut TestAppContext) {
+        use crate::ui::Language;
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = test_app(cx);
+            app.dictation.modes.push(Mode {
+                id: "review".into(),
+                name: "Dialogue review".into(),
+                sort_order: 0,
+            });
+            app.daemon_state = "idle".into();
+            app
+        });
+        cx.simulate_resize(gpui::size(px(860.), px(560.)));
+        for language in [Language::Chinese, Language::English] {
+            view.update(cx, |app, cx| {
+                app.language = language;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let mode = cx.debug_bounds("dictation-modes").unwrap();
+            let search = cx.debug_bounds("find-page").unwrap();
+            assert!(
+                mode.right() + px(8.) <= search.left(),
+                "{language:?} {mode:?} {search:?}"
+            );
+            cx.simulate_click(mode.center(), Modifiers::none());
+            view.read_with(cx, |app, _| assert!(app.dictation.selecting_mode));
+            cx.simulate_click(mode.center(), Modifiers::none());
+        }
     }
 
     #[gpui::test]

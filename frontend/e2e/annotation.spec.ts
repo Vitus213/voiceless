@@ -176,3 +176,14 @@ test('annotation previews local speech and exports the selected annotated pixels
     await cp(join(modelStore!, 'voiceless/models'), target, { recursive: true, verbatimSymlinks: true });
   } });
 });
+
+test('crop outline follows the theme while a selection remains open', async ({ page, consoleUrl }) => {
+  await page.goto(`${consoleUrl}#annotation`);
+  await openImage(page);
+  await page.getByRole('spinbutton', { name: '左', exact: true }).fill('100');
+  const outline = page.locator('#page canvas[aria-hidden=true]:visible');
+  for (const [colorScheme, color] of [['dark', '#c4b5fd'], ['light', '#6346b4']] as const) {
+    await page.emulateMedia({ colorScheme });
+    await expect.poll(() => outline.evaluate(el => (el as HTMLCanvasElement).getContext('2d')!.strokeStyle)).toBe(color);
+  }
+});
