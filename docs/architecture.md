@@ -294,7 +294,10 @@ of weights. Background jobs lease just the model and VAD they use.
   this is accepted over the alternative of putting every temp-mode paste back
   into `ime_chars`); the clipboard addon's `PastePrimaryKey`, unbound by
   default, is filtered after the input method and its commit is counted as
-  typing. A `Ctrl+V` the application handles itself never passes through
+  typing; and core's keyboard-layout translation (a custom xkb layout when
+  the input method's layout differs from the group default) is committed at
+  `ReservedLast`, after the bridge's `PostInputMethod` clear, so it counts
+  as paste. A `Ctrl+V` the application handles itself never passes through
   Fcitx5 as a commit, so it is counted nowhere.
 - **`copy`**: `wl-copy` the text and leave it for the user to paste.
 
