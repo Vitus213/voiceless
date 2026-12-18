@@ -208,8 +208,30 @@ Silero VAD（512 采样窗口）在停顿处切分音频流。保留 10 个窗�
   最终文本替换它。桥接（`fcitx5-bridge/`）是一个很小的 Fcitx5 插件，向最近
   获得焦点的输入上下文提交文本并报告目标程序。它还统计手动打字：输入法上屏
   计入 `ime_chars`，输入法未消费的可打印按键计入 `direct_chars`；桥接自身的
-  提交、密码框和快捷键组合一律不计。只保留按天的计数，通过 `GetTypingStats`
-  返回，并以 `0600` 权限写入 `typing_stats.json`。
+  提交、密码框和快捷键组合一律不计。手动打字只是 `ime_chars + direct_chars`。
+  通过 Fcitx5 自身粘贴路径（剪贴板历史、QuickPhrase 和 Unicode 临时模式）到达
+  输入框的文本，记在第三个按天计数器 `paste_chars` 里，永不计入手动总量。只保留
+  按天的计数，通过 `GetTypingStats` 返回，并以 `0600` 权限写入
+  `typing_stats.json`：
+
+  ```json
+  {"version": 1, "days": {"2026-12-18": {"ime_chars": 120, "direct_chars": 40, "commits": 9, "paste_chars": 500}}}
+  ```
+
+  没有 `paste_chars` 的旧文件读入时粘贴数记为 0。
+
+  桥接看不到一次上屏是谁产生的，只能看它随哪个按键到来，因此按按键阶段分类
+  （桥接 0.2.2）：输入法在 `InputMethod` 阶段自己的按键处理器里上屏，此前桥接的
+  `PreInputMethod` 监视器已把该上下文标记为打字，所以这次上屏算打字；临时模式在
+  它自己于 `PreInputMethod` 阶段过滤掉的按键里上屏，桥接的监视器根本没看到那个
+  按键，没有标记，所以算粘贴。桥接在 `PreInputMethod` 和 `InputMethod` 之间保留
+  一个 `typingKey` 标记，在 `InputMethod` 阶段无条件清除，并在 `PostInputMethod`
+  开头再清一次。已知局限：输入法消费掉的按键跳过 `PostInputMethod`，其标记会留到
+  下一个按键，只有在那之前到达的上屏才能看到它；不随任何按键派发到达的上屏
+  （异步输入法）没有标记，因此算粘贴（有意为之：Rime 和键盘引擎都在按键处理器里
+  同步上屏，另一种默认会把所有临时模式粘贴重新算回 `ime_chars`）；
+  剪贴板插件的 `PastePrimaryKey`（默认未绑定）在输入法之后才被过滤，其上屏算打字。
+  应用程序自己处理的 `Ctrl+V` 从不会作为上屏经过 Fcitx5，因此哪里都不计。
 - **`copy`**：`wl-copy` 写入文本，留给用户自己粘贴。
 
 `ConfiguredInjector` 在录音开始和文字就绪时各读取一次焦点窗口。Niri 提供窗口 ID，
@@ -393,7 +415,7 @@ cache   ${XDG_CACHE_HOME:-~/.cache}/voiceless/       model-downloads/
   软件包，从 `settings` 生成 `config.toml`，可选启用 `voiceless.service`
   （daemon）、`voiceless-overlay-eww.service` 加 `voiceless-overlay.service`
   （运行 `voiceless ctl watch` 的浮层监视器）以及 Sway 绑定。
-- **Fcitx5 桥接**（`nix/fcitx5-bridge.nix`）：用使用方的 nixpkgs 构建，使插件
+- **Fcitx5 桥接**（`nix/fcitx5-bridge.nix`，版本 0.2.2）：用使用方的 nixpkgs 构建，使插件
   与正在运行的 Fcitx5 ABI 一致；把 `pkgs.voiceless-fcitx5-bridge` 加入
   `i18n.inputMethod.fcitx5.addons`。
 

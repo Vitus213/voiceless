@@ -302,6 +302,10 @@ i18n.inputMethod.fcitx5.addons = [ pkgs.voiceless-fcitx5-bridge ];
 
 然后重启 Fcitx5，设置 `prefer = "fcitx5"`，运行 `voiceless doctor`；其中 `fcitx5 bridge` 一项会调用 `Status`。
 
+桥接模块还统计你亲手打字的数量，按天计数，供其他工具与语音统计对照。手动打字只指逐键输入：输入法上屏（Rime 等）计入 `ime_chars`，输入法直接放行的可打印按键计入 `direct_chars`，两者之和就是手动总量。通过 Fcitx5 自己的粘贴路径到达输入框的文本，即剪贴板历史、QuickPhrase 和 Unicode 临时模式，单独记在 `paste_chars` 里，永远不算手动打字。应用程序自己处理的 `Ctrl+V` 根本不会经过 Fcitx5，因此哪里都不计。一律不计：桥接模块自身的提交（Voiceless 注入）、密码框，以及带 Ctrl、Alt、Super 或 Hyper 的按键。只保留按天的计数，从不保存文本本身，存放在 `$XDG_DATA_HOME/voiceless/typing_stats.json`（权限 `0600`，保留最近 90 天），`GetTypingStats` 以 JSON 返回。Fcitx5 不是输入法的地方敲的键，它看不到。
+
+`voiceless-ui --summary-json` 以 `manual_today_chars`、`manual_week_chars`、`manual_total_chars` 和 `spark7_manual` 报告手动总量，旁边以 `paste_today_chars`、`paste_week_chars`、`paste_total_chars` 和 `spark7_paste` 报告粘贴字数；语音占比仍是语音对比逐键打字。GPUI 总览卡片、Web 控制台和 Noctalia 面板都在手动数量下方单独一行显示今天的粘贴字数。
+
 ## 模式与注入
 
 手动选择优先，其次用按顺序匹配的第一条应用或网站规则，最后用默认模式。`quick` 运行本地清理，`raw` 直接交付识别原文。启用模式的模型步骤后，文字会发给 `[processing]` 的 `base_url` 和 `model`。步骤失败时保留识别原文并显示原因。

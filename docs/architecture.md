@@ -264,8 +264,38 @@ of weights. Background jobs lease just the model and VAD they use.
   context and reports the target program. It also counts manual typing:
   input-method commits as `ime_chars`, printable keys the input method
   did not consume as `direct_chars`, and never its own commits, password
-  fields or shortcut chords. Per-day totals only are kept, served by
-  `GetTypingStats` and written to `typing_stats.json` with mode `0600`.
+  fields or shortcut chords. Manual typing is `ime_chars + direct_chars`
+  only. Text that reaches the field through Fcitx5's own paste paths (the
+  clipboard history, QuickPhrase and Unicode temp modes) is a third
+  per-day counter, `paste_chars`, and never part of a manual total. Only
+  per-day totals are kept, served by `GetTypingStats` and written to
+  `typing_stats.json` with mode `0600`:
+
+  ```json
+  {"version": 1, "days": {"2026-12-18": {"ime_chars": 120, "direct_chars": 40, "commits": 9, "paste_chars": 500}}}
+  ```
+
+  A file written before `paste_chars` existed loads with zero paste.
+
+  The bridge cannot see what produced a commit, only which key it arrived
+  in, so it classifies by key phase (bridge 0.2.2): an input method commits
+  inside its key handler in the `InputMethod` phase, after the bridge's
+  `PreInputMethod` watcher marked the context as typing, so that commit is
+  typing; a temp mode commits inside a key it filtered at `PreInputMethod`
+  before the bridge's watcher ran, so nothing marked the context and that
+  commit is paste. The bridge keeps one `typingKey` mark between
+  `PreInputMethod` and `InputMethod` and clears it unconditionally in the
+  `InputMethod` phase and first thing in `PostInputMethod`. Known limits:
+  a key the input method consumes skips `PostInputMethod`, so its mark stays
+  until the next key and only a commit arriving before any further key can
+  see it (an asynchronous input-method commit is therefore counted as typing,
+  the intended reading); a commit outside any key dispatch has no mark and
+  is counted as paste (Rime and the keyboard engine commit synchronously, so
+  this is accepted over the alternative of putting every temp-mode paste back
+  into `ime_chars`); the clipboard addon's `PastePrimaryKey`, unbound by
+  default, is filtered after the input method and its commit is counted as
+  typing. A `Ctrl+V` the application handles itself never passes through
+  Fcitx5 as a commit, so it is counted nowhere.
 - **`copy`**: `wl-copy` the text and leave it for the user to paste.
 
 `ConfiguredInjector` reads the focused window when recording starts and again
@@ -520,7 +550,7 @@ and delivery target before reporting performance differences.
   optionally enables `voiceless.service` (the daemon),
   `voiceless-overlay-eww.service` plus `voiceless-overlay.service` (the
   overlay watcher running `voiceless ctl watch`), and a Sway binding.
-- **Fcitx5 bridge** (`nix/fcitx5-bridge.nix`): built against the
+- **Fcitx5 bridge** (`nix/fcitx5-bridge.nix`, version 0.2.2): built against the
   consumer's nixpkgs so the addon matches the running Fcitx5 ABI; add
   `pkgs.voiceless-fcitx5-bridge` to `i18n.inputMethod.fcitx5.addons`.
 

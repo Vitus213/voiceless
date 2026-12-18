@@ -259,8 +259,12 @@ transition can therefore differ from the dates you saw when those records were m
 - `providers` and `modes` map nonempty backend and mode IDs to record counts
   within the requested window.
 - `manual_typing` maps dates from `$XDG_DATA_HOME/voiceless/typing_stats.json`
-  to `ime_chars`, `direct_chars`, `commits` and their character total
-  `manual_chars` (`ime_chars + direct_chars`). Fcitx5 records each bucket on the
+  to `ime_chars`, `direct_chars`, `commits`, `paste_chars` and their
+  character total `manual_chars` (`ime_chars + direct_chars`; paste is never
+  part of it). `paste_chars` counts text pasted or expanded through Fcitx5
+  (clipboard history, QuickPhrase, Unicode); a `Ctrl+V` the application
+  handles itself never passes through Fcitx5 and is counted nowhere. Fcitx5
+  records each bucket on the
   bridge host's local calendar. The snapshot keeps up to 90 days and contains
   aggregate counts with date labels. It has no event timestamps or time-zone
   metadata from which to rebuild a bucket in another zone. The server returns

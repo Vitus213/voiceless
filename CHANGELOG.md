@@ -15,6 +15,14 @@ the day the work landed on `main`; commit hashes refer to
 - Display settings offer five color schemes with independent light and dark
   variants. The recording pill and donut thumbnail read the GPUI preference.
   The web console remembers its settings per origin.
+- Manual typing statistics no longer count pasted text. The Fcitx5 bridge
+  (0.2.2) keeps text pasted or expanded through Fcitx5 (clipboard history,
+  QuickPhrase, Unicode) in a separate per-day `paste_chars`; manual typing is
+  input-method commits plus direct printable keys. `--summary-json` adds
+  `paste_today_chars`, `paste_week_chars`, `paste_total_chars` and
+  `spark7_paste`, and the GPUI Overview card, the web console and the Noctalia
+  panel show pasted characters on their own line. A `Ctrl+V` handled by the
+  application never passed through Fcitx5 and was never counted.
 
 ### Added
 
