@@ -580,6 +580,7 @@
     "今日": "Today",
     "语音（浏览器时区）": "Voice (browser time zone)",
     "手动打字（主机时区）": "Manual typing (host time zone)",
+    "粘贴（主机时区）": "Pasted (host time zone)",
     "语音占比（主机时区）": "Voice share (host time zone)",
     "近 7 天": "Last 7 days",
     "连续天数": "Dictation streak",

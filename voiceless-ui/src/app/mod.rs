@@ -1037,6 +1037,40 @@ impl VoicelessApp {
             )
     }
 
+    /// The manual KPI card's main number: key-by-key typing only (`ime + direct`).
+    fn manual_kpi_value(&self) -> String {
+        fmt_num(self.stats.manual_today_chars)
+    }
+
+    fn manual_kpi_ime_label(&self) -> String {
+        format!(
+            "{} {}",
+            self.language.t("输入法"),
+            fmt_num(self.stats.manual_today_ime)
+        )
+    }
+
+    fn manual_kpi_direct_label(&self) -> String {
+        format!(
+            "{} {}",
+            self.language.t("直出"),
+            fmt_num(self.stats.manual_today_direct)
+        )
+    }
+
+    /// Today's pasted characters as the card's extra footer line, absent when
+    /// nothing was pasted so the card renders exactly as it did before.
+    fn manual_kpi_paste_label(&self) -> Option<String> {
+        (self.stats.paste_today_chars > 0).then(|| {
+            format!(
+                "{} {} {}",
+                self.language.text("粘贴", "Pasted"),
+                fmt_num(self.stats.paste_today_chars),
+                self.language.text("字", "chars")
+            )
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_kpi_card(
         &self,
@@ -1051,6 +1085,42 @@ impl VoicelessApp {
         unit: &'static str,
         foot_left: &'static str,
         foot_right: String,
+        p: Palette,
+    ) -> impl IntoElement {
+        self.render_kpi_card_with_extra(
+            id,
+            foot_right_key,
+            icon,
+            ic_bg,
+            ic_fg,
+            badge,
+            badge_ok,
+            value,
+            unit,
+            foot_left,
+            foot_right,
+            None,
+            p,
+        )
+    }
+
+    /// `render_kpi_card` plus one optional extra line under the footer. The card
+    /// keeps its height: the extra line is taken out of the footer row's gap.
+    #[allow(clippy::too_many_arguments)]
+    fn render_kpi_card_with_extra(
+        &self,
+        id: &'static str,
+        foot_right_key: &'static str,
+        icon: &'static str,
+        ic_bg: gpui::Hsla,
+        ic_fg: gpui::Hsla,
+        badge: String,
+        badge_ok: bool,
+        value: String,
+        unit: &'static str,
+        foot_left: &'static str,
+        foot_right: String,
+        extra_line: Option<(&'static str, String)>,
         p: Palette,
     ) -> impl IntoElement {
         card(p)
@@ -1107,20 +1177,39 @@ impl VoicelessApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(p.text_2)
-                    .child(self.language.t(foot_left))
+                    .flex_col()
+                    .gap(px(1.))
                     .child(
                         div()
-                            .min_w_0()
-                            .truncate()
-                            .debug_selector(move || foot_right_key.to_owned())
-                            .font_family(MONO_FONT)
-                            .child(foot_right),
-                    ),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .text_size(px(11.5))
+                            .text_color(p.text_2)
+                            .child(self.language.t(foot_left))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .debug_selector(move || foot_right_key.to_owned())
+                                    .font_family(MONO_FONT)
+                                    .child(foot_right),
+                            ),
+                    )
+                    .when_some(extra_line, |this, (key, text)| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .line_height(px(12.))
+                                .text_color(p.text_2)
+                                .debug_selector(move || key.to_owned())
+                                .child(text),
+                        )
+                    }),
             )
     }
 
@@ -1274,14 +1363,14 @@ impl VoicelessApp {
                         },
                         p,
                     ))
-                    .child(self.render_kpi_card(
+                    .child(self.render_kpi_card_with_extra(
                         "kpi-week",
                         "kpi-week-foot-right",
                         Assets::TREND,
                         p.blue_dim,
                         p.blue,
                         if s.manual_today_chars > 0 {
-                            format!("{} {}", l.text("输入法", "IME"), fmt_num(s.manual_today_ime))
+                            self.manual_kpi_ime_label()
                         } else {
                             week_badge
                         },
@@ -1291,7 +1380,7 @@ impl VoicelessApp {
                             week_ok
                         },
                         if s.manual_today_chars > 0 {
-                            fmt_num(s.manual_today_chars)
+                            self.manual_kpi_value()
                         } else {
                             fmt_num(s.week_chars)
                         },
@@ -1302,10 +1391,13 @@ impl VoicelessApp {
                             l.text("近 7 天", "Last 7 days")
                         },
                         if s.manual_today_chars > 0 {
-                            format!("{} {}", l.text("直出", "Direct"), fmt_num(s.manual_today_direct))
+                            self.manual_kpi_direct_label()
                         } else {
                             sessions(s.week_records)
                         },
+                        // Paste is its own number under the IME/direct split, only when it happened.
+                        self.manual_kpi_paste_label()
+                            .map(|text| ("kpi-week-paste", text)),
                         p,
                     ))
                     .child(self.render_kpi_card(
@@ -2360,6 +2452,10 @@ mod e2e_tests {
             manual_today_direct: 350,
             manual_week_chars: 4_800,
             manual_total_chars: 15_000,
+            paste_today_chars: 0,
+            paste_week_chars: 0,
+            paste_total_chars: 0,
+            // Paste is zero in the fixture: the manual card shows no paste line by default.
             daily: vec![DailyBucket {
                 date: format_ymd(
                     OffsetDateTime::now_utc()
@@ -2372,6 +2468,7 @@ mod e2e_tests {
                 manual_chars: 1_240,
                 manual_ime_chars: 890,
                 manual_direct_chars: 350,
+                manual_paste_chars: 0,
             }],
             providers: vec![
                 ("cloud-realtime".to_owned(), 30),
@@ -2442,6 +2539,7 @@ mod e2e_tests {
             manual_chars: 0,
             manual_ime_chars: 0,
             manual_direct_chars: 0,
+            manual_paste_chars: 0,
         };
         let stats = StatsSnapshot {
             daily: vec![
@@ -3226,6 +3324,82 @@ mod e2e_tests {
         }
     }
 
+    /// The texts of the manual KPI card: the value, its IME and direct badge,
+    /// and the optional paste footer, as the render composes them.
+    fn manual_kpi_texts(app: &VoicelessApp) -> (String, Option<String>) {
+        (
+            format!("{} · {}", app.manual_kpi_ime_label(), app.manual_kpi_direct_label()),
+            app.manual_kpi_paste_label(),
+        )
+    }
+
+    #[gpui::test]
+    async fn overview_manual_card_lists_paste_apart_from_typing(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = test_app(cx);
+            app.stats.paste_today_chars = 2_530;
+            window.focus(&app.focus_handle);
+            app
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.simulate_resize(size(px(860.), px(820.)));
+        cx.run_until_parked();
+
+        // The number stays `manual_today_ime + manual_today_direct`; paste is its own footer line.
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                (app.manual_kpi_value(), app.manual_kpi_paste_label()),
+                ("1,240".to_owned(), Some("粘贴 2,530 字".to_owned()))
+            );
+            assert_eq!(
+                manual_kpi_texts(app),
+                ("输入法 890 · 直出 350".to_owned(), Some("粘贴 2,530 字".to_owned()))
+            );
+        });
+        let card = cx.debug_bounds("kpi-week").expect("manual KPI card");
+        let paste = cx.debug_bounds("kpi-week-paste").expect("paste footer");
+        assert!(
+            paste.top() >= card.top() && paste.bottom() <= card.bottom(),
+            "{paste:?} outside {card:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn overview_manual_card_hides_paste_footer_when_nothing_was_pasted(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = test_app(cx);
+            app.stats.paste_today_chars = 0;
+            window.focus(&app.focus_handle);
+            app
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.simulate_resize(size(px(860.), px(820.)));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| assert_eq!(app.manual_kpi_paste_label(), None));
+        assert!(cx.debug_bounds("kpi-week-paste").is_none());
+        assert!(cx.debug_bounds("kpi-week").is_some());
+    }
+
+    #[gpui::test]
+    async fn overview_manual_card_translates_the_paste_footer_in_english(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = test_app(cx);
+            app.stats.paste_today_chars = 12;
+            app.language = Language::English;
+            window.focus(&app.focus_handle);
+            app
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.simulate_resize(size(px(860.), px(820.)));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.manual_kpi_paste_label(), Some("Pasted 12 chars".to_owned()))
+        });
+        assert!(cx.debug_bounds("kpi-week-paste").is_some());
+    }
+
     /// The nesting a recent row uses: a `flex_1` + `min_w_0` column next to a
     /// fixed-size button, with the truncating label inside the column.
     struct TruncationProbe(gpui::TextLayout);
@@ -3474,6 +3648,7 @@ mod e2e_tests {
                 manual_chars: 0,
                 manual_ime_chars: 0,
                 manual_direct_chars: 0,
+                manual_paste_chars: 0,
             }],
             ..Default::default()
         };
@@ -3511,13 +3686,14 @@ mod e2e_tests {
                 .date(),
         );
         let raw = format!(
-            r#"{{"version":1,"days":{{"{today_str}":{{"ime_chars":800,"direct_chars":200,"commits":120}}}}}}"#
+            r#"{{"version":1,"days":{{"{today_str}":{{"ime_chars":800,"direct_chars":200,"commits":120,"paste_chars":5000}}}}}}"#
         );
         let parsed = data::parse_typing_stats_json(&raw);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[&today_str].ime_chars, 800);
         assert_eq!(parsed[&today_str].direct_chars, 200);
         assert_eq!(parsed[&today_str].total_chars(), 1000);
+        assert_eq!(parsed[&today_str].paste_chars, 5000);
 
         // Malformed JSON falls back cleanly to empty map.
         assert!(data::parse_typing_stats_json("not json").is_empty());
@@ -3534,6 +3710,7 @@ mod e2e_tests {
                 manual_chars: 0,
                 manual_ime_chars: 0,
                 manual_direct_chars: 0,
+                manual_paste_chars: 0,
             }],
             ..Default::default()
         };
@@ -3544,6 +3721,16 @@ mod e2e_tests {
         assert_eq!(stats.manual_today_direct, 200);
         assert_eq!(stats.manual_week_chars, 1000);
         assert_eq!(stats.manual_total_chars, 1000);
+        assert_eq!(
+            (
+                stats.paste_today_chars,
+                stats.paste_week_chars,
+                stats.paste_total_chars
+            ),
+            (5000, 5000, 5000)
+        );
+        assert_eq!(stats.daily[0].manual_chars, 1000);
+        assert_eq!(stats.daily[0].manual_paste_chars, 5000);
 
         let cfg = ConfigSnapshot::default();
         let val = data::build_summary_json("idle", &stats, &cfg);
@@ -3554,6 +3741,58 @@ mod e2e_tests {
         assert_eq!(val["manual_total_chars"], 1000);
         assert_eq!(val["voice_share_pct"], 50);
         assert_eq!(val["spark7_manual"].as_array().unwrap().len(), 7);
+        assert_eq!(val["spark7_manual"][6], 1000);
+        assert_eq!(val["paste_today_chars"], 5000);
+        assert_eq!(val["paste_week_chars"], 5000);
+        assert_eq!(val["paste_total_chars"], 5000);
+        assert_eq!(val["spark7_paste"].as_array().unwrap().len(), 7);
+        assert_eq!(val["spark7_paste"][6], 5000);
+    }
+
+    #[test]
+    fn summary_json_reports_zero_paste_for_stats_without_the_counter() {
+        let today_str = format_ymd(
+            OffsetDateTime::now_utc()
+                .to_offset(local_utc_offset())
+                .date(),
+        );
+        // A bridge or a file written before `paste_chars` existed.
+        let raw = format!(
+            r#"{{"version":1,"days":{{"{today_str}":{{"ime_chars":800,"direct_chars":200,"commits":120}}}}}}"#
+        );
+        let mut stats = StatsSnapshot {
+            today_chars: 1000,
+            daily: vec![DailyBucket {
+                date: today_str.clone(),
+                records: 5,
+                characters: 1000,
+                duration_seconds: 120.0,
+                manual_chars: 0,
+                manual_ime_chars: 0,
+                manual_direct_chars: 0,
+                manual_paste_chars: 0,
+            }],
+            ..Default::default()
+        };
+        let today = data::parse_ymd(&today_str).unwrap();
+        data::merge_typing_stats(&mut stats, data::parse_typing_stats_json(&raw), today, today);
+        assert_eq!(
+            (
+                stats.paste_today_chars,
+                stats.paste_week_chars,
+                stats.paste_total_chars
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(stats.daily[0].manual_paste_chars, 0);
+
+        let val = data::build_summary_json("idle", &stats, &ConfigSnapshot::default());
+        assert_eq!(val["paste_today_chars"], 0);
+        assert_eq!(val["paste_week_chars"], 0);
+        assert_eq!(val["paste_total_chars"], 0);
+        assert_eq!(val["spark7_paste"], serde_json::json!([0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(val["manual_today_chars"], 1000);
+        assert_eq!(val["voice_share_pct"], 50);
         assert_eq!(val["spark7_manual"][6], 1000);
     }
 }

@@ -33,7 +33,8 @@ async function seedOverview(root: string, includeLegacy = false) {
     db.close();
   }
   await writeFile(join(data, 'typing_stats.json'), JSON.stringify({
-    days: { [today()]: { ime_chars: 1, direct_chars: 3, commits: 1 } },
+    // `paste_chars` is reported on its own and never enters the manual total (1 + 3 = 4).
+    days: { [today()]: { ime_chars: 1, direct_chars: 3, commits: 1, paste_chars: 250 } },
   }));
 }
 
@@ -52,6 +53,13 @@ test('overview shows local usage, accessible ranges and copies the latest dictat
     const todayCard = page.getByRole('region', { name: '今日', exact: true });
     await expect(todayCard.getByText('4 字', { exact: true })).toHaveCount(2);
     await expect(todayCard.getByText('50%', { exact: true })).toBeVisible();
+    // Pasted characters are their own readout under the manual one, apart from the voice share.
+    await expect(todayCard.getByRole('definition')).toHaveText([
+      '4 字', '4 字', '250 字', '50%',
+    ]);
+    await expect(todayCard.getByRole('term')).toHaveText([
+      '语音（浏览器时区）', '手动打字（主机时区）', '粘贴（主机时区）', '语音占比（主机时区）',
+    ]);
     await expect(page.getByRole('region', { name: '近 7 天', exact: true })).toContainText('+100%');
     await expect(page.getByRole('region', { name: '连续天数' })).toContainText('最长 1 天');
     const total = page.getByRole('region', { name: '累计', exact: true });
@@ -149,6 +157,7 @@ test('overview refreshes statistics and recent dictations on completion and SSE 
           streak_current: Number(count > 0), streak_longest: Number(count > 0), active_days: Number(count > 0),
           providers: { aa: 8, bb: 4, cc: 3, dd: 3, constructor: 2 }, modes: {},
           weeks: { current: totals, previous: { records: 0, characters: 0, duration_seconds: 0 } },
+          // No `paste_chars` in this payload: an older console reads as zero paste.
           manual_typing: {
             [today()]: { manual_chars: 100 },
             [hostDate]: { manual_chars: 12 },
@@ -191,6 +200,7 @@ test('overview refreshes statistics and recent dictations on completion and SSE 
     await expect(todayCard.getByText('12 字', { exact: true })).toHaveCount(2);
     await expect(todayCard).toContainText(hostDate);
     await expect(todayCard).toContainText('25%');
+    await expect(todayCard.getByText('0 字', { exact: true })).toHaveCount(1);
     await expect(page.getByRole('group', { name: '每日活跃热力图' }).getByRole('button', {
       name: `${today()} · 12 字 · 3 次 · 0:24`, exact: true,
     })).toBeVisible();

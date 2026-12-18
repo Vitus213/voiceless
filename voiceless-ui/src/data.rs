@@ -22,6 +22,9 @@ pub struct TypingDayStats {
     pub ime_chars: i64,
     pub direct_chars: i64,
     pub commits: i64,
+    /// Text that reached the field through a paste. Reported on its own;
+    /// never part of [`TypingDayStats::total_chars`].
+    pub paste_chars: i64,
 }
 
 impl TypingDayStats {
@@ -42,6 +45,9 @@ pub struct DailyBucket {
     pub manual_ime_chars: i64,
     #[serde(skip)]
     pub manual_direct_chars: i64,
+    /// Pasted characters of that day, next to the manual split and apart from it.
+    #[serde(skip)]
+    pub manual_paste_chars: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +98,11 @@ pub struct StatsSnapshot {
     pub manual_today_direct: i64,
     pub manual_week_chars: i64,
     pub manual_total_chars: i64,
+    /// Pasted characters over the same today / rolling week / all-time windows
+    /// as the manual fields; zero when the stats carry no `paste_chars`.
+    pub paste_today_chars: i64,
+    pub paste_week_chars: i64,
+    pub paste_total_chars: i64,
     pub daily: Vec<DailyBucket>,
     pub providers: Vec<(String, i64)>,
     pub recent: Vec<HistoryRow>,
@@ -221,6 +232,7 @@ pub(crate) fn typing_days<'de, D: serde::Deserializer<'de>>(
         day.ime_chars = day.ime_chars.max(0);
         day.direct_chars = day.direct_chars.max(0);
         day.commits = day.commits.max(0);
+        day.paste_chars = day.paste_chars.max(0);
         date.len() == 10
             && Date::parse(date, &time::format_description::well_known::Iso8601::DATE).is_ok()
     });
@@ -296,6 +308,7 @@ pub fn merge_typing_stats(
         snap.manual_today_ime = t.ime_chars;
         snap.manual_today_direct = t.direct_chars;
         snap.manual_today_chars = t.total_chars();
+        snap.paste_today_chars = t.paste_chars;
     }
     let first = format_ymd(start);
     let week = format_ymd(today - Duration::days(6));
@@ -305,8 +318,10 @@ pub fn merge_typing_stats(
     for (date, counts) in typing {
         let total = counts.total_chars();
         snap.manual_total_chars = snap.manual_total_chars.saturating_add(total);
+        snap.paste_total_chars = snap.paste_total_chars.saturating_add(counts.paste_chars);
         if date >= week && date <= today_key {
             snap.manual_week_chars = snap.manual_week_chars.saturating_add(total);
+            snap.paste_week_chars = snap.paste_week_chars.saturating_add(counts.paste_chars);
         }
         if date < first || date > today_key {
             continue;
@@ -321,6 +336,7 @@ pub fn merge_typing_stats(
         day.manual_ime_chars = counts.ime_chars;
         day.manual_direct_chars = counts.direct_chars;
         day.manual_chars = total;
+        day.manual_paste_chars = counts.paste_chars;
     }
     if snap.daily.len() != voice_days {
         snap.daily.sort_unstable_by(|a, b| a.date.cmp(&b.date));
@@ -335,13 +351,92 @@ mod tests {
     fn local_typing_ignores_impossible_dates_and_keeps_leap_days() {
         let days = parse_typing_stats_json(
             r#"{"days":{
-                "2024-02-29":{"ime_chars":-5,"direct_chars":7},
+                "2024-02-29":{"ime_chars":-5,"direct_chars":7,"paste_chars":-9},
                 "2025-02-29":{"ime_chars":100},
                 "2025-01-02-extra":{"direct_chars":50}
             }}"#,
         );
         assert_eq!(days.len(), 1);
         assert_eq!(days["2024-02-29"].total_chars(), 7);
+        // Paste is its own counter: clamped like the others and never part of the manual total.
+        assert_eq!(days["2024-02-29"].paste_chars, 0);
+    }
+
+    #[test]
+    fn typing_days_without_paste_chars_load_with_zero_paste() {
+        let days = parse_typing_stats_json(
+            r#"{"days":{"2025-02-28":{"ime_chars":30,"direct_chars":2,"commits":4},
+                            "2025-03-01":{"ime_chars":5,"direct_chars":5,"commits":1,"paste_chars":120}}}"#,
+        );
+        assert_eq!(days["2025-02-28"].paste_chars, 0);
+        assert_eq!(days["2025-03-01"].paste_chars, 120);
+        assert_eq!(days["2025-03-01"].total_chars(), 10);
+    }
+
+    #[test]
+    fn merge_keeps_paste_apart_from_manual_totals_and_daily_buckets() {
+        let mut snap = StatsSnapshot::default();
+        // Windows under test (today = 01-15): week = 01-09..01-15, chart = 12-17..01-15.
+        // 01-01 is before both, 01-08 is in the chart but before the week.
+        let typing = parse_typing_stats_json(
+            r#"{"days":{
+                "2026-01-01":{"ime_chars":10,"direct_chars":0,"commits":1,"paste_chars":1000},
+                "2026-01-08":{"ime_chars":20,"direct_chars":5,"commits":2,"paste_chars":300},
+                "2026-01-10":{"ime_chars":20,"direct_chars":5,"commits":2,"paste_chars":40},
+                "2026-01-15":{"ime_chars":800,"direct_chars":200,"commits":9,"paste_chars":500}
+            }}"#,
+        );
+        let today = Date::from_calendar_date(2026, Month::January, 15).unwrap();
+        let start = today - Duration::days(29);
+        merge_typing_stats(&mut snap, typing, today, start);
+        assert_eq!(
+            (
+                snap.manual_today_chars,
+                snap.manual_today_ime,
+                snap.manual_today_direct
+            ),
+            (1000, 800, 200)
+        );
+        // Paste uses exactly the manual windows: week = 01-10 + 01-15, all = every day.
+        assert_eq!(
+            (
+                snap.paste_today_chars,
+                snap.paste_week_chars,
+                snap.paste_total_chars
+            ),
+            (500, 540, 1840)
+        );
+        assert_eq!(
+            (snap.manual_week_chars, snap.manual_total_chars),
+            (1025, 1060)
+        );
+        let by_date =
+            |date: &str| snap.daily.iter().find(|day| day.date == date).unwrap();
+        assert_eq!(
+            (
+                by_date("2026-01-01").manual_paste_chars,
+                by_date("2026-01-08").manual_paste_chars,
+                by_date("2026-01-10").manual_paste_chars,
+                by_date("2026-01-15").manual_paste_chars
+            ),
+            (1000, 300, 40, 500)
+        );
+        // Paste never enters the manual number of a day.
+        assert_eq!(
+            (
+                by_date("2026-01-15").manual_chars,
+                by_date("2026-01-15").manual_ime_chars,
+                by_date("2026-01-15").manual_direct_chars
+            ),
+            (1000, 800, 200)
+        );
+
+        let json = build_summary_json("idle", &snap, &ConfigSnapshot::default());
+        assert_eq!(json["paste_today_chars"], 500);
+        assert_eq!(json["paste_week_chars"], 540);
+        assert_eq!(json["paste_total_chars"], 1840);
+        // `spark7_*` are relative to the real clock, so only the array shape is stable here.
+        assert_eq!(json["spark7_paste"].as_array().unwrap().len(), 7);
     }
 
     #[test]
@@ -673,6 +768,7 @@ pub fn build_summary_json(
     let today = OffsetDateTime::now_utc().to_offset(offset).date();
     let mut spark7 = [0; 7];
     let mut spark7_manual = [0; 7];
+    let mut spark7_paste = [0; 7];
     for day in stats.daily.iter().rev() {
         let Some(date) = parse_ymd(&day.date) else {
             continue;
@@ -685,6 +781,7 @@ pub fn build_summary_json(
             let index = 6 - ago as usize;
             spark7[index] = day.characters;
             spark7_manual[index] = day.manual_chars;
+            spark7_paste[index] = day.manual_paste_chars;
         }
     }
     let today_combined = stats.today_chars.saturating_add(stats.manual_today_chars);
@@ -746,6 +843,9 @@ pub fn build_summary_json(
         "manual_today_direct": stats.manual_today_direct,
         "manual_week_chars": stats.manual_week_chars,
         "manual_total_chars": stats.manual_total_chars,
+        "paste_today_chars": stats.paste_today_chars,
+        "paste_week_chars": stats.paste_week_chars,
+        "paste_total_chars": stats.paste_total_chars,
         "voice_share_pct": voice_share_pct,
         "streak": stats.streak_current,
         "streak_longest": stats.streak_longest,
@@ -755,6 +855,7 @@ pub fn build_summary_json(
         "hotkey": cfg.hotkey,
         "spark7": spark7,
         "spark7_manual": spark7_manual,
+        "spark7_paste": spark7_paste,
         "providers": providers,
         "recent": recent,
     })

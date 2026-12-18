@@ -17,7 +17,7 @@ type Stats = {
   streak_longest: number;
   active_days: number;
   providers: Record<string, number>;
-  manual_typing: Record<string, { manual_chars: number }>;
+  manual_typing: Record<string, { manual_chars: number; paste_chars?: number }>;
 };
 type RecentRecord = {
   created_at: string;
@@ -66,7 +66,11 @@ function cards(stats: Stats, today: CalendarDay) {
   const roundedChange = Math.sign(change) * Math.round(Math.abs(change));
   const signedChange = roundedChange > 0 ? `+${roundedChange}` : String(roundedChange);
   const hostDay = stats.manual_typing_calendar;
-  const manual = stats.manual_typing[hostDay.today]?.manual_chars;
+  const typing = stats.manual_typing[hostDay.today];
+  const manual = typing?.manual_chars;
+  // Pasted characters are their own readout under the manual one. A day with a
+  // bucket but no `paste_chars` (an older bridge) reads as zero, like the other counters.
+  const paste = typing ? (typing.paste_chars ?? 0) : undefined;
   const input = hostDay.voice_characters_today + (manual ?? 0);
   const share = manual !== undefined && input ? `${Math.round(100 * hostDay.voice_characters_today / input)}%` : '—';
   const totals = stats.totals;
@@ -76,6 +80,7 @@ function cards(stats: Stats, today: CalendarDay) {
     card(t('今日'), h('dl', { class: 'overview-readouts' },
       readout(t('语音（浏览器时区）'), chars(today.voice.characters)),
       readout(t('手动打字（主机时区）'), manual === undefined ? '—' : chars(manual)),
+      readout(t('粘贴（主机时区）'), paste === undefined ? '—' : chars(paste)),
       readout(t('语音占比（主机时区）'), share)),
     h('p', { class: 'overview-secondary', text: `${dictations(today.voice.records)} · ${duration(today.voice.duration_seconds)}` }),
     h('p', { class: 'overview-secondary', text: t(`主机日期 ${hostDay.today}`) })),
