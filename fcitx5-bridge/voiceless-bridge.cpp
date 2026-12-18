@@ -64,16 +64,22 @@
 //     first. Instance::postEvent stops a phase at the first handler that
 //     filters, so the bridge's PreInputMethod watcher never sees that
 //     key: nothing marks the context as typing, and the commit is paste.
-//     The mode's trigger key (Ctrl+;, Ctrl+Shift+U, ...) is filtered after
-//     the input method, so it did pass through PreInputMethod and the
-//     InputMethod phase, where the bridge cleared the mark again.
+//     The mode's trigger key (Ctrl+; for the clipboard, Ctrl+Alt+Shift+U
+//     for Unicode, ...) is filtered after the input method, so it did pass
+//     through PreInputMethod and the InputMethod phase, where the bridge
+//     cleared the mark again.
 // Known limits of that rule: a key an input method consumes (filtered in
 // the InputMethod phase) skips the PostInputMethod phase, so the mark
 // stays until the next key; only a commit arriving before any further key
 // can observe it (an asynchronous input-method commit, counted as typing,
 // which is the intended reading). The clipboard addon's optional
 // PastePrimaryKey (unbound by default) is filtered after the input method
-// like a trigger key and its commit is therefore counted as typing. A
+// like a trigger key and its commit is therefore counted as typing. When
+// the input method's keyboard layout differs from the group's default
+// layout, Fcitx5 itself translates the key and commits the translated
+// character in its last internal phase, after the bridge has cleared the
+// mark: that one real keystroke is counted as paste (its direct_chars were
+// never counted, since the key is filtered before PostInputMethod). A
 // Ctrl+V the application handles itself never passes through Fcitx5 as
 // a commit at all, so it is invisible here and counted nowhere.
 
