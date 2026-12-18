@@ -295,11 +295,14 @@ const DEAD_ACUTE: u32 = 0xfe51;
 /// X11 keysyms of Return and BackSpace.
 const RETURN: u32 = 0xff0d;
 const BACKSPACE: u32 = 0xff08;
+/// X11 keysym of `U`: with `Control+Shift+U` it is the Unicode addon's
+/// direct-mode trigger (its search-mode trigger is `Control+Alt+Shift+U`).
+const KEY_U: u32 = 0x55;
 /// The day `scripts/fcitx5-bridge-test.sh` seeds into the throwaway
 /// Fcitx5's `typing_stats.json` before it starts, with its `ime_chars`,
-/// `direct_chars` and `commits`.
+/// `direct_chars`, `commits` and `paste_chars`.
 const SEEDED_DAY: &str = "2000-01-01";
-const SEEDED_COUNTS: (i64, i64, i64) = (7, 3, 2);
+const SEEDED_COUNTS: (i64, i64, i64, i64) = (7, 3, 2, 5);
 
 /// The typing statistics tests send keystrokes, and the bridge persists
 /// what it counts: refuse to run them against anything but the throwaway
@@ -422,8 +425,9 @@ async fn typing_stats(connection: &zbus::Connection) -> serde_json::Value {
     parsed
 }
 
-/// `(ime_chars, direct_chars, commits)` of one day bucket.
-fn counts_of(day: &serde_json::Value) -> Option<(i64, i64, i64)> {
+/// `(ime_chars, direct_chars, commits, paste_chars)` of one day bucket.
+/// A file written by an older bridge has no `paste_chars`; it reads as 0.
+fn counts_of(day: &serde_json::Value) -> Option<(i64, i64, i64, i64)> {
     if day.is_null() {
         return None;
     }
@@ -431,30 +435,33 @@ fn counts_of(day: &serde_json::Value) -> Option<(i64, i64, i64)> {
         day["ime_chars"].as_i64().unwrap_or(0),
         day["direct_chars"].as_i64().unwrap_or(0),
         day["commits"].as_i64().unwrap_or(0),
+        day["paste_chars"].as_i64().unwrap_or(0),
     ))
 }
 
-/// `(ime_chars, direct_chars, commits)` summed over every day, so the
-/// checks do not depend on the local date.
-async fn typing_totals(connection: &zbus::Connection) -> (i64, i64, i64) {
+/// `(ime_chars, direct_chars, commits, paste_chars)` summed over every
+/// day, so the checks do not depend on the local date.
+async fn typing_totals(connection: &zbus::Connection) -> (i64, i64, i64, i64) {
     let stats = typing_stats(connection).await;
-    let mut totals = (0, 0, 0);
+    let mut totals = (0, 0, 0, 0);
     if let Some(days) = stats["days"].as_object() {
         for (day, entry) in days {
-            let (ime, direct, commits) =
+            let (ime, direct, commits, paste) =
                 counts_of(entry).unwrap_or_else(|| panic!("day {day} has no counts"));
             totals.0 += ime;
             totals.1 += direct;
             totals.2 += commits;
+            totals.3 += paste;
         }
     }
     totals
 }
 
-/// A commit produced by an input method counts as manual typing: the
-/// keyboard engine composes `dead_acute` + `e` and commits "e-acute"
-/// through the same `CommitString` path Rime uses, so `ime_chars` grows by
-/// one character and `commits` by one. In a password context the same keys
+/// A commit produced by an input method from keys the user typed counts
+/// as manual typing: the keyboard engine composes `dead_acute` + `e` and
+/// commits "e-acute" through the same `CommitString` path Rime uses, so
+/// `ime_chars` grows by one character and `commits` by one, while
+/// `paste_chars` stays where it was. In a password context the same keys
 /// are not counted.
 #[tokio::test]
 async fn input_method_commit_counts_as_manual_typing() {
@@ -465,14 +472,14 @@ async fn input_method_commit_counts_as_manual_typing() {
     require_sandboxed_data_dir();
     let connection = zbus::Connection::session().await.expect("session bus");
     let context = create_focused_context(&connection, "voiceless-ime-test").await;
-    let (ime0, direct0, commits0) = typing_totals(&connection).await;
+    let (ime0, direct0, commits0, paste0) = typing_totals(&connection).await;
 
     tap_key(&connection, &context, DEAD_ACUTE).await;
     tap_key(&connection, &context, u32::from(b'e')).await;
     assert_eq!(
         typing_totals(&connection).await,
-        (ime0 + 1, direct0, commits0 + 1),
-        "the composed commit must count as one input-method commit"
+        (ime0 + 1, direct0, commits0 + 1, paste0),
+        "the composed commit must count as one input-method commit, not as paste"
     );
 
     set_capability(&connection, &context, PASSWORD_CAPABILITY).await;
@@ -480,7 +487,7 @@ async fn input_method_commit_counts_as_manual_typing() {
     tap_key(&connection, &context, u32::from(b'a')).await;
     assert_eq!(
         typing_totals(&connection).await,
-        (ime0 + 1, direct0, commits0 + 1),
+        (ime0 + 1, direct0, commits0 + 1, paste0),
         "password field commits must be ignored"
     );
 }
@@ -498,7 +505,7 @@ async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords
     require_sandboxed_data_dir();
     let connection = zbus::Connection::session().await.expect("session bus");
     let context = create_focused_context(&connection, "voiceless-stats-test").await;
-    let (ime0, direct0, commits0) = typing_totals(&connection).await;
+    let (ime0, direct0, commits0, paste0) = typing_totals(&connection).await;
 
     // 1) Voiceless self-commit must NOT increment manual stats.
     let client = voiceless::fcitx5::Fcitx5Client::spawn();
@@ -506,7 +513,7 @@ async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords
     assert!(commit_reply.0, "commit failed: {commit_reply:?}");
     assert_eq!(
         typing_totals(&connection).await,
-        (ime0, direct0, commits0),
+        (ime0, direct0, commits0, paste0),
         "Voiceless self-commit must not increment manual typing stats"
     );
 
@@ -541,7 +548,7 @@ async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords
     assert!(bound.0, "bound commit failed: {bound:?}");
     assert_eq!(
         typing_totals(&connection).await,
-        (ime0, direct0, commits0),
+        (ime0, direct0, commits0, paste0),
         "a dictation commit bound to the input context must not count either"
     );
 
@@ -558,7 +565,7 @@ async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords
 
     assert_eq!(
         typing_totals(&connection).await,
-        (ime0, direct0 + 3, commits0),
+        (ime0, direct0 + 3, commits0, paste0),
         "expected +3 direct_chars for 'a', 'B' and space only"
     );
 
@@ -568,7 +575,7 @@ async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords
     tap_key(&connection, &context, u32::from(b'y')).await;
     assert_eq!(
         typing_totals(&connection).await,
-        (ime0, direct0 + 3, commits0),
+        (ime0, direct0 + 3, commits0, paste0),
         "password field keystrokes must be ignored"
     );
 
@@ -584,7 +591,7 @@ async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords
     let on_disk: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON on disk");
     assert_eq!(counts_of(&on_disk["days"][SEEDED_DAY]), Some(SEEDED_COUNTS));
     let persisted = typing_totals(&connection).await;
-    assert_eq!(persisted, (ime0, direct0 + 3, commits0));
+    assert_eq!(persisted, (ime0, direct0 + 3, commits0, paste0));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -595,4 +602,133 @@ async fn manual_typing_stats_tracks_direct_keys_and_excludes_voice_and_passwords
             & 0o777;
         assert_eq!(mode, 0o600, "typing_stats.json must have 0600 permissions");
     }
+}
+
+/// Text that reaches the field through Fcitx5's own paste paths is paste,
+/// not typing: `paste_chars` takes its UTF-8 length and `ime_chars`,
+/// `direct_chars` and `commits` stay put. The sandbox has no display, so
+/// the real Fcitx5 clipboard addon (which needs a clipboard to read) is
+/// out of reach; the Unicode addon is driven instead, which commits through
+/// the very temp-mode path the clipboard and QuickPhrase addons use
+/// (`TempModeManager` filters the key at PreInputMethod, then the mode
+/// commits inside that key): trigger `Control+Shift+U` (a temp-mode trigger
+/// key, filtered after the input method), type the hex digits `4`, `1`
+/// (each filtered at PreInputMethod), `Return` commits "A" nested in a
+/// filtered key. Expected deltas: `paste_chars +1`, everything else `+0`.
+///
+/// Also covered: a Ctrl+V chord (`ProcessKeyEvent` with the Ctrl state on
+/// `v`, press and release) is a shortcut the application handles itself,
+/// so nothing in Fcitx5 commits and no counter moves — such a paste is
+/// invisible to the bridge and counted nowhere; the input-method commit from
+/// typed keys is still typing; a typed key after a paste counts again under
+/// `direct_chars`; Voiceless's own `CommitString` and `CommitToContext`
+/// move nothing, `paste_chars` included; a password context moves nothing
+/// for keys, commits and the temp-mode paste alike.
+#[tokio::test]
+async fn pasted_text_through_fcitx5_counts_as_paste_not_typing() {
+    if std::env::var_os("VOICELESS_FCITX5_BRIDGE_TEST").is_none() {
+        eprintln!("skipped: set VOICELESS_FCITX5_BRIDGE_TEST=1");
+        return;
+    }
+    require_sandboxed_data_dir();
+    let connection = zbus::Connection::session().await.expect("session bus");
+    let context = create_focused_context(&connection, "voiceless-paste-test").await;
+    let (ime0, direct0, commits0, paste0) = typing_totals(&connection).await;
+
+    // 1) Ctrl+V: a chord the application handles; Fcitx5 commits nothing.
+    send_key(&connection, &context, u32::from(b'v'), CTRL, false).await;
+    send_key(&connection, &context, u32::from(b'v'), CTRL, true).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0, commits0, paste0),
+        "a Ctrl+V chord must move no counter"
+    );
+
+    // 2) A paste through Fcitx5: Unicode addon, direct mode, "A".
+    send_key(&connection, &context, KEY_U, CTRL | SHIFT, false).await;
+    send_key(&connection, &context, KEY_U, CTRL | SHIFT, true).await;
+    for digit in [b'4', b'1'] {
+        tap_key(&connection, &context, u32::from(digit)).await;
+    }
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0, commits0, paste0),
+        "the temp-mode trigger and the typed hex digits commit nothing"
+    );
+    tap_key(&connection, &context, RETURN).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0, commits0, paste0 + 1),
+        "the Unicode temp-mode commit must count as one pasted character"
+    );
+
+    // 3) Typing after the paste counts again.
+    tap_key(&connection, &context, u32::from(b'k')).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0, direct0 + 1, commits0, paste0 + 1),
+        "a typed key after a paste must count as direct typing"
+    );
+
+    // 4) An input-method commit from typed keys is still typing.
+    tap_key(&connection, &context, DEAD_ACUTE).await;
+    tap_key(&connection, &context, u32::from(b'e')).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0 + 1, direct0 + 1, commits0 + 1, paste0 + 1),
+        "a composed commit after a paste must count as input-method typing"
+    );
+
+    // 5) Voiceless's own commits are neither typing nor paste.
+    let client = voiceless::fcitx5::Fcitx5Client::spawn();
+    let commit_reply = client.commit("语音粘贴不计入").await.expect("commit");
+    assert!(commit_reply.0, "commit failed: {commit_reply:?}");
+    let (focused, context_id): (bool, String) = connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            voiceless::fcitx5::PATH,
+            Some(voiceless::fcitx5::INTERFACE),
+            "FocusedContext",
+            &(),
+        )
+        .await
+        .expect("FocusedContext D-Bus call")
+        .body()
+        .deserialize()
+        .expect("focused context reply");
+    assert!(focused, "no focused input context: {context_id}");
+    let bound: (bool, String) = connection
+        .call_method(
+            Some("org.fcitx.Fcitx5"),
+            voiceless::fcitx5::PATH,
+            Some(voiceless::fcitx5::INTERFACE),
+            "CommitToContext",
+            &(&context_id, "语音粘贴听写不计入"),
+        )
+        .await
+        .expect("CommitToContext D-Bus call")
+        .body()
+        .deserialize()
+        .expect("bound commit reply");
+    assert!(bound.0, "bound commit failed: {bound:?}");
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0 + 1, direct0 + 1, commits0 + 1, paste0 + 1),
+        "Voiceless commits must move no counter, paste_chars included"
+    );
+
+    // 6) A password field counts nothing: keys, commits or paste.
+    set_capability(&connection, &context, PASSWORD_CAPABILITY).await;
+    tap_key(&connection, &context, u32::from(b'z')).await;
+    send_key(&connection, &context, KEY_U, CTRL | SHIFT, false).await;
+    send_key(&connection, &context, KEY_U, CTRL | SHIFT, true).await;
+    for digit in [b'4', b'2'] {
+        tap_key(&connection, &context, u32::from(digit)).await;
+    }
+    tap_key(&connection, &context, RETURN).await;
+    assert_eq!(
+        typing_totals(&connection).await,
+        (ime0 + 1, direct0 + 1, commits0 + 1, paste0 + 1),
+        "a password field must count no key, no commit and no paste"
+    );
 }

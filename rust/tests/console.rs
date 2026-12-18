@@ -831,7 +831,7 @@ async fn stats_endpoint_reports_daily_totals_streaks_breakdowns_and_manual_typin
     std::fs::write(
         root.join("typing_stats.json"),
         json!({
-            "days": { (host_date.clone()): { "ime_chars": 800, "direct_chars": 200, "commits": 142 } }
+            "days": { (host_date.clone()): { "ime_chars": 800, "direct_chars": 200, "commits": 142, "paste_chars": 500 } }
         })
         .to_string(),
     )
@@ -853,7 +853,7 @@ async fn stats_endpoint_reports_daily_totals_streaks_breakdowns_and_manual_typin
             "streak_current": 1, "streak_longest": 1, "active_days": 1,
             "providers": { "local-offline": 1 }, "modes": { "quick": 1 },
             "manual_typing_calendar": { "today": host_date, "voice_characters_today": 6 },
-            "manual_typing": { (host_date): { "ime_chars": 800, "direct_chars": 200, "commits": 142, "manual_chars": 1000 } }
+            "manual_typing": { (host_date): { "ime_chars": 800, "direct_chars": 200, "commits": 142, "manual_chars": 1000, "paste_chars": 500 } }
         })
     );
 

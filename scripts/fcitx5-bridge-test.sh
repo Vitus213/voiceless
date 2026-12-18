@@ -11,6 +11,11 @@
 # CommitString reaches that context and that preedit shows inline and is
 # cleared before the commit. Invoked by `just bridge-test`.
 #
+# The typing statistics tests (also in fcitx5_bridge_live.rs) drive real
+# keystrokes and the Unicode addon's temp mode through `ProcessKeyEvent`
+# and read the counters back through the bridge's `GetTypingStats`; the
+# seeded day below is what they expect to survive every flush.
+#
 # The private session: `dbus-run-session` starts a fresh session bus and
 # re-executes this script inside it (guarded by DBUS_RUN_SESSION_INNER).
 # WAYLAND_DISPLAY and DISPLAY are unset so the throwaway Fcitx5 cannot
@@ -43,9 +48,9 @@ cleanup() {
 trap cleanup EXIT
 
 # Seed the stats file the bridge loads when it starts; the tests check that
-# this day survives every flush.
+# this day survives every flush, `paste_chars` included.
 mkdir -p "$home/.local/share/voiceless"
-printf '%s\n' '{"version":1,"days":{"2000-01-01":{"ime_chars":7,"direct_chars":3,"commits":2}}}' \
+printf '%s\n' '{"version":1,"days":{"2000-01-01":{"ime_chars":7,"direct_chars":3,"commits":2,"paste_chars":5}}}' \
   > "$home/.local/share/voiceless/typing_stats.json"
 
 # The keyboard engine loads Compose tables only for a real locale, and
@@ -55,14 +60,16 @@ libx11="$(nix-store -qR "$VOICELESS_FCITX5" | grep -m1 -- '-libx11-[0-9]')"
 : "${libx11:?libx11 not found in the fcitx5 closure}"
 # --disable=all --enable=... loads only what the test needs: keyboard
 # (a real input method so contexts activate), dbus (bus connection the
-# bridge registers on), dbusfrontend (lets the test create contexts) and
-# the bridge itself.
+# bridge registers on), dbusfrontend (lets the test create contexts), the
+# bridge itself, and unicode: its temp mode commits text the way the
+# clipboard and QuickPhrase addons do, without needing a display or a
+# clipboard, so the paste counter can be driven for real.
 HOME=$home XDG_CONFIG_HOME=$home/.config XDG_DATA_HOME=$home/.local/share \
   LANG=en_US.UTF-8 XLOCALEDIR="$libx11/share/X11/locale" \
   FCITX_ADDON_DIRS="$VOICELESS_FCITX5_BRIDGE/lib/fcitx5:$VOICELESS_FCITX5/lib/fcitx5" \
   XDG_DATA_DIRS="$VOICELESS_FCITX5_BRIDGE/share:$VOICELESS_FCITX5/share" \
   "$VOICELESS_FCITX5/bin/fcitx5" --disable=all \
-  --enable=keyboard,dbus,dbusfrontend,voiceless-bridge >"$home/fcitx5.log" 2>&1 &
+  --enable=keyboard,dbus,dbusfrontend,unicode,voiceless-bridge >"$home/fcitx5.log" 2>&1 &
 fcitx_pid=$!
 
 # Wait up to 5 s for the bridge object to answer Status on the private bus

@@ -33,15 +33,49 @@
 // Fcitx5 loads this module at startup and registers it on the addon bus.
 //
 // Typing statistics. The module counts what the user types through Fcitx5,
-// so other tools can show voice against manual input: input-method commits
-// (InputContextCommitString, e.g. Rime) as ime_chars and commits, and
-// printable keys the input method did not consume (InputContextKeyEvent
-// after the input method) as direct_chars. Never counted: this bridge's own
-// CommitString (a Voiceless injection), password fields, and keys with
+// so other tools can show voice against manual input, and keeps pasted
+// text apart from typing:
+//   ime_chars, commits  text an input method built from typed keys and
+//                       committed (InputContextCommitString: Rime, the
+//                       keyboard engine's compose and word-hint commits).
+//   direct_chars        printable keys the input method did not consume
+//                       (InputContextKeyEvent after the input method).
+//   paste_chars         text that reached the field through one of Fcitx5's
+//                       own paste paths: the clipboard history, QuickPhrase
+//                       and Unicode temp modes (text picked or expanded,
+//                       not typed key by key).
+// Manual typing is ime_chars + direct_chars; a paste is not a commit and
+// never counted twice. Never counted: this bridge's own CommitString and
+// CommitToContext (a Voiceless injection), password fields, and keys with
 // Ctrl/Alt/Super/Hyper/Meta. Only per-day counts are kept; no typed text
 // ever leaves Fcitx5 through this module. The counts live in memory and are
 // rewritten atomically, at most every 10 s, to
 // $XDG_DATA_HOME/voiceless/typing_stats.json (0600, 90 days).
+//
+// How a commit is told apart from a paste. Fcitx5's CommitString event
+// carries only text, so the bridge watches the key it is nested in. A
+// commit is delivered synchronously inside the key event that produced it:
+//   - an input method commits inside its key handler, in the
+//     InputMethod phase. The key reached the bridge's PreInputMethod
+//     watcher first (it was not filtered before the input method), so
+//     the bridge remembers that context as typing.
+//   - a temp mode (clipboard, QuickPhrase, Unicode) commits inside
+//     TempModeManager's PreInputMethod handler, which filters the key
+//     first. Instance::postEvent stops a phase at the first handler that
+//     filters, so the bridge's PreInputMethod watcher never sees that
+//     key: nothing marks the context as typing, and the commit is paste.
+//     The mode's trigger key (Ctrl+;, Ctrl+Shift+U, ...) is filtered after
+//     the input method, so it did pass through PreInputMethod and the
+//     InputMethod phase, where the bridge cleared the mark again.
+// Known limits of that rule: a key an input method consumes (filtered in
+// the InputMethod phase) skips the PostInputMethod phase, so the mark
+// stays until the next key; only a commit arriving before any further key
+// can observe it (an asynchronous input-method commit, counted as typing,
+// which is the intended reading). The clipboard addon's optional
+// PastePrimaryKey (unbound by default) is filtered after the input method
+// like a trigger key and its commit is therefore counted as typing. A
+// Ctrl+V the application handles itself never passes through Fcitx5 as
+// a commit at all, so it is invisible here and counted nowhere.
 
 #include <cerrno>
 #include <chrono>
@@ -88,6 +122,7 @@ struct DayCounts {
     uint64_t imeChars = 0;
     uint64_t directChars = 0;
     uint64_t commits = 0;
+    uint64_t pasteChars = 0;
 };
 
 size_t countUtf8Chars(const std::string &text) {
@@ -120,7 +155,8 @@ std::filesystem::path defaultStatsPath() {
 }
 
 // Minimal, strict parser for our own typing_stats.json format:
-// {"version":1,"days":{"YYYY-MM-DD":{"ime_chars":N,"direct_chars":N,"commits":N}}}
+// {"version":1,"days":{"YYYY-MM-DD":{"ime_chars":N,"direct_chars":N,"commits":N,"paste_chars":N}}}
+// (`paste_chars` is absent in files written before 0.2.2 and reads as 0.)
 uint64_t extractUintField(const std::string &obj, const std::string &key) {
     std::string needle = "\"" + key + "\"";
     size_t pos = obj.find(needle);
@@ -179,6 +215,18 @@ public:
         maybeFlush();
     }
 
+    // Text that reached the field through one of Fcitx5's paste paths: its
+    // own counter, never part of the manual counts and not a commit.
+    void recordPaste(size_t chars) {
+        if (chars == 0) {
+            return;
+        }
+        auto &bucket = days_[localDateKey()];
+        bucket.pasteChars += chars;
+        dirty_ = true;
+        maybeFlush();
+    }
+
     std::string snapshotJsonAndFlush() {
         pruneOldDays();
         std::error_code ec;
@@ -214,7 +262,8 @@ private:
             first = false;
             out << "\"" << date << "\":{\"ime_chars\":" << c.imeChars
                 << ",\"direct_chars\":" << c.directChars
-                << ",\"commits\":" << c.commits << '}';
+                << ",\"commits\":" << c.commits
+                << ",\"paste_chars\":" << c.pasteChars << '}';
         }
         out << "}}";
         return out.str();
@@ -265,6 +314,7 @@ private:
                 c.imeChars = extractUintField(obj, "ime_chars");
                 c.directChars = extractUintField(obj, "direct_chars");
                 c.commits = extractUintField(obj, "commits");
+                c.pasteChars = extractUintField(obj, "paste_chars");
                 days_[key] = c;
             }
             pos = objEnd + 1;
@@ -529,6 +579,34 @@ bool hasShortcutModifier(fcitx::KeyStates states) {
     return states.testAny(kShortcutMods);
 }
 
+// What a CommitString delivered to an input context means for the typing
+// statistics. Pure, so the rule reads the same as its truth table:
+//
+//   fromVoiceless | password | typingKey == ic || result
+//   ---------------+----------+-----------------+--------
+//         1       |    *     |        *         || Ignored  (a Voiceless injection)
+//         0       |    1     |        *         || Ignored  (password field)
+//         0       |    0     |        1         || Typing   (ime_chars, commits)
+//         0       |    0     |        0         || Paste    (paste_chars)
+//
+// `typingKey` is the context whose key press the bridge saw at
+// PreInputMethod and that has not passed the InputMethod phase since: an
+// input method commits inside that window (the commit is nested in the
+// key it is handling), while a temp mode's commit is nested in a key that
+// was filtered before the bridge's PreInputMethod watcher, so no such
+// mark exists for it (see the header comment).
+enum class CommitKind { Ignored, Typing, Paste };
+
+CommitKind classifyCommit(bool fromVoiceless, bool password,
+                          const fcitx::InputContext *typingKey,
+                          const fcitx::InputContext *ic) {
+    if (fromVoiceless || password) {
+        return CommitKind::Ignored;
+    }
+    return typingKey != nullptr && typingKey == ic ? CommitKind::Typing
+                                                     : CommitKind::Paste;
+}
+
 // Addon instance: resolves the dbus addon (declared as a dependency in
 // voiceless-bridge.conf, so it is loaded first) and registers the object
 // on Fcitx5's own session-bus connection; no extra bus name is claimed.
@@ -539,6 +617,27 @@ class VoicelessBridge : public fcitx::AddonInstance {
     BridgeObject object_;
     std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
         eventHandlers_;
+    // The input context whose key press was last seen at PreInputMethod and
+    // has not yet left the InputMethod phase; null otherwise. Commits
+    // delivered while it equals their context are typing, all others paste.
+    fcitx::InputContext *typingKey_ = nullptr;
+
+    // Count a CommitString / CommitStringWithCursor delivered to `ic`:
+    // Voiceless injections and password fields nowhere, typing under
+    // ime_chars (+ one commit), everything else under paste_chars.
+    void countCommit(const fcitx::InputContext *ic, const std::string &text) {
+        switch (classifyCommit(object_.isCommittingFromVoiceless(),
+                               isPasswordContext(ic), typingKey_, ic)) {
+        case CommitKind::Ignored:
+            break;
+        case CommitKind::Typing:
+            stats_.recordImeCommit(countUtf8Chars(text));
+            break;
+        case CommitKind::Paste:
+            stats_.recordPaste(countUtf8Chars(text));
+            break;
+        }
+    }
 
 public:
     explicit VoicelessBridge(fcitx::Instance *instance)
@@ -546,33 +645,45 @@ public:
         auto *bus = dbus()->call<fcitx::IDBusModule::bus>();
         bus->addObjectVTable(kPath, kInterface, object_);
 
+        // Runs before the input method, unless an earlier PreInputMethod
+        // handler (TempModeManager for a temp mode's keys, the core's
+        // toggle-preedit hotkey) filtered the key: a key seen here is one
+        // the input method itself is about to handle. Presses only; a
+        // release never produces a commit.
+        eventHandlers_.emplace_back(instance_->watchEvent(
+            fcitx::EventType::InputContextKeyEvent,
+            fcitx::EventWatcherPhase::PreInputMethod,
+            [this](fcitx::Event &event) {
+                auto &ke = static_cast<fcitx::KeyEvent &>(event);
+                typingKey_ = ke.isRelease() ? nullptr : ke.inputContext();
+            }));
+
+        // Runs right after the input method's own key handler, which is
+        // where an input method commits; from here on a commit cannot be
+        // its work any more. Unconditional: a key the input method filtered
+        // never reaches PostInputMethod, and a temp mode's trigger key is
+        // filtered there (after this phase), so this is the one clear every
+        // non-temp-mode key passes through.
+        eventHandlers_.emplace_back(instance_->watchEvent(
+            fcitx::EventType::InputContextKeyEvent,
+            fcitx::EventWatcherPhase::InputMethod,
+            [this](fcitx::Event &) { typingKey_ = nullptr; }));
+
         eventHandlers_.emplace_back(instance_->watchEvent(
             fcitx::EventType::InputContextCommitString,
             fcitx::EventWatcherPhase::PostInputMethod,
             [this](fcitx::Event &event) {
-                if (object_.isCommittingFromVoiceless()) {
-                    return;
-                }
                 auto &ce = static_cast<fcitx::CommitStringEvent &>(event);
-                if (isPasswordContext(ce.inputContext())) {
-                    return;
-                }
-                stats_.recordImeCommit(countUtf8Chars(ce.text()));
+                countCommit(ce.inputContext(), ce.text());
             }));
 
         eventHandlers_.emplace_back(instance_->watchEvent(
             fcitx::EventType::InputContextCommitStringWithCursor,
             fcitx::EventWatcherPhase::PostInputMethod,
             [this](fcitx::Event &event) {
-                if (object_.isCommittingFromVoiceless()) {
-                    return;
-                }
                 auto &ce =
                     static_cast<fcitx::CommitStringWithCursorEvent &>(event);
-                if (isPasswordContext(ce.inputContext())) {
-                    return;
-                }
-                stats_.recordImeCommit(countUtf8Chars(ce.text()));
+                countCommit(ce.inputContext(), ce.text());
             }));
 
         eventHandlers_.emplace_back(instance_->watchEvent(
@@ -580,6 +691,9 @@ public:
             fcitx::EventWatcherPhase::PostInputMethod,
             [this](fcitx::Event &event) {
                 auto &ke = static_cast<fcitx::KeyEvent &>(event);
+                // Belt and braces: the InputMethod watcher already cleared
+                // it for every key that got this far.
+                typingKey_ = nullptr;
                 if (ke.isRelease() || ke.filtered()) {
                     return;
                 }
